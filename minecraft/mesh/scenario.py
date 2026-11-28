@@ -243,10 +243,16 @@ def main():
     token = time.strftime("r%H%M%S")
     steps = {side: steps_of(tests / f"{args.scenario}.{side}", token) for side in sides}
     # A scenario ends by sending its players to 0, 0: the west server's spawn where it was written, the default
-    # server's chunks on a mesh. Here they go to the middle of the west server's chunks instead.
-    home_x, home_z = home_spot(sides["west"])
-    for side in steps:
-        steps[side] = [re.sub(r"^tp (\S+) 0 0$", rf"tp \1 {home_x} {home_z}", line) for line in steps[side]]
+    # server's chunks on a mesh. On a mesh they go to the middle of the west server's chunks instead.
+    # A pair json has id, ssh, host and port. Read chunk bounds only when this run walks players home.
+    if not args.pair or (
+        not args.no_home
+        and not args.names
+        and re.search(r"\bTester[0-9]+\b", "\n".join(line for lines in steps.values() for line in lines))
+    ):
+        home_x, home_z = home_spot(sides["west"])
+        for side in steps:
+            steps[side] = [re.sub(r"^tp (\S+) 0 0$", rf"tp \1 {home_x} {home_z}", line) for line in steps[side]]
     unshifted = []
     if args.shift_z:
         for side in steps:
