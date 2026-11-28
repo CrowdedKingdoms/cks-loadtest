@@ -246,6 +246,14 @@ private:
     void flush(Session& s);
     void flushAll();
     void sendRaw(Session& s, const uint8_t* d, size_t len);
+    /// Datagrams the socket could not take yet, in order. A full buffer is not a loss.
+    struct OutDatagram {
+        int64_t sessionId = 0;
+        int fd = -1;
+        std::vector<uint8_t> bytes;
+    };
+    void noteDatagramOut(size_t len);
+    void drainUnsent();
     void release(int player, uint8_t reason);
     void dropCarry(int player);
     void dropCarriesOf(Session& s);
@@ -276,6 +284,7 @@ private:
     std::set<std::pair<int, int>> blocks_;            // (blocker, blocked)
     std::vector<int64_t> dirty_;                      // sessions with a bundle to flush
     std::deque<Held> held_;                           // in the order they fall due
+    std::deque<OutDatagram> unsent_;                  // socket buffer was full; send in order
     uint64_t updatesFannedOut_ = 0;
     int64_t nextFleetId_ = 7000000001LL;
     int64_t nextTokenId_ = 9000000001LL;
