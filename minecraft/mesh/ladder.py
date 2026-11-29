@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""Walks the measurement steps on a mesh that is up and whose bots have joined, one step at a time.
+
+    ladder.py --run <mesh run> [--name <ladder>] [--hold 10] [--every 30] [--settle 60] [--steps flying,ground,...]
+
+The steps, in order: flying wander (the baseline), ground wander, blocks, fluids, redstone, mobs, all together. A
+step tells every load client what its bots do (`altitude`, `activity-points`, `activity-rate`, `activity`), lets
+that settle, then holds for --hold minutes and reads the whole mesh every --every seconds: every server's meter line
+and the bots' `stats`, one JSON object a reading, added to <run>/ladder/<name>/samples/<step>.jsonl (what
+`mesh.py watch --out --with-bots` writes). When the hold ends the step's row is worked out from its readings and
+written to steps/<step>.json, and ladder.md (a table) and ladder.json are written again.
+
+A row: when, players in play, crossings, bots that joined again, the lowest ticks a second of any server in any
+reading, the whole tick's p95 (the median over servers, least to most over the readings, and the worst server),
+readings with a server at or over 50 ms, the fleet session's and the features' counters (what the step added to
+them), and the bots' actions taken and refused. And whether it passed the lines: every server at 19.5 ticks a
+second or more and under 50 ms p95 in every reading, and under 1% of the bots out of play at any reading. A
+scenario played during the hold (--scenario) must pass too, and is played --strict.
+
+Steps that have a result are not run again: start the same command again after a stop and it goes on with the
+first step without one (--redo names steps to run again, --from the step to start at). One ladder at a time in a
+run folder: <run>/ladder.lock names the one that is running, and a second one stops at once.
+
+--steps-file is a JSON list of steps for a load client whose roles are named otherwise, or for other steps: each
+{"name", "what", "altitude" ("fly", "off" or a height), "activity" ("off" or role=share,...), "rate", "points"
+(roles whose places come from `mesh.py stage`), "hold", "settle", "lines" (more control lines)}.
+
+Dev only, one load at a time; read the platform's versions at the start and the end (--versions-cmd does, and says
+whether they changed: a run counts only if they did not).
+"""
+import argparse
+import atexit
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mesh as meshlib  # noqa: E402
+
+# The roles are the load client's (`activity <role=share,...>`); --steps-file replaces these when they differ.
+STEPS = [
+    {"name": "flying", "what": "flying wander (the baseline)", "altitude": "fly", "activity": "off"},
+    {"name": "ground", "what": "ground wander", "altitude": "off", "activity": "off"},
+    {"name": "blocks", "what": "blocks broken and placed", "altitude": "off", "activity": "blocks=1"},
+    {"name": "fluids", "what": "water and lava buckets", "altitude": "off", "activity": "fluids=1"},
+    {"name": "redstone", "what": "levers and buttons", "altitude": "off", "activity": "redstone=1", "points": ["redstone"]},
+    {"name": "mobs", "what": "mobs attacked", "altitude": "off", "activity": "mobs=1"},
+    {"name": "all", "what": "all together", "altitude": "off", "activity": "blocks=1,fluids=1,redstone=1,mobs=1,items=1", "points": ["redstone"]},
+]
+LINES = {"minTps": 19.5, "maxP95Ms": 50.0, "maxDisconnectedPct": 1.0}
+
+
+# ----- one ladder at a time -----
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class Lock:
+    """<run>/ladder.lock: made only if it is not there, holding who made it. A lock whose maker is a process of this
+    machine that no longer runs is taken over; any other is left alone and the ladder does not start."""
+
+    def __init__(self, path, name):
+        self.path, self.name, self.held = Path(path), name, False
+
+    def acquire(self):
+        mine = {"pid": os.getpid(), "host": socket.gethostname(), "at": meshlib.utc(), "ladder": self.name}
+        for _ in range(2):
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                try:
+                    theirs = json.loads(self.path.read_text())
+                except (OSError, ValueError):
+                    theirs = {}
+                if theirs.get("host") == mine["host"] and isinstance(theirs.get("pid"), int) and not pid_alive(theirs["pid"]):
+                    print(f"ladder: {self.path} was left by process {theirs['pid']}, which is not running; taking it over", file=sys.stderr)
+                    try:
+                        self.path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    continue
+                return theirs or {"unreadable": True}
+            with os.fdopen(fd, "w") as file:
+                file.write(json.dumps(mine) + "\n")
+            self.held = True
+            return None
+        return {"unreadable": True}
+
+    def release(self):
+        if self.held:
+            self.held = False
+            try:
+                if json.loads(self.path.read_text()).get("pid") == os.getpid():
+                    self.path.unlink()
+            except (OSError, ValueError):
+                pass
+
+
+# ----- a step's row, from its readings -----
+
+def delta(first, last):
+    """What a count since a server started grew by between two readings; a server that started again counts from 0."""
+    return last - first if last >= first else last
+
+
+def group_change(samples, name):
+    """What a step did to one meter group, over every server: for a count, what it grew by (the sum, and the server
+    where it grew most); for a count of what is there now, the last reading's sum; for a reading (a percentile, a
+    most), the last reading's median over servers and the worst of any server in any reading."""
+    now = meshlib.NOW.get(name, set())
+    first, last, worst_seen = {}, {}, {}
+    keys = []
+    for one in samples:
+        for row in one["servers"]:
+            values = (row.get("groups") or {}).get(name)
+            if not values:
+                continue
+            first.setdefault(row["id"], values)
+            last[row["id"]] = values
+            for key, value in values.items():
+                if key not in keys:
+                    keys.append(key)
+                if meshlib.READING.search(key) and value >= worst_seen.get(key, (float("-inf"), ""))[0]:
+                    worst_seen[key] = (value, row["id"])
+    out = {}
+    for key in keys:
+        if meshlib.READING.search(key):
+            values = [values[key] for values in last.values() if values.get(key, 0) > 0]
+            out[key] = {"median": meshlib.median(values) if values else 0, "worst": worst_seen[key][0], "worstServer": worst_seen[key][1]}
+        elif key in now:
+            out[key] = {"now": sum(values.get(key, 0) for values in last.values())}
+        else:
+            grew = {server: delta(first[server].get(key, 0), values.get(key, 0)) for server, values in last.items()}
+            most = max(grew.items(), key=lambda item: item[1]) if grew else ("", 0)
+            out[key] = {"sum": sum(grew.values()), "worst": most[1], "worstServer": most[0]}
+    return out
+
+
+def summarize_step(step, samples, lines=None):
+    """One row of the ladder from a step's readings (the objects mesh.sample makes, with the bots' stats)."""
+    lines = dict(LINES, **(lines or {}))
+    row = {"step": step["name"], "what": step.get("what", ""), "samples": len(samples), "lines": lines}
+    if not samples:
+        row["pass"] = {"all": False, "why": ["no reading was taken"]}
+        return row
+    row.update(start=samples[0]["t"], end=samples[-1]["t"])
+    lowest, longest = None, None
+    medians, silent, under, over, served = [], 0, 0, 0, []
+    for one in samples:
+        live = [r for r in one["servers"] if r.get("tps") is not None]
+        silent = max(silent, len(one["servers"]) - len(live))
+        if not live:
+            continue
+        slow = min(live, key=lambda r: r["tps"])
+        long_ = max(live, key=lambda r: r["p95"])
+        if lowest is None or slow["tps"] < lowest[0]:
+            lowest = (slow["tps"], slow["id"], one["t"])
+        if longest is None or long_["p95"] > longest[0]:
+            longest = (long_["p95"], long_["id"], one["t"])
+        medians.append(meshlib.median([r["p95"] for r in live]))
+        under += any(r["tps"] < lines["minTps"] for r in live)
+        over += any(r["p95"] >= lines["maxP95Ms"] for r in live)
+        served.append(sum(r["players"] for r in live))
+    row.update(serversSilentMost=silent, lowestTps=lowest[0] if lowest else None, lowestTpsServer=lowest[1] if lowest else None,
+               p95MedianLow=min(medians) if medians else None, p95MedianHigh=max(medians) if medians else None,
+               p95Worst=longest[0] if longest else None, p95WorstServer=longest[1] if longest else None,
+               samplesUnderTps=under, samplesOverP95=over,
+               playersOnServers={"least": min(served), "most": max(served)} if served else None)
+    for name in sorted({name for one in samples for r in one["servers"] for name in (r.get("groups") or {})} - {"parts", "sent", "link"}):
+        row[name] = group_change(samples, name)
+    # The bots, as the load clients count them.
+    bots = [one["bots"] for one in samples if isinstance(one.get("bots"), dict) and "error" not in one["bots"]]
+    row["botReadings"] = len(bots)
+    disconnected = None
+    if bots:
+        first, last = bots[0], bots[-1]
+        meant = first.get("total", 0) - first.get("closed", 0)
+        plays = [b.get("play", 0) for b in bots]
+        worst = max((meant - play for play in plays), default=0)
+        disconnected = 100.0 * max(0, worst) / meant if meant else 100.0
+        row.update(bots=meant, playersInPlay={"least": min(plays), "most": max(plays)},
+                   crossings=delta(first.get("crossings", 0), last.get("crossings", 0)),
+                   rejoins=delta(first.get("rejoins", 0), last.get("rejoins", 0)),
+                   closed=delta(first.get("closed", 0), last.get("closed", 0)),
+                   deaths=delta(first.get("deaths", 0), last.get("deaths", 0)),
+                   disconnectedMostPct=round(disconnected, 3), tickMsMax=max(b.get("tick_ms_max", 0) for b in bots))
+        actions = {}
+        for key in last:
+            found = re.fullmatch(r"act_(.+)_(sent|ok|refused)", key)
+            if found:
+                actions.setdefault(found.group(1), {})[found.group(2)] = delta(first.get(key, 0), last[key])
+            elif key.startswith("act_"):
+                actions.setdefault("_other", {})[key] = delta(first.get(key, 0), last[key])
+        row["actions"] = actions
+    why = []
+    if silent:
+        why.append(f"{silent} server(s) gave no meter line in a reading")
+    if lowest is None:
+        why.append("no server reported")
+    if under:
+        why.append(f"a server under {lines['minTps']:g} TPS in {under} of {len(samples)} readings (lowest {lowest[0]:g} on {lowest[1]})")
+    if over:
+        why.append(f"a server at or over {lines['maxP95Ms']:g} ms p95 in {over} of {len(samples)} readings (worst {longest[0]:g} on {longest[1]})")
+    if disconnected is None:
+        why.append("the bots' stats were not read")
+    elif disconnected >= lines["maxDisconnectedPct"]:
+        why.append(f"{disconnected:.2f}% of the bots out of play at the worst reading")
+    if len(samples) < 2:
+        why.append("fewer than two readings: nothing to subtract")
+    row["pass"] = {"tps": lowest is not None and not under and not silent, "p95": lowest is not None and not over,
+                   "disconnected": disconnected is not None and disconnected < lines["maxDisconnectedPct"], "all": not why, "why": why}
+    return row
+
+
+def with_scenario(row, record):
+    """A scenario played during the hold counts: anything but a pass fails the step."""
+    row["scenario"] = record
+    if record.get("result") != "pass":
+        row["pass"]["scenario"] = False
+        row["pass"]["all"] = False
+        row["pass"]["why"].append(f"scenario {record.get('scenario', '')}: {record.get('result', 'no result')}"
+                                  + (f" ({(record.get('misses') or record.get('failedSteps') or [record.get('why', '')])[0][:120]})"))
+    else:
+        row["pass"]["scenario"] = True
+    return row
+
+
+# ----- the table -----
+
+def cell(value, digits=1):
+    return "" if value is None else f"{value:,.{digits}f}" if isinstance(value, float) else f"{value:,}"
+
+
+def span(pair):
+    if not pair:
+        return ""
+    return cell(pair["least"]) if pair["least"] == pair["most"] else f"{cell(pair['least'])} to {cell(pair['most'])}"
+
+
+def group_cell(change):
+    """A meter group's change in a few words: counts that moved, then readings as median (worst)."""
+    if not change:
+        return ""
+    parts = []
+    for key, value in change.items():
+        if "now" in value:
+            parts.append(f"{key} {value['now']:,g} now")
+        elif "sum" in value and value["sum"]:
+            parts.append(f"{key} {value['sum']:,g}" + (f" (most {value['worst']:,g} on {value['worstServer']})" if value["worst"] != value["sum"] else ""))
+    for key, value in change.items():
+        if "median" in value and (value["median"] or value["worst"]):
+            parts.append(f"{key} {value['median']:g} (worst {value['worst']:g} on {value['worstServer']})")
+    return "; ".join(parts) or "all 0"
+
+
+def signin_cell(change):
+    """The servers' sign-ins to CK during the step: sent, and those told to wait or given up on when there were any."""
+    if not change:
+        return ""
+    count = lambda key: (change.get(key) or {}).get("sum", 0)  # noqa: E731
+    more = [f"{count(key):,g} {words}" for key, words in (("told", "told to wait"), ("gaveUp", "given up"), ("openFailed", "sessions not opened")) if count(key)]
+    return f"{count('sent'):,g}" + (" (" + ", ".join(more) + ")" if more else "")
+
+
+def actions_cell(actions):
+    if not actions:
+        return ""
+    parts = [f"{role} {counts.get('ok', 0):,} ok, {counts.get('refused', 0):,} refused of {counts.get('sent', 0):,}"
+             for role, counts in actions.items() if role != "_other" and any(counts.values())]
+    parts += [f"{key[4:]} {value:,}" for key, value in actions.get("_other", {}).items() if value]
+    return "; ".join(parts) or "none"
+
+
+def markdown(ladder):
+    run = ladder.get("run") or {}
+    jar = (run.get("modJar") or {})
+    grid = ladder.get("mesh") or {}
+    out = [f"# Ladder {ladder['name']}", "",
+           f"- Run: {run.get('label') or '(no label)'}; sessions: {run.get('sessionMode', '?')}; mod jar sha256 `{jar.get('sha256', '?')}`"
+           f"{' (in-memory CK)' if run.get('fake') else ''}; load accounts {'on the ground' if (run.get('loadAccounts') or {}).get('ground') else 'given flight'}.",
+           f"- Mesh: {grid.get('cols', '?')} x {grid.get('rows', '?')} servers and a default ({grid.get('servers', '?')} in all).",
+           f"- Lines: every server at {ladder['lines']['minTps']:g} TPS or more and under {ladder['lines']['maxP95Ms']:g} ms whole-tick p95 in every reading; "
+           f"under {ladder['lines']['maxDisconnectedPct']:g}% of the bots out of play at any reading."]
+    versions = ladder.get("versions")
+    if versions:
+        out.append(f"- Platform versions at the start and the end of the last walk: {'the same' if versions.get('same') else '**changed, the steps of that walk do not count**'}.")
+    else:
+        out.append("- Platform versions were not read by the ladder (--versions-cmd): read them at the start and the end yourself.")
+    out += ["", "| Step | When (UTC) | Players in play | Crossings | Joined again | Lowest TPS | Tick p95: median, worst | Readings with a server at or over "
+            f"{ladder['lines']['maxP95Ms']:g} ms | Sign-ins | Fleet session | Features | Actions | Pass |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    notes = []
+    for row in ladder["steps"]:
+        if row.get("samples", 0) == 0 or "start" not in row:
+            out.append(f"| {row['step']} | | | | | | | | | | | | not run |")
+            continue
+        when = f"{row['start'][11:19]} to {row['end'][11:19]}" + (f" ({row['start'][:10]})")
+        medians = "" if row.get("p95MedianLow") is None else (f"{row['p95MedianLow']:.1f} to {row['p95MedianHigh']:.1f} ms, {row['p95Worst']:.1f} ({row['p95WorstServer']})")
+        verdict = "yes" if row["pass"]["all"] else "**no**"
+        out.append(f"| {row['step']} | {when} | {span(row.get('playersInPlay')) or span(row.get('playersOnServers'))} | {cell(row.get('crossings'))} | "
+                   f"{cell(row.get('rejoins'))} | {cell(row.get('lowestTps'))}{' (' + row['lowestTpsServer'] + ')' if row.get('lowestTpsServer') else ''} | {medians} | "
+                   f"{row.get('samplesOverP95', 0)} of {row['samples']} | {signin_cell(row.get('signin'))} | {group_cell(row.get('fleet'))} | {group_cell(row.get('feat'))} | {actions_cell(row.get('actions'))} | {verdict} |")
+        if not row["pass"]["all"]:
+            notes.append(f"- **{row['step']}** did not pass: " + "; ".join(row["pass"]["why"]) + ".")
+        if row.get("scenario"):
+            notes.append(f"- {row['step']}: scenario {row['scenario'].get('scenario')} on {row['scenario'].get('west')}|{row['scenario'].get('east')}: "
+                         f"{row['scenario'].get('result')}, {row['scenario'].get('stepsThatFailed', 0)} step(s) failed.")
+        measured = row.get("run") or {}
+        if run and measured and (measured.get("sha256") != jar.get("sha256") or measured.get("sessionMode") != run.get("sessionMode")):
+            notes.append(f"- {row['step']} was measured on another payload: sessions {measured.get('sessionMode')}, jar `{measured.get('sha256')}`, label {measured.get('label') or '(none)'}.")
+    if notes:
+        out += [""] + notes
+    out += ["", "Players in play, crossings and joined again are the load clients' counts. Sign-ins are the servers' to CK during the step. The fleet session's and the features' numbers are what the "
+            "step added to the servers' counters (a server that started again counts from 0); a percentile is the median over servers at the step's "
+            "end and the worst of any server in any reading.", ""]
+    return "\n".join(out)
+
+
+# ----- walking -----
+
+def step_lines(step, args, run_record, points):
+    """The control lines that put the bots into a step."""
+    altitude = step.get("altitude", "off")
+    if altitude == "fly":
+        altitude = str(args.fly_y if args.fly_y is not None else (run_record.get("loadAccounts") or {}).get("flyAtY") or 210)
+    lines = [f"altitude {altitude}"]
+    wanted = {role: points.get(role, []) for role in step.get("points", [])}
+    activity = step.get("activity", "off")
+    rate = None if activity == "off" else step.get("rate", args.rate)
+    lines += meshlib.activity_lines(activity, rate, wanted)
+    return lines + list(step.get("lines", [])), [role for role, spots in wanted.items() if not spots]
+
+
+def read_versions(command):
+    """What a versions command says, cut down to what should not change during a run: every version-like word and
+    every "since <time>" on each line. A service that started again has a new time."""
+    result = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=300)
+    text = result.stdout
+    kept = []
+    for line in text.splitlines():
+        found = re.findall(r"\bv?\d+\.\d+\.\d+\b", line)
+        since = re.findall(r"since [A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", line)
+        if found or since:
+            kept.append(" ".join(line.split()[:2] + found + since))
+    return {"at": meshlib.utc(), "exit": result.returncode, "lines": kept, "text": text[-6000:]}
+
+
+def play_scenario(args, step_index, hold_seconds, out_dir):
+    """scenario.py on the named pair, strict unless asked otherwise; its one JSON line, or why there is none."""
+    names = (args.scenario_names or "").split(",")
+    command = [sys.executable, str(Path(__file__).resolve().parent / "scenario.py"), "--run", str(args.run),
+               "--tests", str(args.tests or meshlib.mod_folder("tools/cluster-tests")), "--scenario", args.scenario,
+               "--west", args.scenario_pair.split(",")[0], "--east", args.scenario_pair.split(",")[1],
+               "--out", str(out_dir), "--timeout", str(int(max(120, hold_seconds)))]
+    if not args.no_strict:
+        command.append("--strict")
+    if names[0]:
+        command += ["--names", names[step_index % len(names)]]
+    if args.client_script:
+        command += ["--client-script", args.client_script]
+    command += shlex.split(args.scenario_args or "")
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=hold_seconds + 900)
+    except subprocess.TimeoutExpired:
+        return {"scenario": args.scenario, "result": "no result", "why": "scenario.py did not end"}
+    for line in reversed(result.stdout.strip().splitlines()):
+        try:
+            return json.loads(line)
+        except ValueError:
+            continue
+    return {"scenario": args.scenario, "result": "no result", "why": (result.stderr.strip() or "scenario.py printed nothing")[-200:]}
+
+
+def walk(args, sleep=time.sleep):
+    run = Path(args.run)
+    grid = meshlib.load(run)
+    record = meshlib.run_record(run)
+    name = args.name or re.sub(r"[^A-Za-z0-9._-]+", "-", record.get("label") or "ladder").strip("-") or "ladder"
+    folder = run / "ladder" / name
+    steps = json.loads(Path(args.steps_file).read_text()) if args.steps_file else STEPS
+    names = [step["name"] for step in steps]
+    if len(set(names)) != len(names):
+        sys.exit("ladder: two steps have the same name")
+    # Every step is in the table; --steps says which are walked now, and in what order.
+    chosen = steps
+    if args.steps:
+        by_name = {step["name"]: step for step in steps}
+        unknown = [n for n in args.steps.split(",") if n not in by_name]
+        if unknown:
+            sys.exit(f"ladder: no step named {', '.join(unknown)} (there are: {', '.join(by_name)})")
+        chosen = [by_name[n] for n in args.steps.split(",")]
+    redo = set((args.redo or "").split(",")) - {""}
+    if args.from_step:
+        if args.from_step not in names:
+            sys.exit(f"ladder: no step named {args.from_step}")
+        redo |= set(names[names.index(args.from_step):])
+    points = meshlib.points_of(args.activity_points, (args.activity_points_file or []) + ([] if args.no_stage_points else sorted(str(p) for p in (run / "stages").glob("*.json"))))
+    lines = {"minTps": args.min_tps, "maxP95Ms": args.max_p95, "maxDisconnectedPct": args.max_disconnected}
+    if args.scenario and not (args.scenario_pair and "," in args.scenario_pair):
+        sys.exit("ladder: --scenario needs --scenario-pair WEST,EAST")
+
+    def stored(step):
+        return meshlib.read_json(folder / "steps" / f"{step['name']}.json")
+
+    def write_report(versions=None):
+        rows = [stored(step) or {"step": step["name"], "samples": 0} for step in steps]
+        ladder = {"name": name, "at": meshlib.utc(), "run": record, "lines": lines,
+                  "mesh": {"cols": grid["cols"], "rows": grid["rows"], "servers": len(grid["servers"]), "local": bool(grid.get("local"))},
+                  "holdMinutes": args.hold, "everySeconds": args.every, "settleSeconds": args.settle, "steps": rows,
+                  "versions": versions if versions is not None else (meshlib.read_json(folder / "ladder.json") or {}).get("versions")}
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "ladder.json").write_text(json.dumps(ladder, indent=1) + "\n")
+        (folder / "ladder.md").write_text(markdown(ladder))
+        return ladder
+
+    if args.report:
+        print(markdown(write_report()))
+        return 0
+    todo = [step for step in chosen if step["name"] in redo or not stored(step)]
+    if args.dry_run:
+        for step in chosen:
+            control, missing = step_lines(step, args, record, points)
+            state = "to run" if step in todo else "has a result"
+            print(f"{step['name']} ({state}; hold {step.get('hold', args.hold):g} min after {step.get('settle', args.settle):g} s): " + " | ".join(l[:100] for l in control)
+                  + (f"  [no places for: {', '.join(missing)}; lay a stage first]" if missing else ""))
+        return 0
+    if not todo:
+        print(f"ladder {name}: every step has a result; --redo or --from runs steps again")
+        print(markdown(write_report()))
+        return 0
+
+    lock = Lock(run / "ladder.lock", name)
+    other = lock.acquire()
+    if other is not None:
+        print(f"ladder: another ladder is running in {run} ({json.dumps(other)}); one at a time. Its lock is {lock.path}", file=sys.stderr)
+        return 3
+    atexit.register(lock.release)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    versions = None
+    try:
+        if args.versions_cmd:
+            versions = {"start": read_versions(args.versions_cmd)}
+            (folder / "versions").mkdir(parents=True, exist_ok=True)
+            (folder / "versions" / f"start-{versions['start']['at'].replace(':', '')}.txt").write_text(versions["start"]["text"])
+        print(f"ladder {name}: {len(todo)} of {len(chosen)} step(s) to run ({', '.join(step['name'] for step in todo)}); "
+              f"{record.get('sessionMode', '?')} sessions, jar {(record.get('modJar') or {}).get('sha256', '?')[:12]}; results in {folder}", flush=True)
+        stopped = 0
+        for step in todo:
+            index = names.index(step["name"])
+            control, missing = step_lines(step, args, record, points)
+            if missing and not args.allow_no_points:
+                print(f"ladder: step {step['name']} has no places for {', '.join(missing)}: lay a stage (mesh.py stage) or give --activity-points; "
+                      "--allow-no-points runs it without", file=sys.stderr)
+                stopped = 2
+                break
+            answers = meshlib.tell_bots(run, grid, control, "ladder")
+            bad = [line for line in meshlib.refused(answers) if line != "activity off"]
+            if bad:
+                # A load client that does not know a line would be measured doing something else. (`activity off` not
+                # taken is a load client with no activities, which does nothing besides moving anyway.)
+                print(f"ladder: step {step['name']} not run: the load clients did not take: {'; '.join(l[:80] for l in bad)}", file=sys.stderr)
+                stopped = 2
+                break
+            hold = float(step.get("hold", args.hold)) * 60
+            settle = float(step.get("settle", args.settle))
+            samples_path = folder / "samples" / f"{step['name']}.jsonl"
+            samples_path.parent.mkdir(parents=True, exist_ok=True)
+            if samples_path.exists():
+                # An earlier try of this step that did not end, or the result being run again: kept, under another name.
+                samples_path.rename(samples_path.with_name(f"{step['name']}.before-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.jsonl"))
+            print(f"{meshlib.utc()} {step['name']}: {step.get('what', '')}; {' | '.join(l[:70] for l in control)}; settling {settle:g} s, then {hold / 60:g} min", flush=True)
+            sleep(settle)
+            scenario_result, scenario_thread = {}, None
+            if args.scenario:
+                scenario_thread = threading.Thread(target=lambda: scenario_result.update(play_scenario(args, index, hold, folder / "scenarios" / step["name"])), daemon=True)
+            samples = []
+            began = time.time()
+            while True:
+                at = time.time()
+                one = meshlib.sample(run, grid, with_bots=True)
+                one["step"] = step["name"]
+                meshlib.append_jsonl(samples_path, one)
+                samples.append(one)
+                summary = one["summary"]
+                print(f"  {one['t'][11:19]} servers {summary.get('reporting', 0)}/{summary['servers']} tps min {summary.get('tpsMin', 0):.1f} "
+                      f"p95 worst {summary.get('p95Worst', 0):.1f} players {summary.get('players', 0)} bots in play {(one['bots'] or {}).get('play', '?')}", flush=True)
+                if scenario_thread is not None and not scenario_thread.is_alive() and not scenario_result and len(samples) == 1:
+                    scenario_thread.start()
+                if time.time() - began >= hold:
+                    break
+                sleep(max(0.0, min(args.every - (time.time() - at), hold - (time.time() - began))))
+            row = summarize_step(step, samples, lines)
+            if scenario_thread is not None:
+                scenario_thread.join(hold + 900)
+                row = with_scenario(row, scenario_result or {"scenario": args.scenario, "result": "no result"})
+            row["control"] = control
+            row["run"] = {"label": record.get("label", ""), "sessionMode": record.get("sessionMode"), "sha256": (record.get("modJar") or {}).get("sha256")}
+            row["samplesFile"] = str(samples_path)
+            (folder / "steps").mkdir(parents=True, exist_ok=True)
+            (folder / "steps" / f"{step['name']}.json").write_text(json.dumps(row, indent=1) + "\n")
+            write_report()
+            print(f"{meshlib.utc()} {step['name']}: {'passed' if row['pass']['all'] else 'did NOT pass: ' + '; '.join(row['pass']['why'])}", flush=True)
+            if not row["pass"]["all"] and args.stop_on_fail:
+                break
+        if not args.leave_activity:
+            meshlib.tell_bots(run, grid, ["activity off"], "ladder")
+        if versions is not None:
+            versions["end"] = read_versions(args.versions_cmd)
+            versions["same"] = versions["start"]["lines"] == versions["end"]["lines"] and versions["start"]["exit"] == 0 and versions["end"]["exit"] == 0
+            (folder / "versions" / f"end-{versions['end']['at'].replace(':', '')}.txt").write_text(versions["end"]["text"])
+            for part in ("start", "end"):
+                versions[part].pop("text", None)
+            if not versions["same"]:
+                print("ladder: the platform's versions changed during this walk: its steps do not count", file=sys.stderr)
+        ladder = write_report(versions)
+        print(markdown(ladder))
+        failed = [row["step"] for row in ladder["steps"] if row.get("samples") and not row["pass"]["all"]]
+        return stopped or (1 if failed or (versions is not None and not versions["same"]) else 0)
+    finally:
+        lock.release()
+
+
+def main(argv=None):
+    raw = sys.argv[1:] if argv is None else argv
+    if "--self-test" in raw:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "tests"))
+        import self_test
+        return self_test.main(["ladder"])
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--run", required=True, help="the mesh's run folder: servers up, bots joined")
+    p.add_argument("--name", help="this ladder's name, a folder under <run>/ladder (default: the run's label)")
+    p.add_argument("--hold", type=float, default=10.0, help="minutes each step is held and read")
+    p.add_argument("--every", type=float, default=30.0, help="seconds between readings")
+    p.add_argument("--settle", type=float, default=60.0, help="seconds between telling the bots and the first reading")
+    p.add_argument("--steps", help="these steps only, by name, in this order (default: all, " + ",".join(step["name"] for step in STEPS) + ")")
+    p.add_argument("--steps-file", help="a JSON list of steps instead of the built-in ones")
+    p.add_argument("--rate", type=float, default=6.0, help="actions a bot a minute in the steps that act (`activity-rate`)")
+    p.add_argument("--fly-y", type=int, help="the height of the flying step (default: the payload's flyAtY, or 210)")
+    p.add_argument("--from", dest="from_step", help="run again from this step on")
+    p.add_argument("--redo", help="run these steps again, though they have results")
+    p.add_argument("--stop-on-fail", action="store_true", help="stop after the first step that does not pass")
+    p.add_argument("--leave-activity", action="store_true", help="do not send `activity off` when the walk ends")
+    p.add_argument("--activity-points", action="append", help="role=x,y,z;x,y,z: places for a role's actions, besides the stages'")
+    p.add_argument("--activity-points-file", action="append", help="a file `mesh.py stage` wrote, besides <run>/stages/*.json")
+    p.add_argument("--no-stage-points", action="store_true", help="do not read <run>/stages/*.json for places")
+    p.add_argument("--allow-no-points", action="store_true", help="run a step that wants places for a role though there are none")
+    p.add_argument("--min-tps", type=float, default=LINES["minTps"])
+    p.add_argument("--max-p95", type=float, default=LINES["maxP95Ms"])
+    p.add_argument("--max-disconnected", type=float, default=LINES["maxDisconnectedPct"], help="percent of the bots out of play, at any reading")
+    p.add_argument("--versions-cmd", help="a command that prints the platform's versions; run at the start and the end, and compared")
+    p.add_argument("--scenario", help="one of the mod's scenarios, played on --scenario-pair during every step's hold; a fail fails the step")
+    p.add_argument("--scenario-pair", help="WEST,EAST: the ids of the pair it is played on")
+    p.add_argument("--scenario-names", help="a name prefix a step, in order, comma-separated (a test player's name is used once)")
+    p.add_argument("--scenario-args", help="more arguments for scenario.py, as one string (--shift-z, --drop, --no-home)")
+    p.add_argument("--tests", help="the mod's tools/cluster-tests (default: the mod's checkout beside this one)")
+    p.add_argument("--client-script", help="scenario.py's --client-script")
+    p.add_argument("--no-strict", action="store_true", help="play the scenario without --strict")
+    p.add_argument("--dry-run", action="store_true", help="print each step's control lines and send nothing")
+    p.add_argument("--report", action="store_true", help="write ladder.md and ladder.json again from the stored steps, print the table, run nothing")
+    args = p.parse_args(argv)
+    return walk(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,15 +2,22 @@
 """Counts or deletes an organization's managed players made in a window of time: the players a load test made by
 joining with external ids nobody had signed in with.
 
-    managed_players.py count  --secrets-env <file> --since 2026-11-25T23:10:00Z [--until ...]
-    managed_players.py delete --secrets-env <file> --since 2026-11-25T23:10:00Z [--until ...] --yes
+    managed_players.py count  --secrets-env <file> --org <id> --since 2026-11-25T23:10:00Z [--until ...]
+    managed_players.py delete --secrets-env <file> --org <id> --since 2026-11-25T23:10:00Z [--until ...] --yes
 
 The secrets file is the mesh's (CROWDY_API_ORIGIN, CROWDY_ORG_TOKEN with players:manage); the token is never
 printed. `managedPlayers` lists every player of the token's organization, a page of 200 at a time; this keeps the
-ones whose createdAt falls in the window. `delete` asks `deleteManagedPlayer` for each, a few at a time and no
-faster than --rate a second, and waits when the API says it is busy (extensions.retryAfterMs). An organization
-holds 100,000 players at most, and a deleted player is an erasure record on the tier: delete what a test made, and
-nothing else.
+ones whose createdAt falls in the window.
+
+`delete` sends them to `deleteManagedPlayers(input: { orgId, externalIds })`, up to 100 a call (--batch), one call
+after another. The answer names each id DELETED, NOT_FOUND (already gone: a call is safe to send again) or
+LEGAL_HOLD (kept as it was), and those are counted. When the API says it is busy (PLATFORM_BUSY) it has deleted
+nothing of that call and names a wait, extensions.retryAfterMs: this waits that long and sends the same call again.
+An API without the bulk mutation (before Application API v2.90.0) is asked `deleteManagedPlayer` for each player
+instead, a few at a time and no faster than --single-rate a second, as this did before; --single asks for that.
+
+An organization holds 100,000 players at most, and a deleted player is an erasure record on the tier: delete what a
+test made, and nothing else.
 """
 import argparse
 import concurrent.futures
@@ -25,6 +32,18 @@ from pathlib import Path
 
 LIST = "query($o: BigInt!, $a: String) { managedPlayers(orgId: $o, first: 200, after: $a) { players { externalId createdAt } nextCursor } }"
 DELETE = "mutation($o: BigInt!, $e: String!) { deleteManagedPlayer(orgId: $o, externalId: $e) }"
+BULK = ("mutation($i: DeleteManagedPlayersInput!) { deleteManagedPlayers(input: $i) "
+        "{ deleted notFound held players { externalId outcome } } }")
+BATCH_MAX = 100
+OUTCOMES = ("DELETED", "NOT_FOUND", "LEGAL_HOLD")
+
+
+class Busy(RuntimeError):
+    """The API stayed busy through every try."""
+
+
+class NoBulk(RuntimeError):
+    """This API has no deleteManagedPlayers."""
 
 
 def secrets(path):
@@ -52,8 +71,14 @@ def post(origin, token, document, variables):
         return {"errors": [{"message": str(e)}]}
 
 
-def asked(origin, token, document, variables, tries=8):
-    """The reply's data, waiting as long as the API says when it is busy."""
+def wait_named(extensions):
+    """How long the API asked to be left alone, in seconds: its retryAfterMs, within a quarter of a second and 30 s;
+    a second and a half when it named none."""
+    return min(30.0, max(0.25, (extensions.get("retryAfterMs") or 1500) / 1000))
+
+
+def asked(origin, token, document, variables, tries=8, sleep=time.sleep, waited=None):
+    """The reply's data, waiting as long as the API says when it is busy. `waited` (a list) is given each wait."""
     for _ in range(tries):
         reply = post(origin, token, document, variables)
         errors = reply.get("errors")
@@ -61,10 +86,17 @@ def asked(origin, token, document, variables, tries=8):
             return reply.get("data") or {}
         extensions = errors[0].get("extensions") or {}
         if extensions.get("code") in ("PLATFORM_BUSY", "RATE_LIMITED") or extensions.get("retryAfterMs"):
-            time.sleep(min(10.0, max(0.25, (extensions.get("retryAfterMs") or 1500) / 1000)))
+            seconds = wait_named(extensions)
+            if waited is not None:
+                waited.append(seconds)
+            sleep(seconds)
             continue
-        raise RuntimeError(f"{extensions.get('code', 'ERROR')}: {errors[0].get('message', '')[:200]}")
-    raise RuntimeError("the API stayed busy")
+        message = errors[0].get("message", "")
+        if "deleteManagedPlayers" in document and ("deleteManagedPlayers" in message or "DeleteManagedPlayersInput" in message) and (
+                extensions.get("code") == "GRAPHQL_VALIDATION_FAILED" or "Cannot query field" in message or "Unknown type" in message):
+            raise NoBulk(message[:200])
+        raise RuntimeError(f"{extensions.get('code', 'ERROR')}: {message[:200]}")
+    raise Busy("the API stayed busy")
 
 
 def when(text):
@@ -85,16 +117,116 @@ def made_in(origin, token, org, since, until):
             return out, total
 
 
-def main():
+def delete_bulk(origin, token, org, ids, batch=BATCH_MAX, rate=100.0, tries=40, sleep=time.sleep, say=print):
+    """Deletes ids through deleteManagedPlayers, `batch` a call, one call after another and no faster than `rate`
+    players a second. Returns the counts: DELETED, NOT_FOUND, LEGAL_HOLD, failed (ids of calls that did not go
+    through), calls, waits and waitedSeconds (what PLATFORM_BUSY cost). Raises NoBulk, having deleted nothing, when
+    the API has no such mutation."""
+    state = {"DELETED": 0, "NOT_FOUND": 0, "LEGAL_HOLD": 0, "failed": 0, "calls": 0, "waits": 0, "waitedSeconds": 0.0, "held": []}
+    batch = max(1, min(BATCH_MAX, batch))
+    try:
+        for at in range(0, len(ids), batch):
+            part = ids[at:at + batch]
+            started = time.time()
+            waited = []
+            try:
+                data = asked(origin, token, BULK, {"i": {"orgId": org, "externalIds": part}}, tries=tries, sleep=sleep, waited=waited)
+            except NoBulk:
+                if not state["calls"]:
+                    raise
+                state["failed"] += len(part)
+                say("  the API answered the bulk delete before and now says it has none")
+                data = None
+            except RuntimeError as e:
+                state["failed"] += len(part)
+                if state["failed"] <= 3 * batch:
+                    say(f"  a call of {len(part)} did not go through: {e}")
+                data = None
+            state["calls"] += 1
+            state["waits"] += len(waited)
+            state["waitedSeconds"] += sum(waited)
+            if data is not None:
+                answer = data.get("deleteManagedPlayers") or {}
+                seen = 0
+                for player in answer.get("players") or []:
+                    outcome = player.get("outcome")
+                    if outcome in OUTCOMES:
+                        state[outcome] += 1
+                        seen += 1
+                        if outcome == "LEGAL_HOLD":
+                            state["held"].append(player.get("externalId"))
+                # An id sent twice is answered once; an id not answered at all was not deleted as far as this knows.
+                state["failed"] += max(0, len(set(part)) - seen)
+            done = at + len(part)
+            if state["calls"] % 5 == 0 or done == len(ids):
+                say(f"  {state['DELETED']} deleted, {state['NOT_FOUND']} already gone, {state['LEGAL_HOLD']} held, {state['failed']} failed of {len(ids)}"
+                    + (f"; waited {state['waitedSeconds']:.1f} s in {state['waits']} wait(s) the API named" if state["waits"] else ""))
+            if rate > 0 and done < len(ids):
+                spare = len(part) / rate - (time.time() - started)
+                if spare > 0:
+                    sleep(spare)
+    except KeyboardInterrupt:
+        state["stopped"] = True
+    return state
+
+
+def delete_single(origin, token, org, ids, rate=10.0, say=print):
+    """One deleteManagedPlayer a player, four at a time, no faster than `rate` a second: for an API without the bulk
+    mutation. Returns the same counts as delete_bulk."""
+    lock, state = threading.Lock(), {"next": time.time(), "DELETED": 0, "NOT_FOUND": 0, "LEGAL_HOLD": 0, "failed": 0, "calls": 0, "held": []}
+
+    def delete(external_id):
+        with lock:
+            wait = state["next"] - time.time()
+            state["next"] = max(state["next"], time.time()) + 1.0 / rate
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            ok = asked(origin, token, DELETE, {"o": org, "e": external_id}).get("deleteManagedPlayer")
+        except RuntimeError as e:
+            ok = False
+            with lock:
+                if state["failed"] < 3:
+                    say(f"  {e}")
+        with lock:
+            state["calls"] += 1
+            state["DELETED" if ok else "failed"] += 1
+            if (state["DELETED"] + state["failed"]) % 200 == 0:
+                say(f"  {state['DELETED']} deleted, {state['failed']} failed of {len(ids)}")
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    try:
+        list(pool.map(delete, ids))
+    except KeyboardInterrupt:
+        pool.shutdown(wait=False, cancel_futures=True)
+        state["stopped"] = True
+        return state
+    pool.shutdown()
+    return state
+
+
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=["count", "delete"])
-    p.add_argument("--secrets-env", required=True)
-    p.add_argument("--org", required=True, help="the organization's id")
-    p.add_argument("--since", required=True, help="players made at or after this (UTC, ISO 8601)")
+    p.add_argument("--secrets-env")
+    p.add_argument("--org", help="the organization's id")
+    p.add_argument("--since", help="players made at or after this (UTC, ISO 8601)")
     p.add_argument("--until", help="and at or before this (default: now)")
-    p.add_argument("--rate", type=float, default=10.0, help="deletions a second at most")
+    p.add_argument("--batch", type=int, default=BATCH_MAX, help="players a bulk call, 1 to 100")
+    p.add_argument("--rate", type=float, default=100.0, help="bulk: players a second at most (0: only the waits the API names)")
+    p.add_argument("--single", action="store_true", help="one deleteManagedPlayer a player, as before the bulk mutation")
+    p.add_argument("--single-rate", type=float, default=10.0, help="one at a time: deletions a second at most")
     p.add_argument("--yes", action="store_true", help="delete: really")
-    args = p.parse_args()
+    if "--self-test" in (sys.argv[1:] if argv is None else argv):
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "tests"))
+        import self_test
+        return self_test.main(["managed_players"])
+    args = p.parse_args(argv)
+    for name in ("secrets_env", "org", "since"):
+        if not getattr(args, name):
+            p.error(f"--{name.replace('_', '-')} is required")
+    if not 1 <= args.batch <= BATCH_MAX:
+        p.error(f"--batch is 1 to {BATCH_MAX}")
     env = secrets(args.secrets_env)
     origin, token = env["CROWDY_API_ORIGIN"], env["CROWDY_ORG_TOKEN"]
     since = when(args.since)
@@ -106,36 +238,26 @@ def main():
     if not args.yes:
         print("delete: pass --yes to delete them")
         return 2
-    lock, state = threading.Lock(), {"next": time.time(), "done": 0, "failed": 0}
 
-    def delete(external_id):
-        with lock:
-            wait = state["next"] - time.time()
-            state["next"] = max(state["next"], time.time()) + 1.0 / args.rate
-        if wait > 0:
-            time.sleep(wait)
+    def say(text):
+        print(text, flush=True)
+
+    state = None
+    if not args.single:
         try:
-            ok = asked(origin, token, DELETE, {"o": args.org, "e": external_id}).get("deleteManagedPlayer")
-        except RuntimeError as e:
-            ok = False
-            with lock:
-                if state["failed"] < 3:
-                    print(f"  {e}")
-        with lock:
-            state["done" if ok else "failed"] += 1
-            if (state["done"] + state["failed"]) % 200 == 0:
-                print(f"  {state['done']} deleted, {state['failed']} failed of {len(ids)}", flush=True)
-
+            state = delete_bulk(origin, token, args.org, ids, batch=args.batch, rate=args.rate, say=say)
+        except NoBulk:
+            say("this API has no deleteManagedPlayers; deleting one player a call")
+    if state is None:
+        state = delete_single(origin, token, args.org, ids, rate=args.single_rate, say=say)
     # A run that is stopped still says how far it got: the count is what the next run's --since and --until need.
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-    try:
-        list(pool.map(delete, ids))
-    except KeyboardInterrupt:
-        pool.shutdown(wait=False, cancel_futures=True)
-        print(f"stopped: deleted {state['done']}, failed {state['failed']} of {len(ids)}", flush=True)
+    line = f"deleted {state['DELETED']}, already gone {state['NOT_FOUND']}, held {state['LEGAL_HOLD']}, failed {state['failed']} of {len(ids)} in {state['calls']} call(s)"
+    if state.get("stopped"):
+        say("stopped: " + line)
         return 130
-    pool.shutdown()
-    print(f"deleted {state['done']}, failed {state['failed']}", flush=True)
+    say(line)
+    if state["LEGAL_HOLD"]:
+        say(f"{state['LEGAL_HOLD']} player(s) are under a legal hold and were kept as they were; `count` still counts them")
     return 0 if state["failed"] == 0 else 1
 
 
