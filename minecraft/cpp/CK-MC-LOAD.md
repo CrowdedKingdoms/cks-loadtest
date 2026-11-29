@@ -1,6 +1,6 @@
 # ck-mc-load
 
-One process that flies many offline Minecraft 26.3 clients. It replaces a pile of LoadWalker JVMs for a mesh climb. Each bot is one TCP connection inside this process. The process does not chat, break blocks, or speak CK's UDP protocol.
+One process that plays many offline Minecraft 26.3 clients. It replaces a pile of LoadWalker JVMs for a mesh climb. Each bot is one TCP connection inside this process. A `seam` or `triangle` bot flies. A `wander` bot walks on the ground, and flies when it is rallied or an `altitude` is set. The process does not chat, break blocks, or speak CK's UDP protocol.
 
 The source is `cks-loadtest/minecraft/cpp`. Linux waits with epoll and an eventfd. macOS waits with kqueue and a pipe.
 
@@ -8,11 +8,11 @@ The source is `cks-loadtest/minecraft/cpp`. Linux waits with epoll and an eventf
 
 1. Opens a TCP connection and logs in as an offline player. The UUID is Java's `UUID.nameUUIDFromBytes("OfflinePlayer:" + name)`. Load1 is `0992312c-c078-3fb3-907d-03a0edcf65ef`.
 2. Waits for the server's position packet. That feet Y is `walkY`.
-3. Flies `clearance` blocks above that Y (default 8), or at the Y an `altitude` command set. `onGround` is clear and the player-abilities flying bit is set. The server needs `allow-flight=true` or it will kick the bot for flying.
+3. Flies `clearance` blocks above that Y (default 8), or at the Y an `altitude` command set. `onGround` is clear and the player-abilities flying bit is set. The server needs `allow-flight=true` or it will kick the bot for flying. A `wander` bot with no rally and no altitude stands on the ground instead: see "Ground".
 4. Sends, every client tick (50 ms, 20 Hz):
    - one position packet
-   - forward input, and sprint on alternate 3 s
-   - an arm swing every 40 ticks
+   - forward input, and sprint on alternate 3 s (a flying bot)
+   - an arm swing every 40 ticks (a flying bot)
    - a client tick end
 5. In survival, asks to respawn when it dies and flies on from the new position.
 6. Logs in again, after a delay, when its connection is lost after it was placed.
@@ -34,11 +34,14 @@ A large clearance in one packet is rejected. On the clearance rule the first mov
 | --- | --- |
 | `seam` | Walk east to about x=2013, pause 4 s, walk west to about x=1986, pause 4 s, repeat, 0.21 blocks a tick (4.2 blocks/s). If the server position does not move toward the target for about 10 s, the bot steps 8 blocks off its Z lane and tries again. |
 | `triangle` | Walk the waypoints in `--waypoints` / `LT_MC_WAYPOINTS`, shaped `x,y,z,side;x,y,z,side;...`, 0.21 blocks a tick. The y in a waypoint is not the fly height. `side` is `east`, `west`, or `north` and only labels the pause. |
-| `wander` | Random headings inside a box. See below. |
+| `wander` | Random headings, inside a box when there is one, on the ground. See below. |
 
 ## Wander
 
-A wandering bot picks a heading and keeps it for 8 to 20 s (160 to 400 ticks, drawn each time). Then it turns 30 to 90 degrees, to the left or the right, and holds again. A turn is never under 30 degrees. It is never over 90, so the bot keeps going roughly the way it was. With turns of up to 180 degrees a bot doubles back half the time and stays near where it started.
+A wandering bot picks a heading and keeps it for 8 to 20 s (160 to 400 ticks, drawn each time), then turns and holds again. How it turns depends on whether a box is in force.
+
+- **With a box** (the rally square, the bot's own box or `bounds`): it turns 30 to 90 degrees, to the left or the right. A turn is never under 30 degrees. It is never over 90, so the bot keeps going roughly the way it was. With turns of up to 180 degrees a bot doubles back half the time and stays near where it started. The headings come from the bot's name through splitmix64.
+- **With no box anywhere**: LoadWalker's wander, so the same name walks the headings the Java bot walks. `java.util.Random` seeded with the name's Java `hashCode`, the first heading drawn on the first tick, a turn of 30 to just under 180 degrees either way, a leg of 160 to 399 ticks, and a step of (`-sin(yaw)`, `cos(yaw)`). The bot logs `Load1 heading yaw=...` at each new leg. Nothing keeps it anywhere: on a mesh give it a box.
 
 Speed is the `bps` of the bot's `add` line (`--bps`, default 2, never under 0.05), in blocks per second. A `speed` command replaces it for every bot.
 
@@ -50,9 +53,31 @@ The box, the first of these that is set:
 
 With no box the bot wanders without limit.
 
-At the edge: when the next step would leave the box, the heading is mirrored on that edge and the bot keeps its speed. It never stops there and never steps outside. A bot that finds itself outside (the box changed, or the server moved it) flies straight to the nearest spot one block inside, then wanders. Its hold timer does not run while it is outside.
+At the edge: when the next step would leave the box, the heading is mirrored on that edge and the bot keeps its speed. It never stops there and never steps outside. A bot that finds itself outside (the box changed, or the server moved it) goes straight to the nearest spot one block inside, then wanders. Its hold timer does not run while it is outside.
 
 The random numbers come from the bot's name: FNV-1a of the name seeds a splitmix64 generator. The same name draws the same headings, holds and rejoin jitter on every platform and in every run. The path still depends on where the server puts the bot and on when commands arrive.
+
+Every 2 s (40 ticks) a wander bot that is not rallied logs `Load1 wander x=... z=... yaw=... y=... standing`. The last word is `standing` or `in the air` (the on-ground flag it last sent) for a bot on the ground, and `flying` for one that flies. At 250 bots that is 125 lines a second in the journal.
+
+## Ground
+
+A `wander` bot that is not rallied, with no `altitude` set and not on its way back from one, stands on the ground. It sends its abilities with the flying bit clear, a position with `onGround` set when its feet are on the ground, no input packet and no arm swing. The server still has to allow flight (`allow-flight=true`, or the flight the mod gives a load-test name): the bot's rises and its walk over water are not a player's physics.
+
+- **Where the ground is.** The bot reads the `MOTION_BLOCKING` heightmap of every chunk the server sends (type id 4; 256 columns of 9 bits packed 7 to a long, 37 longs; the value plus the world's lowest Y, -64, is the first free Y of the column). It keeps 512 bytes a chunk, drops a chunk when the server forgets it, and forgets them all on a respawn packet and on a new connection. It stands on the highest column under its four corners, 0.3 blocks each way, the same support the mod's heightmap snap uses. Leaves and water count: a bot walks over treetops and across the surface of a lake.
+- **Falling.** When the ground under it is lower, the bot falls with the game's gravity (each tick the speed grows by 0.08 and is multiplied by 0.98, to at most 3.92 a tick) and lands on the column. A bot new to the world at y 210 is on the ground about 3 s later.
+- **Rising.** When the ground ahead is higher, the bot stops, rises 0.4 blocks a tick where it stands, and steps forward once its feet are level with the column. The server puts back a player whose move ends inside the side of a block, so the bot never moves into a column that is higher than its feet.
+- **No chunk yet.** Before the first chunk, the server's Y is the ground. Over a column whose chunk has not arrived the bot keeps its height.
+- **Put back from a rise.** When the server puts the bot back within 6 ticks of a rise, the bot rises again. That happens after a server falls behind: it then takes a run of the bot's moves in one tick, and the mod's check for a player standing on air, which looks at where the player was before the move, stands a bot that was half way up a step back down. On the local pair a 2.5 s stop of both servers stood 26 of 100 bots down; each rose again at once.
+- **Under a roof.** The heightmap is the top of the world, so a bot the server placed in a cave or under a tree would rise into the block over its head. A second put-back from a rise within 3 s (60 ticks) of the first is taken for that: the bot walks on at the server's Y for 10 s (200 ticks), or until the ground ahead is at or below its feet, and then goes by the heightmap again.
+- **Something the heightmap does not count.** Snow more than one layer deep, a lily pad, a carpet, an azalea, a flower pot and a few more have a collision box and are not in the heightmap (the game's block tag `blocks_motion_in_heightmap`), so the game would put back a bot that walks into one. A bot put back from a step on level ground rises one block where it stands, walks on at that height for the rest of 12 ticks without saying it is on the ground, and comes down on the far side. No bot met one in the local runs.
+- **The ground went down.** The heightmap is read once, when the chunk arrives, and block changes after that are not followed (a leaf decays, a player digs). A bot that says it stands a block above the real ground would be put down by the mod's heightmap snap. When the server's position is up to two blocks under the heightmap at that spot, the bot lowers the columns under its corners to it and walks on from there. No bot met this in the local runs either.
+- **A server position** (a teleport, a refused move, a respawn) is the new start: the bot waits 2 ticks and walks on from there.
+- **Held in place.** If the bot is within 2 blocks of where it was 10 s (200 ticks) ago, which only happens when the server keeps putting it back, it logs `Load1 wander unstick`, takes a new heading and hops: up 1.25 blocks and down again over 12 ticks, still walking. Ticks spent rising do not count.
+- **The server's abilities packet.** The mod sets a load-test name flying when it joins and each time another server takes it over a line. When that packet's flying bit is not the one the bot last sent, the bot sends its own abilities again.
+- **Other dimensions.** The lowest Y is fixed at -64, the overworld's. In the Nether or the End the bot would stand 64 blocks too low.
+
+`rally` and `altitude` take a wander bot off the ground: it sends the flying bit again and flies as before. `unrally` and `altitude off` put it back, once it is down at its clearance height.
+
 
 How much of a box a bot sees depends on its speed. Measured with the wander code alone, 5,000 names, a 400 x 400 box, 20,000 ticks (1,000 s), starting 100 blocks from a corner, counting names that entered all four quadrants:
 
@@ -68,11 +93,11 @@ At 2 blocks/s a bot flies 2,000 blocks in that time, in legs of 16 to 40 blocks.
 
 ## Altitude
 
-Without an `altitude` command the bot flies at the last server feet Y plus its clearance, as before.
+Without an `altitude` command a `seam`, `triangle` or rallied bot flies at the last server feet Y plus its clearance, as before, and a `wander` bot walks on the ground.
 
 `altitude y` makes every bot fly at feet Y `y`. A bot moves toward that Y by at most 0.4 blocks a tick (8 blocks/s) and then holds it. When the server sends a position, the climb starts again from the server's Y.
 
-`altitude off` goes back to the clearance rule. A bot that is not at its clearance height moves there by at most 0.4 blocks a tick. Once there it follows the clearance rule again, and a new server position is again answered with the whole clearance in one move.
+`altitude off` goes back to the clearance rule. A bot that is not at its clearance height moves there by at most 0.4 blocks a tick. Once there it follows the clearance rule again, and a new server position is again answered with the whole clearance in one move. A `wander` bot then clears its flying bit and falls to the ground from there.
 
 ## Survival
 
@@ -130,7 +155,10 @@ These are the lines to count.
 | `Load1 connecting to 127.0.0.1:25599` | TCP connect started. Printed again for a followed transfer and for a rejoin. |
 | `Load1 login packet, waiting for a position` | Configuration finished, play started, no position yet. |
 | `Load1 at 1990.5000 74.0000 -55.0000` | The server's position packet. x y z are feet, four decimals. This is the line whose x changes side on a crossing the server confirms with a position packet. |
-| `Load1 phase=play placed=1 x=... y=... z=... walkY=... dir=east ... transfers=N rejoins=N deaths=N crossings=N path=seam` | Still in play. Printed once when the bot is first placed on a connection, then every 30 s (600 ticks). Each bot has its own offset into those 600 ticks, taken from its name, so the bots do not all print in the same tick. `y` is the fly height. The four counts are this bot's own. |
+| `Load1 phase=play placed=1 x=... y=... z=... walkY=... dir=east ... transfers=N rejoins=N deaths=N crossings=N path=seam` | Still in play. Printed once when the bot is first placed on a connection, then every 30 s (600 ticks). Each bot has its own offset into those 600 ticks, taken from its name, so the bots do not all print in the same tick. `y` is the fly height, or the feet of a bot on the ground. The four counts are this bot's own. A `wander` bot's line has `heading=<yaw> ground` or `heading=<yaw> flying` after `walkY`. |
+| `Load1 heading yaw=168.691513` | A wander bot with no box started a new leg. |
+| `Load1 wander x=... z=... yaw=... y=... standing` | Every 2 s for a wander bot that is not rallied. See "Wander". |
+| `Load1 wander unstick` | The server kept a bot on the ground within 2 blocks for 10 s. It hops and takes a new heading. |
 | `Load1 east pause start` / `Load1 east pause done east_pauses=1` | Reached the east end of `seam` or a triangle point labeled east. Same shape for `west` and `north`. A pause by itself is not a crossing. |
 | `Load1 blocked at x=1990.5000` | Server x has not moved toward the target. The bot is about to change Z lane. |
 | `Load1 transferred to 127.0.0.1:25600` | The server could not keep the connection and named the next one. The bot joins it and keeps playing. |
@@ -188,13 +216,14 @@ Packet ids are already in `include/PacketIds.hpp` for protocol 777 (Minecraft 26
 
 Both have to pass before any bot touches a mesh. Neither needs a Minecraft server. `ctest` runs both.
 
-`protocol_test` prints `protocol_test: ok`. It takes about 15 s. With one argument it runs one section: `unit`, `basics`, `survival`, `rejoin`, `closed` or `mass`.
+`protocol_test` prints `protocol_test: ok`. It takes about 35 s. With one argument it runs one section: `unit`, `basics`, `ground`, `survival`, `rejoin`, `closed` or `mass`.
 
 | Section | What it checks |
 | --- | --- |
-| `unit` | Several control lines in one buffer and their replies in order. The `stats` reply. Wander: 64 names stepped 20,000 ticks at 10 blocks/s in a 400 x 400 box never leave it and enter all four quadrants; turns of 30 to 90 degrees; holds of 160 to 400 ticks; a bot outside flies straight in; the same name repeats its path. The altitude ramp. The rejoin schedule. Grid cells with negative coordinates. The respawn packet's bytes. The status line's 600-tick cadence. |
-| `basics` | The offline UUID, framing, one `seam` bot's packets (flying bit, airborne move, forward and sprint input, arm swing), its own log file, and that ten bots in one process stay under one Java walker's 512 MB heap. |
-| `survival` | Against a scripted server: `altitude` climbs 0.4 a tick; a kill of another player is ignored; health 0 brings one respawn request with action 0 and no moves; the respawn position brings player-loaded, the flying abilities and `respawned`; a bot outside its box flies back; a `RESPAWN` with no death waits for a position; with no position the bot flies on after 3 s; the crossing counter and its line. |
+| `unit` | Several control lines in one buffer and their replies in order. The `stats` reply. Wander: 64 names stepped 20,000 ticks at 10 blocks/s in a 400 x 400 box never leave it and enter all four quadrants; turns of 30 to 90 degrees; holds of 160 to 400 ticks; a bot outside flies straight in; the same name repeats its path. LoadWalker's wander for `Load1` against values from Java. The heightmap's packing, a chunk body, the fall and the 0.4 rise. A wander bot given a flat chunk lands on it with the flying bit clear. The altitude ramp. The rejoin schedule. Grid cells with negative coordinates. The respawn packet's bytes. The status line's 600-tick cadence. |
+| `basics` | The offline UUID, framing, one `seam` bot's packets (flying bit, airborne move, forward and sprint input, arm swing), its own log file, and that ten wander bots in one process stand (no flying bit, `onGround` set) and stay under one Java walker's 512 MB heap. |
+| `ground` | Against a scripted server: a wander bot in a pit three blocks deep climbs out and walks on for 13 s inside its box; its feet are never below a column its body is over; it rises at most 0.4 a tick and only while standing still; it never hops when nothing is in its way; it answers the server's flying abilities with its own. A second bot under a roof (heightmap 80, server Y 64, every rise refused) rises a second time and then walks on at the server's Y. A third, put back from a step on level ground, goes over a block higher and does not say it stands meanwhile; stood a block under its heightmap by the server, it stays there. |
+| `survival` | Against a scripted server: `altitude` climbs 0.4 a tick inside the bot's box; a kill of another player is ignored; health 0 brings one respawn request with action 0 and no moves; the respawn position brings player-loaded, the flying abilities and `respawned`; a bot outside its box flies back; a `RESPAWN` with no death waits for a position; with no position the bot flies on after 3 s; the crossing counter and its line. |
 | `rejoin` | A transfer uses handshake state 3 and keeps a cookie. After the transfer target drops the socket, the bot comes back to the first server no sooner than 1.4 s later, with state 2 and no cookie. A play disconnect is a second rejoin. |
 | `closed` | 300 bots at a closed port all end as closed with a reason, and a capped `list` ends with `...`. |
 | `mass` | 400 bots on two workers are all placed, and the longest tick pass is under 50 ms. `rally` picks the first ten in play. `list` is in add order. |
@@ -220,9 +249,9 @@ The process exits when that bot ends.
 | `--name` | `Load1` | Offline username. |
 | `--host`, `--port` | `127.0.0.1:25565` | Game server. The control socket is not this port. |
 | `--path` | `seam` | `seam`, `triangle`, or `wander`. |
-| `--waypoints` | empty | `triangle`: `x,y,z,side;...`. `wander`: this bot's box, `minX,minZ,maxX,maxZ`. |
+| `--waypoints` | empty | `triangle`: `x,y,z,side;...`. `wander`: this bot's box, `minX,minZ,maxX,maxZ`; with none, and no `bounds`, LoadWalker's headings. |
 | `--bps` | `2` | Wander speed, blocks per second. |
-| `--clearance` | `8` | Blocks above the last server feet Y. |
+| `--clearance` | `8` | Blocks above the last server feet Y, for a bot that flies. |
 | `--max-seconds` | `180` | Then the bot stops. |
 | `--log` | off | This bot's own copy of its lines. |
 | `--threads` | `1` | Worker threads. Bots are handed out round-robin. |
@@ -282,7 +311,7 @@ quit
 
 A command that cannot be read is answered `err` and a reason: `err unknown`, `err add needs 9 fields`, `err bad number x`, `err bad whole number x`, `err bad port x`, `err unknown phase x`, `err bounds needs min below max`, and so on.
 
-`rally`: a picked bot flies straight to the point at its wander speed, whatever its path (4.2 blocks/s for a `seam` or `triangle` bot, unless `speed` is set). Once within `radius` blocks it wanders inside the square of that half-width around the point. A bot picked while it is logging in again goes there once it is placed. A second `rally` moves the bots it picks and leaves the others where they were sent. After `unrally` a `seam` or `triangle` bot takes up its path from where it is, and a wander bot outside its box flies back in.
+`rally`: a picked bot flies (a wander bot leaves the ground) straight to the point at its wander speed, whatever its path (4.2 blocks/s for a `seam` or `triangle` bot, unless `speed` is set). Once within `radius` blocks it wanders inside the square of that half-width around the point. A bot picked while it is logging in again goes there once it is placed. A second `rally` moves the bots it picks and leaves the others where they were sent. After `unrally` a `seam` or `triangle` bot takes up its path from where it is, and a wander bot falls to the ground and, when it is outside its box, walks back in.
 
 ### stats
 
@@ -299,7 +328,7 @@ The first seven are how many bots are in each phase now.
 | `login` | Connected, login not finished. |
 | `config` | In configuration. |
 | `play` | In play. |
-| `placed` | In play, with a position from the server, and flying. Part of `play`. A bot waiting for a position after a death or a `RESPAWN` is in `play` and not in `placed`. |
+| `placed` | In play, with a position from the server, and moving. Part of `play`. A bot waiting for a position after a death or a `RESPAWN` is in `play` and not in `placed`. |
 | `closed` | Ended, will not retry. |
 | `transfers` | Transfer packets followed, since the process started. |
 | `rejoins` | Rejoins scheduled, since the process started. One per `rejoin N after:` line. |
