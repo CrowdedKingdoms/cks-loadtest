@@ -276,7 +276,7 @@ inline std::array<uint8_t, 16> offlineUuid(std::string_view name) {
 }
 
 template <typename E>
-inline int pid(E e) {
+constexpr int pid(E e) {
   return static_cast<int>(e);
 }
 

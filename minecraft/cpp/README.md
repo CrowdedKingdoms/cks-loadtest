@@ -3,8 +3,10 @@
 One process, many offline Minecraft **26.3** clients. Each client logs in and moves as a
 player's game does. A `seam` or `triangle` bot flies above the last server feet position
 and sends the movement, sprint and arm-swing inputs. A `wander` bot walks on the ground:
-it reads each chunk's heightmap, falls onto it, and rises where the ground does. It does
-not chat, break blocks, or speak the CK UDP protocol.
+it reads each chunk's heightmap and the blocks around its surface, falls onto it, and rises
+where the ground does. On the ground it can be given a role and do what a player does:
+dig and build, pour and take up water and lava, throw levers and lay redstone dust, hit
+mobs, drop and pick up items. It does not chat, run commands, or speak the CK UDP protocol.
 
 - `seam` — east to about x=2013, pause, west to about x=1986, pause, repeat
 - `triangle` — `LT_MC_WAYPOINTS=x,y,z,side;...` (the y is not a fly height)
@@ -21,12 +23,36 @@ with `onGround` clear and the player-abilities flying bit set. The servers run w
 Y check by the clearance.
 
 [CK-MC-LOAD.md](CK-MC-LOAD.md) is the full description: paths, the ground walk, the
-control commands, the lines to count, the tests.
+activities, the control commands, the lines to count, the tests.
 
-Packet ids are generated from the deobfuscated 26.3 common jar:
+## Activities
+
+```text
+activity blocks=0.25,fluids=0.05,redstone=0.05,mobs=0.15,items=0.10
+activity-rate 12
+activity-flow 0.1
+activity-points redstone 1996,64,-40;2003,64,-40
+activity off
+```
+
+`activity` (and `--activity`) gives that share of the wander bots each role, by bot name;
+the rest only wander. `activity-rate` is actions a bot starts in a minute, `activity-flow`
+the share of poured fluids left to flow, `activity-points` block coordinates a role is
+given (redstone bots click them; no bot digs or builds within 6 blocks of one). `stats`
+gains `act_<role>_sent`, `act_<role>_ok` and `act_<role>_refused` for each role, and
+`act_skipped_no_item`, `act_skipped_no_target`, `act_items_picked` and `act_escapes`. A
+bot needs the items for its role in its hotbar: a server gives it none unless it has a
+kit for load accounts. Roles, limits and how each action is confirmed are in
+CK-MC-LOAD.md, "Activities".
+
+Packet ids are generated from the deobfuscated 26.3 common jar, and the block states,
+items and entity types from the game's own registries:
 
 ```bash
 python3 dump_packet_ids.py --jar /path/to/minecraft-common-deobf-26.3.jar --out include/PacketIds.hpp
+S=<a server folder that has started once>
+java -cp "$S/versions/26.3/server-26.3.jar:$(find $S/libraries -name '*.jar' | tr '\n' ':')" \
+     tools/DumpGameIds.java > include/GameIds.hpp
 ```
 
 ## Build

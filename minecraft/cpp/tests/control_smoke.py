@@ -30,6 +30,10 @@ STATS_LIMIT_S = 0.100
 STATS_KEYS = [
     "total", "connecting", "login", "config", "play", "placed", "closed",
     "transfers", "rejoins", "deaths", "respawns", "crossings", "tick_ms_max",
+] + ["act_%s_%s" % (role, what)
+     for role in ("blocks", "fluids", "redstone", "mobs", "items")
+     for what in ("sent", "ok", "refused")] + [
+    "act_skipped_no_item", "act_skipped_no_target", "act_items_picked", "act_escapes",
 ]
 
 

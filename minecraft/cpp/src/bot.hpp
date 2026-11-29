@@ -1,6 +1,8 @@
 #pragma once
 
+#include "activity.hpp"
 #include "logic.hpp"
+#include "world.hpp"
 
 #include <array>
 #include <atomic>
@@ -31,6 +33,10 @@ struct BotSpec {
   std::string logPath;
 };
 
+inline constexpr double kDefaultActionsPerMinute = 12.0;
+inline constexpr double kDefaultFlowShare = 0.1;
+inline constexpr int kPointGuardBlocks = 6;
+
 // Settings every bot of one worker reads. The worker owns the struct and changes it only
 // between ticks, from the commands the control threads hand it.
 struct Shared {
@@ -45,6 +51,18 @@ struct Shared {
   // `grid`. gridGen changes with it, so a bot forgets the cell it had in the old grid.
   Grid grid;
   uint32_t gridGen = 0;
+  // `activity`: the share of the bots given each role. activityGen changes with it, so a
+  // bot looks its role up again.
+  ActivitySpec activity;
+  uint32_t activityGen = 0;
+  // `activity-rate`: actions a bot starts in a minute.
+  double actionsPerMinute = kDefaultActionsPerMinute;
+  // `activity-flow`: the share of the fluids a bot pours that it leaves to flow.
+  double flowShare = kDefaultFlowShare;
+  // `activity-points`: block coordinates given to a role. A redstone bot works the ones in
+  // its reach, and no bot digs, builds or pours within kPointGuardBlocks of any of them.
+  std::array<std::vector<BlockPos>, kRoles> points;
+  uint32_t pointsGen = 0;
 };
 
 enum class BotPhase : uint8_t { Connecting = 0, Login = 1, Config = 2, Play = 3, Closed = 4 };
@@ -209,8 +227,13 @@ class Bot {
   bool abilitiesFlying_ = false;
   // The on-ground flag of the last walk pose.
   bool saidOnGround_ = false;
-  // MOTION_BLOCKING feet Y per chunk. Missing columns are kNoColumn.
-  std::unordered_map<uint64_t, std::array<int16_t, kHeightmapColumns>> ground_;
+  // The bot's feet are at the height it stands at: on the ground, or on a fluid's surface.
+  bool atRest_ = false;
+  // The ground height the bot rested on at its last tick, when it did.
+  double restFeet_ = -1e9;
+  // The chunks the server has sent: each one's MOTION_BLOCKING heightmap, and the blocks
+  // around its surface.
+  World world_;
   // Set while `altitude` is on, and afterwards until the bot is back at the clearance height.
   bool ramping_ = false;
   double serverX_ = 0;
@@ -232,6 +255,8 @@ class Bot {
   double wanderStallZ_ = 0;
   bool wanderStallSet_ = false;
   int wanderStallTicks_ = 0;
+  // Hops in a row that did not get the bot two blocks from where it was held.
+  int heldHops_ = 0;
   double progressX_ = 0;
   bool progressSet_ = false;
   float yaw_ = -90.f;
@@ -279,7 +304,6 @@ class Bot {
   void tickWander();
   // One step of a bot that stands: onto the heightmap, falling with gravity, rising in place.
   void walkOnGround(double dx, double dz, double step);
-  void pruneGround();
   void updateY();
   void noteCell();
   void sayStatus();
@@ -288,10 +312,14 @@ class Bot {
   void sendAbilities();
   // path=wander, not rallied, not climbing to an altitude. Those bots stand on the ground.
   bool groundStand() const;
-  bool columnFeet(double x, double z, int& feet) const;
+  // The first free Y of the column at (x, z). `loose`: a block the heightmap leaves out
+  // stands there, and the Y is one above it.
+  bool columnFeet(double x, double z, int& feet, bool* loose = nullptr) const;
+  // Every column the bot's corners are over at `feet` has a fluid on top.
+  bool onFluid(double x, double z, double feet) const;
   // Highest motion-blocking feet under the bot's corners, or false while a corner's chunk
   // is not in yet. Same reach HeightmapSnap uses (0.3).
-  bool supportFeet(double x, double z, double& feet) const;
+  bool supportFeet(double x, double z, double& feet, bool* loose = nullptr) const;
   // The server has the bot's feet at y, up to two blocks under the heightmap it was sent:
   // lowers the columns under the bot to that. False when the heightmap is not above y.
   bool lowerGround(double x, double y, double z);
@@ -301,6 +329,133 @@ class Bot {
   void lost(const std::string& why);
   void parseWaypoints();
   void parseWanderBox();
+
+  // ----- activities (bot_activity.cpp) -----
+
+  enum class ActKind : uint8_t { None, Dig, Place, Pour, Scoop, Toggle, Dust, Undust, Hit, Drop };
+  // The action under way. One at a time.
+  struct Act {
+    ActKind kind = ActKind::None;
+    Role role = Role::Idle;
+    // The block dug, or clicked on.
+    BlockPos pos;
+    // Where the outcome shows: the block placed, the fluid poured, the lever thrown.
+    BlockPos result;
+    // The state of `result` when the action began (kUnknownState: not kept).
+    uint16_t before = kUnknownState;
+    // The server sent the state of `result` after the action's packet went out.
+    bool told = false;
+    // The sequence of the packet whose acknowledgement settles it. 0: none.
+    int seq = 0;
+    int startTick = 0;
+    // Dig: the tick to say the block is broken. -1: nothing more to send.
+    int stopTick = -1;
+    // The tick the acknowledgement came. -1: not yet.
+    int ackTick = -1;
+    int deadline = 0;
+    int32_t entity = -1;
+    // Pour: take it up again after a moment.
+    bool scoopAfter = false;
+    bool lava = false;
+    int face = kFaceUp;
+    // The bot digging its way out from under a lid. Not one of its role's actions.
+    bool escape = false;
+  };
+  // A tracked entity near the bot: a mob for a `mobs` bot, an item for an `items` bot.
+  struct Ent {
+    int32_t type = 0;
+    // 1/4096 of a block, the unit the server's moves are in.
+    int64_t fx = 0;
+    int64_t fy = 0;
+    int64_t fz = 0;
+    int seenTick = 0;
+  };
+  enum class Try { Started, NoItem, NoTarget, Wait };
+
+  // Their own hand slot, 0 to 8.
+  std::array<Stack, kInventorySlots> inv_{};
+  int held_ = 0;
+  bool creative_ = false;
+  std::unordered_map<int32_t, Ent> ents_;
+  Role role_ = Role::Idle;
+  uint32_t actGen_ = 0xFFFFFFFFu;
+  Act act_;
+  // The tick the next action may start, and the tick a bot waiting for a target gives up.
+  int actNextTick_ = 0;
+  int actGiveUpTick_ = -1;
+  // Block action sequence numbers on this connection: the last sent, the highest acknowledged.
+  int seq_ = 0;
+  int acked_ = 0;
+  // `blocks` alternates digging and placing.
+  bool placeNext_ = false;
+  // `fluids`: the last sources this bot poured and left to flow. It does not take them up.
+  std::array<BlockPos, 8> left_{};
+  size_t leftAt_ = 0;
+  size_t leftCount_ = 0;
+  // `redstone`: the dust this bot laid last, to take up again.
+  bool haveDust_ = false;
+  BlockPos dust_;
+  // The last tick each of the role's points was used.
+  std::vector<int> pointUsed_;
+  uint32_t pointsGen_ = 0xFFFFFFFFu;
+  // Where a `mobs` or `items` bot is walking to, in place of its wander step.
+  bool goalOn_ = false;
+  double goalX_ = 0;
+  double goalZ_ = 0;
+  int goalUntilTick_ = 0;
+  int goalCheckTick_ = 0;
+  // The entity a drop made, to walk back over once it can be picked up.
+  int dropWatchUntil_ = -1;
+
+  void tickActivity();
+  void syncRole();
+  bool actHolds() const;
+  void settleAct();
+  void finishAct(bool ok);
+  void abortAct();
+  void scheduleNext(bool soon);
+  Try tryStart();
+  Try startBlocks();
+  Try startFluids();
+  Try startRedstone();
+  Try startMobs();
+  Try startItems();
+  void beginDig(const BlockPos& pos, Role role, ActKind kind);
+  // Held under a block (lava that set over the bot's head): breaks the block above it.
+  void digOut();
+  void beginUseOn(ActKind kind, Role role, const BlockPos& pos, int face, const BlockPos& result, float cy);
+  void beginPour(const BlockPos& ground, bool lava, bool scoopAfter);
+  void beginScoop(const BlockPos& source, bool lava);
+  int nextSeq() { return ++seq_; }
+  void selectSlot(int slot);
+  int findHotbar(int item) const;
+  int findHotbarCube() const;
+  int findFreeHand() const;
+  bool inBounds(double x, double z) const;
+  bool guarded(const BlockPos& pos) const;
+  bool overMe(int x, int z) const;
+  double eyeDistance(double x, double y, double z) const;
+  bool clearSight(double x, double y, double z) const;
+  void faceTo(double x, double z);
+  void updateGoal();
+  void clearActivityState();
+  // Packets the activities read.
+  void onChunk(const uint8_t* body, size_t len);
+  void onBlockChange(int x, int y, int z, uint32_t state);
+  void onBlockUpdate(const uint8_t* body, size_t len);
+  void onSectionUpdate(const uint8_t* body, size_t len);
+  void onBlockAck(const uint8_t* body, size_t len);
+  void onContainerContent(const uint8_t* body, size_t len);
+  void onContainerSlot(const uint8_t* body, size_t len);
+  void onInventorySlot(const uint8_t* body, size_t len);
+  void onAddEntity(const uint8_t* body, size_t len);
+  void onRemoveEntities(const uint8_t* body, size_t len);
+  void onMoveEntity(const uint8_t* body, size_t len);
+  void onEntitySync(const uint8_t* body, size_t len, bool teleport);
+  void onTakeItem(const uint8_t* body, size_t len);
+  void onHurt(int32_t entity);
+  void onSpawnInfo(Reader& in);
+  bool tracksEntities() const { return role_ == Role::Mobs || role_ == Role::Items; }
 };
 
 }  // namespace ckmc

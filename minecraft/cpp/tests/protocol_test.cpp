@@ -1,4 +1,7 @@
 #include "bot.hpp"
+#include "world.hpp"
+#include "game.hpp"
+#include "activity.hpp"
 #include "buf.hpp"
 #include "control.hpp"
 #include "fleet.hpp"
@@ -524,14 +527,42 @@ static void testStatsFormat() {
   s.respawns = 8;
   s.crossings = 1234;
   s.tickMsMax = 6;
+  s.actSent = {0, 11, 12, 13, 14, 15};
+  s.actOk = {0, 21, 22, 23, 24, 25};
+  s.actRefused = {0, 31, 32, 33, 34, 35};
+  s.actSkippedNoItem = 41;
+  s.actSkippedNoTarget = 42;
+  s.actItemsPicked = 43;
+  s.actEscapes = 44;
   std::string got = formatStats(s);
   std::string want = "ok total=400 connecting=3 login=2 config=1 play=390 placed=388 closed=4 transfers=17 rejoins=5 "
-                     "deaths=9 respawns=8 crossings=1234 tick_ms_max=6";
+                     "deaths=9 respawns=8 crossings=1234 tick_ms_max=6 "
+                     "act_blocks_sent=11 act_blocks_ok=21 act_blocks_refused=31 "
+                     "act_fluids_sent=12 act_fluids_ok=22 act_fluids_refused=32 "
+                     "act_redstone_sent=13 act_redstone_ok=23 act_redstone_refused=33 "
+                     "act_mobs_sent=14 act_mobs_ok=24 act_mobs_refused=34 "
+                     "act_items_sent=15 act_items_ok=25 act_items_refused=35 "
+                     "act_skipped_no_item=41 act_skipped_no_target=42 act_items_picked=43 act_escapes=44";
   check(got == want, "formatStats: " + got);
-  check(formatStats(FleetStats{}) ==
-            "ok total=0 connecting=0 login=0 config=0 play=0 placed=0 closed=0 transfers=0 rejoins=0 deaths=0 "
-            "respawns=0 crossings=0 tick_ms_max=0",
+  // A flat list of key=number, so a tool that sums the generators needs no change per key.
+  std::string zeros = formatStats(FleetStats{});
+  check(zeros.rfind("ok total=0 connecting=0 login=0 config=0 play=0 placed=0 closed=0 transfers=0 rejoins=0 deaths=0 "
+                    "respawns=0 crossings=0 tick_ms_max=0 act_blocks_sent=0 ",
+                    0) == 0,
         "formatStats: zeros");
+  size_t fields = 0;
+  for (size_t at = zeros.find(' '); at != std::string::npos; at = zeros.find(' ', at + 1)) {
+    size_t eq = zeros.find('=', at);
+    size_t end = zeros.find(' ', at + 1);
+    check(eq != std::string::npos && (end == std::string::npos || eq < end), "formatStats: a field with no =");
+    std::string value = zeros.substr(eq + 1, end == std::string::npos ? std::string::npos : end - eq - 1);
+    check(value == "0", "formatStats: a value that is not a number: " + value);
+    fields++;
+  }
+  check(fields == 13 + 15 + 4, "formatStats: " + std::to_string(fields) + " fields");
+  for (int role = 0; role < kRoles; role++) {
+    check(std::string(roleName(static_cast<Role>(role))) == kRoleNames[role], "role names");
+  }
 }
 
 static double angleBetween(double a, double b) {
@@ -1292,7 +1323,7 @@ static void testGroundWalk() {
     Move m;
     if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT) && readMove(body, m)) {
       moves.push_back(m);
-      if (m.y == 67.0 && !m.airborne && support(m.x, m.z) == 67) out = true;
+      if (std::fabs(m.y - 67.0) < 1e-6 && !m.airborne && support(m.x, m.z) == 67) out = true;
     }
     return out && moves.size() >= 260;
   });
@@ -1313,7 +1344,7 @@ static void testGroundWalk() {
     if (m.y > was.y) {
       rose = true;
       check(dist < 1e-9, "ground: moved sideways while rising");
-      check(m.airborne || m.y == 67.0, "ground: said it stood while rising");
+      check(m.airborne, "ground: said it stood while rising");
     }
   }
   check(rose, "ground: never rose");
@@ -1402,7 +1433,7 @@ static void testGroundWalk() {
     Move m;
     if (id != pid(SbPlay::MOVE_PLAYER_POS_ROT) || !readMove(body, m)) return false;
     if (!putBack) {
-      if (m.y == 64.0 && ++level0 == 10) {
+      if (std::fabs(m.y - 64.0) < 1e-6 && ++level0 == 10) {
         putBack = true;
         sendPacket(r, pid(CbPlay::PLAYER_POSITION), positionBody(40, last.x, 64.0, last.z));
       }
@@ -1424,19 +1455,21 @@ static void testGroundWalk() {
   sendPacket(r, pid(CbPlay::PLAYER_POSITION), positionBody(41, 8.5, 63.0, 8.5));
   sendPacket(r, pid(CbPlay::KEEP_ALIVE), keep);
   bool marked = false;
-  bool first = true;
-  Move lowered;
+  std::vector<Move> lowered;
   collect(r, kPatienceMs, [&](int id, Buf& body) {
     if (id == pid(SbPlay::KEEP_ALIVE) && body.rI64() == 4411) marked = true;
     Move m;
     if (!marked || id != pid(SbPlay::MOVE_PLAYER_POS_ROT) || !readMove(body, m)) return false;
-    if (first) lowered = m;
-    first = false;
-    return true;
+    lowered.push_back(m);
+    return lowered.size() >= 2;
   });
-  check(!first, "ground: no move after the server lowered the bot");
-  check(lowered.y == 63.0 && !lowered.airborne, "ground: stood a block under its heightmap by the server, the bot went to y " +
-                                                   std::to_string(lowered.y));
+  check(lowered.size() >= 2, "ground: no move after the server lowered the bot");
+  check(std::fabs(lowered[0].y - 63.0) < 1e-6 && std::fabs(lowered[1].y - 63.0) < 1e-6,
+        "ground: stood a block under its heightmap by the server, the bot went to y " + std::to_string(lowered[0].y) + " and " +
+            std::to_string(lowered[1].y));
+  // On the ground from the tick after it comes to rest, and a hair into it.
+  check(lowered[0].airborne && !lowered[1].airborne, "ground: the bot says it stands in the move that lands");
+  check(lowered[1].y < 63.0, "ground: the bot stands exactly on the surface");
 
   fleet.stopAll();
   fleet.stop();
@@ -1767,6 +1800,8 @@ static void testBasics() {
   ::close(lst2);
 }
 
+#include "activity_tests.inc"
+
 int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
   rlimit lim{};
@@ -1779,7 +1814,7 @@ int main(int argc, char** argv) {
   Journal::get().open(kJournalPath);
 
   // With no argument every section runs. One argument names the only section to run:
-  // unit, basics, ground, survival, rejoin, closed or mass.
+  // unit, basics, ground, activity, survival, rejoin, closed or mass.
   std::string only = argc > 1 ? argv[1] : "";
   auto wanted = [&](const char* section) { return only.empty() || only == section; };
 
@@ -1796,12 +1831,25 @@ int main(int argc, char** argv) {
     testGrid();
     testRespawnPacket();
     testStatusCadence();
+    testGameTables();
+    testActivitySpec();
+    testActionBodies();
+    testStacks();
+    testWorld();
     std::cout << "protocol_test: unit tests ok\n";
   }
   if (wanted("basics")) testBasics();
   if (wanted("ground")) {
     testGroundWalk();
     std::cout << "protocol_test: ground ok\n";
+  }
+  if (wanted("activity")) {
+    testBlocksRole();
+    testFluidsRole();
+    testRedstoneRole();
+    testMobsRole();
+    testItemsRole();
+    std::cout << "protocol_test: activity ok\n";
   }
   if (wanted("survival")) {
     testSurvival();
@@ -1816,6 +1864,7 @@ int main(int argc, char** argv) {
     std::cout << "protocol_test: closed bots ok\n";
   }
   if (wanted("mass")) {
+    testFourHundredActive();
     testFourHundred();
     std::cout << "protocol_test: after 400 bots VmRSS_kB=" << selfRssKb() << "\n";
   }
