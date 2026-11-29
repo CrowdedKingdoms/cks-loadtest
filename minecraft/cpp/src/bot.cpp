@@ -55,8 +55,11 @@ constexpr size_t kMaxOutBytes = 1024 * 1024;
 // One readable event reads at most this many 64 KB blocks, so one busy socket cannot hold the worker.
 constexpr int kMaxReadRounds = 64;
 constexpr size_t kInShrinkBytes = 256 * 1024;
-// A standing wander bot put back by the server within this many ticks of rising was under a roof.
-constexpr int kRiseRefusedTicks = 3;
+// A standing wander bot put back by the server within this many ticks of rising was put
+// back from the rise. A relay between two servers adds a few ticks each way.
+constexpr int kRiseRefusedTicks = 6;
+// Two such put-backs within this many ticks are a roof.
+constexpr int kRoofTicks = 60;
 // How long it then walks at the server's Y before it tries the heightmap again.
 constexpr int kCoverTicks = 200;
 // A server position this far or less under the heightmap is the ground having gone down.
@@ -213,6 +216,7 @@ void Bot::resetConnection() {
   fallVy_ = 0;
   coverTicks_ = 0;
   liftTicks_ = 0;
+  riseRefusedTick_ = -1000000;
   jumpUnstick_ = 0;
   wanderStallSet_ = false;
   in_.clear();
@@ -820,6 +824,7 @@ void Bot::onRespawnPacket() {
   fallVy_ = 0;
   coverTicks_ = 0;
   liftTicks_ = 0;
+  riseRefusedTick_ = -1000000;
   jumpUnstick_ = 0;
   wanderStallSet_ = false;
   needLoaded_ = true;
@@ -903,13 +908,17 @@ void Bot::onPosition(const uint8_t* body, size_t len) {
     // A teleport is the new start. The next wander tick falls from here onto the heightmap.
     y_ = ny;
     fallVy_ = 0;
-    if (wasPlaced && ticks_ - lastRiseTick_ <= kRiseRefusedTicks) {
-      // Put back while it was rising: there is a block over its head. Walk at the server's Y.
-      coverTicks_ = kCoverTicks;
-      liftTicks_ = 0;
-    } else if (wasPlaced && coverTicks_ == 0 && lowerGround(nx, ny, nz)) {
+    if (wasPlaced && coverTicks_ == 0 && lowerGround(nx, ny, nz)) {
       // The server stood the bot lower than the heightmap it was sent: a block has gone
       // since (a leaf, snow). The columns under it are now as low as the server says.
+      liftTicks_ = 0;
+    } else if (wasPlaced && ticks_ - lastRiseTick_ <= kRiseRefusedTicks) {
+      // Put back while it was rising, or just after. Once is the server having stood it
+      // down (the mod's heightmap snap, after a server that fell behind takes a run of
+      // moves in one tick): the bot rises again. Twice running is a block over its head:
+      // it walks at the server's Y.
+      if (ticks_ - riseRefusedTick_ <= kRoofTicks) coverTicks_ = kCoverTicks;
+      riseRefusedTick_ = ticks_;
       liftTicks_ = 0;
     } else if (wasPlaced && coverTicks_ == 0 && std::fabs(ny - prevY) < 1.5 && std::hypot(nx - prevX, nz - prevZ) < 1.5) {
       // Put back from a step on level ground: something the heightmap does not count is in

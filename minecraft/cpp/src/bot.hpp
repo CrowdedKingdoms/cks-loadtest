@@ -221,6 +221,8 @@ class Bot {
   // Ticks left of walking at the server's Y, after the server refused a rise.
   int coverTicks_ = 0;
   int lastRiseTick_ = -1000000;
+  // The last time the server put the bot back from a rise.
+  int riseRefusedTick_ = -1000000;
   // Ticks left of walking a block above liftY_ - 1, after the server refused a level step.
   int liftTicks_ = 0;
   double liftY_ = 0;

@@ -1374,7 +1374,9 @@ static void testGroundWalk() {
   });
   check(refused, "ground: the bot under a roof never tried to rise");
   check(level >= 60, "ground: after a refused rise the bot did not walk on at the server's Y");
-  check(lifted <= 3, "ground: the bot kept rising into the roof, " + std::to_string(lifted) + " times");
+  // One rise refused is tried again (a server may only have stood the bot down); the second is a roof.
+  check(lifted >= 2, "ground: one refused rise was taken for a roof");
+  check(lifted <= 8, "ground: the bot kept rising into the roof, " + std::to_string(lifted) + " moves");
 
   fleet.stopAll();
   waitFor([&] { return fleet.stats().closed == 2; }, kPatienceMs, "ground: second stop-all");
