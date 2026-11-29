@@ -548,6 +548,22 @@ static void packColumn(uint64_t* data, int localX, int localZ, int raw) {
   data[cell] |= static_cast<uint64_t>(raw) << bit;
 }
 
+// A level-chunk body as far as the heightmaps: every column's feet Y from `feetAt(lx, lz)`.
+static Buf heightChunk(int cx, int cz, const std::function<int(int, int)>& feetAt) {
+  uint64_t data[kHeightmapLongs] = {};
+  for (int lz = 0; lz < 16; lz++) {
+    for (int lx = 0; lx < 16; lx++) packColumn(data, lx, lz, feetAt(lx, lz) - kOverworldMinY);
+  }
+  Buf body;
+  body.wI32(cx);
+  body.wI32(cz);
+  body.wVar(1);
+  body.wVar(static_cast<uint32_t>(kMotionBlockingId));
+  body.wVar(static_cast<uint32_t>(kHeightmapLongs));
+  for (int i = 0; i < kHeightmapLongs; i++) body.wI64(static_cast<int64_t>(data[i]));
+  return body;
+}
+
 static Buf flatChunk(int cx, int cz, int feetY) {
   uint64_t data[kHeightmapLongs] = {};
   int raw = feetY - kOverworldMinY;
@@ -1082,6 +1098,9 @@ static void testSurvival() {
     double dist = std::hypot(moves[i].x - moves[i - 1].x, moves[i].z - moves[i - 1].z);
     check(std::fabs(dist - 0.1) < 1e-6, "survival: wander step " + std::to_string(dist));
   }
+  for (const Move& m : moves) {
+    check(m.x >= 1985 && m.x <= 1995 && m.z >= -60 && m.z <= -50, "survival: left its own box");
+  }
   // 64.4, 64.8, ... 70.0 is fifteen moves, and four more at 70 make the five that end the wait.
   check(moves.size() >= 19, "survival: the 6-block climb took " + std::to_string(moves.size() - 4) + " moves, not 15");
 
@@ -1151,6 +1170,8 @@ static void testSurvival() {
     check(std::fabs(moves[i].y - moves[i - 1].y) <= 0.4 + 1e-9, "survival: climbed more than 0.4 after the respawn");
     double dist = std::hypot(moves[i].x - moves[i - 1].x, moves[i].z - moves[i - 1].z);
     check(std::fabs(dist - 0.1) < 1e-6, "survival: wander step after respawn " + std::to_string(dist));
+    // 55 blocks east of its box: every step goes back west.
+    check(moves[i].x < moves[i - 1].x, "survival: outside its box the bot flies straight back");
   }
 
   // A respawn packet with no death. The keep-alive answer marks the point the bot has read it.
@@ -1213,13 +1234,151 @@ static void testSurvival() {
   check(journalCount("Surv1 crossed c1559->c1560") == 1, "survival: the crossed line");
   check(journalCount("Surv1 respawn packet, waiting for a position") == 2, "survival: the respawn packet lines");
   check(journalCount("Surv1 no position after respawn, flying on") == 1, "survival: the fly-on line");
-  check(journalCount("Surv1 box off") == 1, "survival: wander has no box");
+  check(journalCount("Surv1 box 1985.0000 -60.0000 1995.0000 -50.0000") == 1, "survival: the box line");
 
   fleet.stopAll();
   waitFor([&] { return fleet.stats().closed == 1; }, kPatienceMs, "survival: stop-all");
   check(fleet.list("closed") == "ok Surv1:stopped", "survival: list closed is " + fleet.list("closed"));
   fleet.stop();
   ::close(p.fd);
+  ::close(lst);
+}
+
+// A wander bot on real ground, against a scripted server: a pit it has to climb out of, a
+// box it stays in, a server that puts it into flight, 13 s with nothing in its way, and a
+// server that refuses a rise.
+static void testGroundWalk() {
+  int port = 0;
+  int lst = listenEphemeral(port);
+  Fleet fleet(1);
+  fleet.start();
+  BotSpec spec;
+  spec.name = "Pit1";
+  spec.host = "127.0.0.1";
+  spec.port = port;
+  spec.path = "wander";
+  spec.waypoints = "2,2,14,14";
+  spec.bps = 2;
+  spec.clearance = 8;
+  spec.maxSeconds = 120;
+  spec.logPath = "/dev/null";
+  fleet.add(spec);
+
+  Peer p;
+  p.fd = acceptWithin(lst, kPatienceMs);
+  if (p.fd < 0) fail("ground: no connection");
+  JoinOptions o;
+  o.x = 8.5;
+  o.y = 64.0;
+  o.z = 8.5;
+  joinWorld(p, o);
+  // Three columns by three at feet 64 around the bot, everything else three blocks higher.
+  auto feetAt = [](int lx, int lz) { return (lx >= 7 && lx <= 9 && lz >= 7 && lz <= 9) ? 64 : 67; };
+  sendPacket(p, pid(CbPlay::LEVEL_CHUNK_WITH_LIGHT), heightChunk(0, 0, feetAt));
+  // The highest column under a player standing at (x, z), as the server would find it.
+  auto support = [&](double x, double z) {
+    int top = 0;
+    for (double dx : {-0.3 + 1e-5, 0.3 - 1e-5}) {
+      for (double dz : {-0.3 + 1e-5, 0.3 - 1e-5}) {
+        top = std::max(top, feetAt(static_cast<int>(std::floor(x + dx)), static_cast<int>(std::floor(z + dz))));
+      }
+    }
+    return top;
+  };
+
+  std::vector<Move> moves;
+  bool out = false;
+  collect(p, kPatienceMs, [&](int id, Buf& body) {
+    Move m;
+    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT) && readMove(body, m)) {
+      moves.push_back(m);
+      if (m.y == 67.0 && !m.airborne && support(m.x, m.z) == 67) out = true;
+    }
+    return out && moves.size() >= 260;
+  });
+  check(out, "ground: the bot did not climb out of the pit");
+  check(moves.size() >= 260, "ground: the bot stopped walking");
+  bool rose = false;
+  for (size_t i = 0; i < moves.size(); i++) {
+    const Move& m = moves[i];
+    check(m.x >= 2 && m.x <= 14 && m.z >= 2 && m.z <= 14, "ground: left its box at " + std::to_string(m.x) + " " + std::to_string(m.z));
+    // Never inside the side of a block: the feet are at or above every column the body is over.
+    check(m.y + 1e-6 >= support(m.x, m.z),
+          "ground: at y " + std::to_string(m.y) + " inside a column of " + std::to_string(support(m.x, m.z)));
+    if (i == 0) continue;
+    const Move& was = moves[i - 1];
+    double dist = std::hypot(m.x - was.x, m.z - was.z);
+    check(dist <= 0.1 + 1e-6, "ground: a step of " + std::to_string(dist));
+    check(m.y - was.y <= 0.4 + 1e-9, "ground: rose " + std::to_string(m.y - was.y) + " in one tick");
+    if (m.y > was.y) {
+      rose = true;
+      check(dist < 1e-9, "ground: moved sideways while rising");
+      check(m.airborne || m.y == 67.0, "ground: said it stood while rising");
+    }
+  }
+  check(rose, "ground: never rose");
+  // 13 s of walking with nothing in the way: no hop, no step back to where the server last put it.
+  check(journalCount("Pit1 wander unstick") == 0, "ground: an unobstructed bot hopped");
+
+  // The server puts the player into flight (a load-test name, on a join or over a line).
+  // The bot says again that it is not flying.
+  Buf fly;
+  fly.wU8(0x02 | 0x04);
+  fly.wF32(0.05f);
+  fly.wF32(0.1f);
+  sendPacket(p, pid(CbPlay::PLAYER_ABILITIES), fly);
+  bool landed = false;
+  bool flew = false;
+  collect(p, kPatienceMs, [&](int id, Buf& body) {
+    if (id == pid(SbPlay::PLAYER_ABILITIES) && !body.b.empty()) {
+      if (body.b[0] & 0x02) flew = true;
+      else landed = true;
+    }
+    return landed;
+  });
+  check(landed && !flew, "ground: the bot did not answer the server's flight with its own abilities");
+
+  fleet.stopAll();
+  waitFor([&] { return fleet.stats().closed == 1; }, kPatienceMs, "ground: stop-all");
+  ::close(p.fd);
+
+  // Under a roof: the heightmap says 80, the server has the bot at 64 and puts it back when
+  // it rises. The bot then walks at the server's Y.
+  spec.name = "Roof1";
+  spec.waypoints = "-";
+  fleet.add(spec);
+  Peer q;
+  q.fd = acceptWithin(lst, kPatienceMs);
+  if (q.fd < 0) fail("ground: no second connection");
+  joinWorld(q, o);
+  for (int cx = -1; cx <= 1; cx++) {
+    for (int cz = -1; cz <= 1; cz++) sendPacket(q, pid(CbPlay::LEVEL_CHUNK_WITH_LIGHT), flatChunk(cx, cz, 80));
+  }
+  bool refused = false;
+  int level = 0;
+  int lifted = 0;
+  uint32_t teleport = 20;
+  collect(q, kPatienceMs, [&](int id, Buf& body) {
+    Move m;
+    if (id != pid(SbPlay::MOVE_PLAYER_POS_ROT) || !readMove(body, m)) return false;
+    if (m.y > 64.0 + 1e-9) {
+      // Each rise is refused, as a block over the head refuses it.
+      lifted++;
+      refused = true;
+      level = 0;
+      sendPacket(q, pid(CbPlay::PLAYER_POSITION), positionBody(teleport++, m.x, 64.0, m.z));
+    } else if (refused) {
+      level++;
+    }
+    return level >= 60;
+  });
+  check(refused, "ground: the bot under a roof never tried to rise");
+  check(level >= 60, "ground: after a refused rise the bot did not walk on at the server's Y");
+  check(lifted <= 3, "ground: the bot kept rising into the roof, " + std::to_string(lifted) + " times");
+
+  fleet.stopAll();
+  fleet.stop();
+  ::close(q.fd);
   ::close(lst);
 }
 
@@ -1558,7 +1717,7 @@ int main(int argc, char** argv) {
   Journal::get().open(kJournalPath);
 
   // With no argument every section runs. One argument names the only section to run:
-  // unit, basics, survival, rejoin, closed or mass.
+  // unit, basics, ground, survival, rejoin, closed or mass.
   std::string only = argc > 1 ? argv[1] : "";
   auto wanted = [&](const char* section) { return only.empty() || only == section; };
 
@@ -1578,6 +1737,10 @@ int main(int argc, char** argv) {
     std::cout << "protocol_test: unit tests ok\n";
   }
   if (wanted("basics")) testBasics();
+  if (wanted("ground")) {
+    testGroundWalk();
+    std::cout << "protocol_test: ground ok\n";
+  }
   if (wanted("survival")) {
     testSurvival();
     std::cout << "protocol_test: survival ok\n";
