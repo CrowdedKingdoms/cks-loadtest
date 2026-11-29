@@ -110,8 +110,9 @@ class Bots:
     """Answers like the load client's control port: one reply line a command line. `stats` counts up a little each
     time it is asked; an `activity` this client does not know is answered `err unknown` when asked to (old)."""
 
-    def __init__(self, old=False, play=100, drop_after=None):
+    def __init__(self, old=False, play=100, drop_after=None, turn_away=()):
         self.lines, self.old, self.play, self.asked, self.drop_after = [], old, play, 0, drop_after
+        self.turn_away, self.closed = set(turn_away), ["Load1:stopped"]
         self.lock = threading.Lock()
         outer = self
 
@@ -144,6 +145,10 @@ class Bots:
                         f"act_skipped_no_item={n}")
             if self.old and line.split()[0].startswith("activity"):
                 return "err unknown"
+            if line == "list closed":
+                return "ok " + ",".join(self.closed) if self.closed else "ok"
+            if line.startswith("add ") and line.split()[1] in self.turn_away:
+                self.closed.append(line.split()[1] + ":connection closed")
             return "ok"
 
     def close(self):
@@ -362,25 +367,34 @@ def test_bots():
         mesh.CONTROL_PORT, kept = bots.port, mesh.CONTROL_PORT
         try:
             with quiet() as (out, _):
-                mesh.main(["bots", "--run", str(run), "--count", "4", "--wave", "4", "--wave-seconds", "0", "--roam"])
+                mesh.main(["bots", "--run", str(run), "--count", "4", "--wave", "4", "--wave-seconds", "0", "--roam", "--check-seconds", "0"])
             check("altitude 210" in bots.lines and "altitude 210" in out.getvalue(), "flying bots are told the payload's height")
             adds = [line for line in bots.lines if line.startswith("add ")]
             equal((len(adds), adds[0].split()[4:7]), (4, ["wander", "4.0", "0"]), "four wander bots, clearance 0")
             bots.lines.clear()
             with quiet():
-                mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "5", "--wave-seconds", "0", "--ground", "--activity", "blocks=3,fluids=1", "--activity-rate", "6",
+                mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "5", "--wave-seconds", "0", "--check-seconds", "0", "--ground", "--activity", "blocks=3,fluids=1", "--activity-rate", "6",
                            "--activity-points", "redstone=2001,70,-900;2003,70,-900"])
-            order = [line for line in bots.lines if not line.startswith("add ")]
+            order = [line for line in bots.lines if not line.startswith("add ") and line != "list closed"]
             equal(order, ["grid 1808 -1056 192 2 1", "altitude off", "activity-points redstone 2001,70,-900;2003,70,-900", "activity-rate 6", "activity blocks=3,fluids=1"],
                   "ground bots: no altitude; then the places, the rate and the mix, after the adds")
             check(bots.lines.index("activity blocks=3,fluids=1") > max(i for i, line in enumerate(bots.lines) if line.startswith("add ")), "the activity is set once the bots are added")
             check("no --clearance" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--ground", "--clearance", "8"])), "--ground with a clearance is refused")
+            bots.turn_away = {"Load7", "Load8"}
+            with quiet() as (_, err):
+                mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "7", "--wave-seconds", "0", "--check-seconds", "0"])
+            check("2 of the 3 are closed already and will not be tried again (connection closed: 2): Load7, Load8" in err.getvalue(),
+                  f"bots a server turned away at login are named: {err.getvalue()}")
+            bots.turn_away = set()
+            with quiet() as (_, err):
+                mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "7", "--wave-seconds", "0", "--check-seconds", "0"])
+            check("closed already" not in err.getvalue(), "an earlier closing of the same name is not counted again")
             with quiet() as (out, _):
                 mesh.main(["botctl", "--run", str(run), "--sum", "stats"])
             check("act_blocks_ok=10" in out.getvalue() and "act_skipped_no_item=1" in out.getvalue() and "play=100" in out.getvalue(), "botctl --sum stats adds the act_ keys up")
             old = Bots(old=True)
             mesh.CONTROL_PORT = old.port
-            equal(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--wave-seconds", "0", "--activity", "blocks=1"]), 1, "a load client without activities is an error, not silence")
+            equal(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--wave-seconds", "0", "--check-seconds", "0", "--activity", "blocks=1"]), 1, "a load client without activities is an error, not silence")
             old.close()
         finally:
             mesh.CONTROL_PORT = kept

@@ -283,12 +283,14 @@ def span(pair):
     return cell(pair["least"]) if pair["least"] == pair["most"] else f"{cell(pair['least'])} to {cell(pair['most'])}"
 
 
-def group_cell(change, most=12):
-    """A meter group's change in a few words: what is there now, the counts that moved (the largest first, times as
-    milliseconds), then readings as median (worst). No more than `most` counts: the rest is in ladder.json."""
+def group_cell(change, most=8):
+    """A meter group's change in a few words: what is there now (when the group has few such keys), the counts that
+    moved (the largest first, times as milliseconds), then readings as median (worst). No more than `most` counts
+    and three readings: the rest is in ladder.json."""
     if not change:
         return ""
-    parts = [f"{key} {meshlib.show(value['now'], True)} now" for key, value in change.items() if "now" in value and value["now"]]
+    now = [f"{key} {meshlib.show(value['now'], True)} now" for key, value in change.items() if "now" in value and value["now"]]
+    parts = now if len(now) <= 3 else []
     moved = sorted(((key, value) for key, value in change.items() if value.get("sum")), key=lambda item: -item[1]["sum"])
     for key, value in moved[:most]:
         if key.endswith("Us"):
@@ -298,10 +300,9 @@ def group_cell(change, most=12):
         parts.append(text + (f" (most on {value['worstServer']})" if value["worst"] != value["sum"] else ""))
     if len(moved) > most:
         parts.append(f"and {len(moved) - most} more")
-    for key, value in change.items():
-        if "median" in value and (value["median"] or value["worst"]):
-            parts.append(f"{key} {meshlib.show(value['median'])} (worst {meshlib.show(value['worst'])} on {value['worstServer']})")
-    return "; ".join(parts) or "all 0"
+    readings = [f"{key} {meshlib.show(value['median'])} (worst {meshlib.show(value['worst'])} on {value['worstServer']})"
+                for key, value in change.items() if "median" in value and (value["median"] or value["worst"])]
+    return "; ".join(parts + readings[:3]) or "all 0"
 
 
 def signin_cell(change):
@@ -371,9 +372,10 @@ def markdown(ladder):
             notes.append(f"- {row['step']} was measured on another payload: sessions {measured.get('sessionMode')}, jar `{measured.get('sha256')}`, label {measured.get('label') or '(none)'}.")
     if notes:
         out += [""] + notes
-    out += ["", "Players in play, crossings and joined again are the load clients' counts. Sign-ins are the servers' to CK during the step. The fleet session's and the features' numbers are what the "
+    out += ["", "Players in play, crossings and joined again are the load clients' counts. Sign-ins are the servers' to CK during the step. The fleet session's numbers are what the "
             "step added to the servers' counters (a server that started again counts from 0); a percentile is the median over servers at the step's "
-            "end and the worst of any server in any reading.", ""]
+            "end and the worst of any server in any reading. The features' numbers are every meter line of the step added up over the servers (the "
+            "largest first, times in ms, the rest in ladder.json), and a longest is the longest of any line.", ""]
     return "\n".join(out)
 
 

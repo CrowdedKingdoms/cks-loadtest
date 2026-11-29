@@ -511,8 +511,13 @@ def cmd_up(args):
             wait_for(folder / "server.log", r"Done \(", 600, starts[server["id"]])
             template = folder
     for server in servers:
-        if wait_for(local_folder(run, server) / "server.log", r"Done \(", 600, starts[server["id"]]) is None:
-            print(f"{server['id']} did not finish starting; see {local_folder(run, server) / 'server.log'}")
+        log = local_folder(run, server) / "server.log"
+        if wait_for(log, r"Done \(", 600, starts[server["id"]]) is None:
+            print(f"{server['id']} did not finish starting; see {log}")
+        elif wait_for(log, r"Crowded Kingdoms meter:", 40, starts[server["id"]]) is None:
+            # The game says Done a moment before the mod takes logins; its first meter line (ten seconds of ticks)
+            # says it is running. A bot that joins in between is closed by the server and is not retried.
+            print(f"{server['id']} is up but has written no meter line yet; give it a moment before `bots`")
 
 
 def wait_for(path, pattern, seconds, start=0):
@@ -1568,6 +1573,19 @@ def points_of(args_points, files):
     return points
 
 
+def closed_bots(run, mesh):
+    """{name: [reasons]} of the bots every load client lists as closed (ended, not retried), `stopped` ones left out."""
+    gens = generators(run, mesh)
+    replies = each(gens, lambda gen: control(gen["ssh"], CONTROL_PORT, ["list closed"])[0], "bots", workers=max(1, len(gens)))
+    out = {}
+    for reply in replies.values():
+        for item in reply[3:].split(",") if reply.startswith("ok ") else []:
+            name, _, reason = item.partition(":")
+            if name and name != "..." and reason != "stopped":
+                out.setdefault(name, []).append(reason)
+    return out
+
+
 def cmd_bots(args):
     run = Path(args.run)
     mesh = load(run)
@@ -1618,9 +1636,23 @@ def cmd_bots(args):
             time.sleep(args.wave_seconds)
         return added
 
+    before = {} if args.start else closed_bots(run, mesh)
     done = each(gens, add, "bots", workers=len(gens))
     print(f"bots: added {sum(done.values())} of {args.count} ({settings['botPrefix']}{first}..{settings['botPrefix']}{last}) over {len(gens)} generator(s), "
           f"{'roaming the grid' if args.roam else 'each in its own cell'}, {'walking' if args.ground else 'altitude ' + altitude}")
+    # A bot a server turns away at its first login is closed for good (the load client does not try it again):
+    # said here, by name and reason, rather than found later as players missing.
+    time.sleep(args.check_seconds)
+    after = closed_bots(run, mesh)
+    names = {f"{settings['botPrefix']}{i}" for i in range(first, last + 1)}
+    gone = {name: reasons[len(before.get(name, [])):] for name, reasons in after.items() if name in names and len(reasons) > len(before.get(name, []))}
+    if gone:
+        reasons = {}
+        for name, why in gone.items():
+            reasons[why[-1]] = reasons.get(why[-1], 0) + 1
+        print(f"bots: {len(gone)} of the {args.count} are closed already and will not be tried again ("
+              + ", ".join(f"{reason}: {count}" for reason, count in sorted(reasons.items(), key=lambda item: -item[1]))
+              + f"): {', '.join(sorted(gone)[:8])}{', ...' if len(gone) > 8 else ''}. Were the servers ready? Add them again with --first/--count.", file=sys.stderr)
     # What they do besides moving, once they are all asked to join: the ramp is not loaded with it.
     lines = activity_lines(args.activity, args.activity_rate, points)
     if lines:
@@ -1788,6 +1820,7 @@ def main(argv=None):
     p.add_argument("--wave-seconds", type=float, default=2.0)
     p.add_argument("--start", action="store_true", help="start (or restart) the load client first")
     p.add_argument("--threads", type=int, default=2)
+    p.add_argument("--check-seconds", type=float, default=5.0, help="how long after the last wave to ask which of the bots are closed already")
     p.add_argument("--ground", action="store_true", help="the bots walk: no altitude and no clearance (a payload made with --ground)")
     p.add_argument("--altitude", help="the height the bots fly at (default: the payload's flyAtY), or off")
     p.add_argument("--activity", help="what the bots do besides moving, once added: role=share,... as the load client's `activity` takes it, or off")

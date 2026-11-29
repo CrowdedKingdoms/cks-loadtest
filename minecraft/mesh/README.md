@@ -141,7 +141,11 @@ and the height is the load client's for every bot, so `bots` says it each time: 
 <n>` (actions a bot a minute) and `--activity-points <role>=x,y,z;x,y,z` (as often as needed; or
 `--activity-points-file <run>/stages/<name>.json`) are sent to every load client once the bots are added, as its
 `activity`, `activity-rate` and `activity-points` lines. A load client that does not know them answers `err
-unknown`; `bots` prints that with the generator's name and exits 1. `botctl` sends any one line the same way
+unknown`; `bots` prints that with the generator's name and exits 1. A bot a server turns away at its first login is
+closed for good (the load client does not try it again): a few seconds after the last wave (`--check-seconds`)
+`bots` names the ones of this call that are closed already, with the reason, so that they can be added again
+(`--first`, `--count`) rather than found missing later. On a local mesh `up` waits for each server's first meter
+line before it returns, because the game says "Done" a moment before the mod takes logins. `botctl` sends any one line the same way
 (`botctl --run $RUN activity off`), and `botctl --sum stats` adds up every `key=number` it is answered with, the
 activities' `act_<role>_sent`, `_ok`, `_refused` and `act_skipped_no_item` among them (a key ending `_max` keeps the
 most). `CK_MC_CONTROL_PORT` names another control port than 9100, for two local meshes on one machine.
