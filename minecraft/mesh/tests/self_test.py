@@ -387,6 +387,20 @@ def test_hosts():
         equal([(s["id"], s["vm"]) for s in grid["servers"]], [("out", "lg-1"), ("s0000", "g-1"), ("s0001", "g-2")], "the default is planned on the generator, the grid on the game machines")
         check("needs --loadgen-state" in str(exits(mesh.main, ["hosts", "--run", str(tmp / "other"), "--game-state", str(tmp / "game.json"), "--default-on-generator"])),
               "--default-on-generator without a generator is refused")
+        # Several load clients on one generator, each on a control port of its own.
+        with quiet():
+            mesh.main(["hosts", "--run", str(run), "--game-state", str(tmp / "game.json"), "--loadgen-state", str(tmp / "lg.json"), "--default-on-generator", "--clients", "2"])
+        equal((run / "generators.txt").read_text().splitlines(), [f"lg-1-c0 192.0.2.9 100.64.0.9:{mesh.CONTROL_PORT}", f"lg-1-c1 192.0.2.9 100.64.0.9:{mesh.CONTROL_PORT + 1}"],
+              "--clients 2: two rows a generator, each with its control port")
+        equal((run / "hosts.txt").read_text().splitlines()[0], "lg-1 192.0.2.9 100.64.0.9", "the default's row is still the machine's")
+        grid["local"] = False
+        gens = mesh.generators(run, grid)
+        equal([(g["id"], g["ssh"], g["port"], g["unit"], g["journal"]) for g in gens],
+              [("lg-1-c0", "100.64.0.9", mesh.CONTROL_PORT, f"ck-mc-load-{mesh.CONTROL_PORT}", f"bots-{mesh.CONTROL_PORT}.journal"),
+               ("lg-1-c1", "100.64.0.9", mesh.CONTROL_PORT + 1, f"ck-mc-load-{mesh.CONTROL_PORT + 1}", f"bots-{mesh.CONTROL_PORT + 1}.journal")],
+              "a client's control port, service and journal come from its row")
+        (run / "generators.txt").write_text("lg-1 192.0.2.9 100.64.0.9\n")
+        equal([(g["port"], g["unit"], g["journal"]) for g in mesh.generators(run, grid)], [(mesh.CONTROL_PORT, "ck-mc-load", "bots.journal")], "a row with no port is as before")
 
 
 def test_bots():
@@ -429,6 +443,11 @@ def test_bots():
             with quiet() as (out, _):
                 mesh.main(["botctl", "--run", str(run), "--sum", "stats"])
             check("act_blocks_ok=10" in out.getvalue() and "act_skipped_no_item=1" in out.getvalue() and "play=100" in out.getvalue(), "botctl --sum stats adds the act_ keys up")
+            check("no load client named nobody" in str(exits(mesh.main, ["botctl", "--run", str(run), "--only", "nobody", "stats"])), "botctl --only with a name that is not a client's is refused")
+            bots.lines.clear()
+            with quiet() as (out, _):
+                mesh.main(["botctl", "--run", str(run), "--only", "local", "bounds", "1", "2", "3", "4"])
+            check(bots.lines == ["bounds 1 2 3 4"] and "local" in out.getvalue(), "botctl --only sends the line to the named client")
             old = Bots(old=True)
             mesh.CONTROL_PORT = old.port
             equal(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--wave-seconds", "0", "--check-seconds", "0", "--activity", "blocks=1"]), 1, "a load client without activities is an error, not silence")
