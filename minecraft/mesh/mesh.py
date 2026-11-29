@@ -481,8 +481,9 @@ def cmd_up(args):
         for file in (folder / "ages").iterdir():
             shutil.copy(file, ages / file.name)
         (folder / "server.properties").write_text(properties(mesh, settings, server))
-        if not (folder / "steps.txt").exists() or args.fresh:
-            (folder / "steps.txt").write_text("\n".join(first_steps(mesh)) + "\n")
+        # Written anew at every start, as on a remote server: a server reads its step file from the top when it
+        # starts, so what was appended while it ran (a stage, a scenario, a console line) would all play again.
+        (folder / "steps.txt").write_text("\n".join(first_steps(mesh)) + "\n")
         # The launcher fetches the game and its libraries on its first run: once, then copied.
         if template is None:
             template = next((local_folder(run, s) for s in mesh["servers"] if (local_folder(run, s) / "libraries").is_dir()), None)
