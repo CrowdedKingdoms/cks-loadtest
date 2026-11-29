@@ -14,6 +14,7 @@ import http.server
 import io
 import json
 import os
+import re
 import socket
 import socketserver
 import subprocess
@@ -43,20 +44,32 @@ OLD = "[03:10:00] [Server thread/INFO]: Crowded Kingdoms meter: tps=19.8 msptAvg
 
 
 def meter(tps=20.0, p95=10.0, players=30, fleet=None, feat=None, extra=""):
-    """A meter line as the contract has it: the groups of 2026-11-25, then fleet[...] and feat[...] at the end."""
+    """A meter line as the mod writes it: the groups of 2026-11-25, then fleet[...] (the fleet branch) and feat[...],
+    feat2[...], feat3[...] (the feature meter's; `feat` here is a list of up to three dicts, or one dict)."""
     line = (f"[12:00:00] [Server thread/INFO]: Crowded Kingdoms meter: tps={tps} msptAvg={p95 / 2:.1f} msptP95={p95} msptMax={p95 * 2:.1f} players={players} links=4 heapMB=900 "
-            "parts[relay=0.50 block-mirror=0.20] sent[11:10/2] link[out=0 in=0 direct=0 refused=0] "
-            "signin[sent=10 ok=10 told=0 retried=0 gaveUp=0 openFailed=0 waitedMs=0 afterMs=0-0 codes=-]")
+            "parts[game=2.95 relay=0.50 block-mirror=0.20 seam-wait=0.11 seam-work=0.07 mirror-in=0.05 players-in=0.03 crossings=0.01] sent[11:10/2] "
+            "link[out=0 in=0 direct=0 refused=0] signin[sent=10 ok=10 told=0 retried=0 gaveUp=0 openFailed=0 waitedMs=0 afterMs=0-0 codes=-]")
     if fleet is not None:
         line += " fleet[" + " ".join(f"{k}={v}" for k, v in fleet.items()) + "]"
-    if feat is not None:
-        line += " feat[" + " ".join(f"{k}={v}" for k, v in feat.items()) + "]"
+    for name, group in zip(("feat", "feat2", "feat3"), [feat] if isinstance(feat, dict) else feat or []):
+        line += f" {name}[" + " ".join(f"{k}={v}" for k, v in group.items()) + "]"
     return line + extra
 
 
+# The fleet group as the mod's fleet branch writes it: counts since the server started, `carried` players now.
 FLEET = {"carried": 30, "carries": 100, "carryOk": 99, "carryFailed": 1, "released": 70, "moved": 0, "refreshes": 2, "carryMsP50": 3, "carryMsP99": 20,
-         "tableFull": 0, "notPresent": 0}
-FEAT = {"mirrorEdits": 40, "seamWaits": 5, "fluidHandovers": 2, "mobHandovers": 1, "itemHandovers": 0, "mailboxCalls": 7}
+         "tableFull": 0, "notPresent": 0, "recarried": 0, "tokenRefreshes": 4, "hubCalls": 57, "apiCalls": 4, "gqlCalls": 8}
+# The feature meter's three groups (a few of its keys): each number is of one ten-second line. ...Us and ...Ms are
+# times, ...MaxUs the longest single one, ...Now what is there as the line is written.
+FEAT = [{"blockChanges": 40, "mirEdit": 12, "mirBytes": 3000, "mirrorUs": 1500, "fluidOver": 2},
+        {"seamWaits": 5, "seamWaitUs": 800, "seamWaitMaxUs": 400, "seamPeersNow": 2, "mobOut": 1, "itemOut": 0},
+        {"boxPass": 7, "boxMs": 14, "entitiesNow": 120}]
+
+
+def feat(**changed):
+    """FEAT with some keys set otherwise."""
+    return [{key: changed.get(key, value) for key, value in group.items()} for group in FEAT]
+
 
 CHECKS = {"n": 0}
 
@@ -232,26 +245,45 @@ def test_meter():
     equal((old["tps"], old["groups"].get("fleet"), sorted(old["groups"])), (19.8, None, ["parts"]), "an old jar's line has only what it has")
     new = mesh.parse_meter(meter(fleet=FLEET, feat=FEAT, extra=" later[a=1 b=2.5 c=x-y]"))
     equal(new["groups"]["fleet"], FLEET, "fleet[...]")
-    equal(new["groups"]["feat"], FEAT, "feat[...]")
+    equal((new["groups"]["feat"], new["groups"]["feat2"], new["groups"]["feat3"]), tuple(FEAT), "feat[...], feat2[...], feat3[...]")
     equal(new["groups"]["later"], {"a": 1, "b": 2.5}, "a group nobody has named yet")
     check(mesh.parse_meter("Crowded Kingdoms meter: nothing") is None, "not a meter line")
     row = mesh.server_row({"id": "s0000"}, "\n".join([meter(tps=18.0), "Can't keep up!", meter(tps=19.9, fleet=FLEET)]))
-    equal((row["tps"], row["behind"], row["groups"]["fleet"]["carries"], row["parts"]), (19.9, 1, 100, "relay=0.50 block-mirror=0.20"), "the last line wins, the columns stay")
+    equal((row["tps"], row["behind"], row["groups"]["fleet"]["carries"], row["parts"][:9]), (19.9, 1, 100, "game=2.95"), "the last line wins, the columns stay")
+    equal([mesh.kind("fleet", key) for key in ("carried", "carries", "carryMsP99", "apiCalls")], ["now", "count", "most", "count"], "the fleet group's keys: since the server started")
+    equal([mesh.kind("feat2", key) for key in ("seamWaits", "seamWaitUs", "seamWaitMaxUs", "seamPeersNow")], ["tally", "tally", "most", "now"], "the feature meter's: of one line each")
+    equal(mesh.kind("signin", "sent"), "count", "sign-ins count since the server started")
+    lines = mesh.meter_lines("\n".join([meter(tps=20.0, p95=10, feat=feat(seamWaits=5, seamWaitMaxUs=400, entitiesNow=120)), "something else",
+                                         meter(tps=19.2, p95=61, feat=feat(seamWaits=7, seamWaitMaxUs=900, entitiesNow=130)),
+                                         meter(tps=20.0, p95=12, feat=feat(seamWaits=1, seamWaitMaxUs=100, entitiesNow=125))]))
+    together = mesh.fold(lines)
+    equal((together["lines"], together["tpsMin"], together["p95Max"]), (3, 19.2, 61.0), "three lines together: the lowest pace and the longest p95 of any")
+    equal((together["groups"]["feat2"]["seamWaits"], together["groups"]["feat2"]["seamWaitUs"], together["groups"]["feat2"]["seamWaitMaxUs"],
+           together["groups"]["feat3"]["entitiesNow"], together["groups"]["feat"]["mirBytes"]), (13, 2400, 900, 125, 9000),
+          "a count and a time are added up, a longest is the longest, a now is the last")
+    check("fleet" not in mesh.fold(mesh.meter_lines(meter(fleet=FLEET)))["groups"], "a group that counts since the server started is not added up over lines")
 
 
 def test_summary():
-    rows = [mesh.server_row({"id": "a"}, meter(tps=20.0, p95=10, fleet=dict(FLEET, carryMsP99=20), feat=dict(FEAT, seamWaits=5))),
-            mesh.server_row({"id": "b"}, meter(tps=19.4, p95=55, fleet=dict(FLEET, carryMsP99=85, carryFailed=4), feat=dict(FEAT, seamWaits=90))),
+    rows = [mesh.server_row({"id": "a"}, meter(tps=20.0, p95=10, fleet=dict(FLEET, carryMsP99=20), feat=feat(seamWaits=5))),
+            mesh.server_row({"id": "b"}, "\n".join([meter(tps=19.9, p95=20, fleet=FLEET, feat=feat(seamWaits=50, seamWaitMaxUs=7000)),
+                                                    meter(tps=19.4, p95=55, fleet=dict(FLEET, carryMsP99=85, carryFailed=4), feat=feat(seamWaits=40))])),
             mesh.server_row({"id": "c"}, meter(tps=20.0, p95=12, fleet=dict(FLEET, carryMsP99=30))),
             mesh.server_row({"id": "d"}, "")]
     s = mesh.summarize(rows)
     equal((s["servers"], s["reporting"], s["players"], s["tpsMin"], s["tpsMinServer"], s["under19_5"], s["over50"]), (4, 3, 90, 19.4, "b", 1, 1), "the old sums")
-    equal(s["fleet"]["carried"]["sum"], 90, "carried, added up")
+    equal(s["fleet"]["carried"]["now"], 90, "carried, added up: it is players now")
     equal((s["fleet"]["carryFailed"]["sum"], s["fleet"]["carryFailed"]["worstServer"]), (6, "b"), "carryFailed and where")
     equal((s["fleet"]["carryMsP99"]["median"], s["fleet"]["carryMsP99"]["worst"], s["fleet"]["carryMsP99"]["worstServer"]), (30, 85, "b"), "a percentile: median and worst over servers")
-    equal((s["feat"]["seamWaits"]["sum"], s["feat"]["seamWaits"]["worst"], s["feat"]["seamWaits"]["worstServer"]), (95, 90, "b"), "a feature: sum and worst server")
-    check("carryMsP99 median 30 worst 85 (b)" in mesh.totals_line(s["fleet"]), "the fleet line of the summary")
-    check("seamWaits=95(b:90)" in mesh.worst_line(s["feat"]), "the features line of the summary")
+    equal((s["feat"]["seamWaits"]["sum"], s["feat"]["seamWaits"]["worst"], s["feat"]["seamWaits"]["worstServer"]), (95, 90, "b"), "a feature's count: every line of every server, and the worst server")
+    equal((s["feat"]["seamWaitMaxUs"]["worst"], s["feat"]["seamWaitMaxUs"]["worstServer"], s["feat"]["entitiesNow"]["now"]), (7000, "b", 240), "a longest, and what is there now")
+    check("feat2" not in s and "boxPass" in s["feat"] and "mirEdit" in s["feat"], "feat, feat2 and feat3 are one list of keys")
+    equal((s["meterLines"], s["tpsMinAnyLine"], s["p95WorstAnyLine"]), (2, 19.4, 55.0), "every line since the reading before")
+    check("carried=90 carries=300" in mesh.totals_line(s["fleet"]) and "carryMsP99 median 30 worst 85 (b)" in mesh.totals_line(s["fleet"]), "the fleet line of the summary")
+    line = mesh.features_line(s["feat"])
+    check("seamWaits=95(b:90)" in line and "mirrorUs=4.5ms(b:3)" in line and "seamWaitMaxUs=7000(b)" in line and "entitiesNow=240" in line and "itemOut" not in line,
+          f"the features line: what moved, times in ms, a longest with its server: {line}")
+    check(line.index("mirBytes") < line.index("seamWaits"), "the largest first")
     equal(mesh.summarize([mesh.server_row({"id": "a"}, OLD)]).get("fleet"), None, "no fleet line for a jar without one")
 
 
@@ -307,11 +339,18 @@ def test_payload():
               ("fleet 2x1", "fleet", mesh.sha256_file(both), True), "run.json: the label, the mode, the jar's sha256")
         check("CROWDY" not in json.dumps({k: v for k, v in record.items()}) and "secret" not in json.dumps(record).lower(), "no secret in run.json")
         equal(len((run / "runs.jsonl").read_text().splitlines()), 5, "every payload made is a line of runs.jsonl")
+        check("loadAccountsClass" not in json.dumps(record), "what was read of the jar's classes is not written into run.json")
         settings = json.loads((run / "settings.json").read_text())
         equal((settings["sessionMode"], settings["ground"], settings["flyAtY"]), ("fleet", True, 0), "settings.json")
         with quiet() as (_, err):
             mesh.main(base + ["--mod-jar", str(old), "--ground"])
         check("has no ground" in err.getvalue(), "a jar whose loadAccounts has no `ground` is said so")
+        (tmp / "big-kit.json").write_text(json.dumps({f"minecraft:item_{i}": 1 for i in range(10)}))
+        check("at most nine" in str(exits(mesh.main, base + ["--mod-jar", str(both), "--kit", str(tmp / "big-kit.json")])), "a kit of ten items is refused: the hotbar has nine slots")
+        with quiet() as (_, err):
+            mesh.main(base + ["--mod-jar", str(both), "--ground", "--load-accounts-json", '{"kitRefillSeconds": 30, "buildBox": {"above": 16, "below": 8, "insideGrid": true}}'])
+        check("has no buildBox, kitRefillSeconds" in err.getvalue(), "a key the jar's loadAccounts does not have is named, whatever the key")
+        equal(config()["loadAccounts"]["buildBox"], {"above": 16, "below": 8, "insideGrid": True}, "and is written all the same")
         (tmp / "bad-kit.json").write_text(json.dumps({"minecraft:cobblestone": "many"}))
         check("a kit is one object" in str(exits(mesh.main, base + ["--mod-jar", str(both), "--kit", str(tmp / "bad-kit.json")])), "a kit that is not item id to count is refused")
 
@@ -350,20 +389,26 @@ def test_bots():
 
 def test_watch():
     with tempfile.TemporaryDirectory() as tmp:
-        logs = {"out": meter(players=0, fleet=dict(FLEET, carried=0)), "s0000": meter(tps=19.9, p95=20, fleet=FLEET, feat=FEAT), "s0001": OLD}
+        logs = {"out": meter(players=0, fleet=dict(FLEET, carried=0)),
+                "s0000": "\n".join([meter(tps=19.0, p95=70, feat=feat(seamWaits=1000)), meter(tps=19.9, p95=20, fleet=FLEET, feat=feat(seamWaits=5))]),
+                "s0001": OLD}
         run, grid = local_mesh(tmp, logs=logs)
         (run / "run.json").write_text(json.dumps({"label": "a label"}))
         bots = Bots()
         mesh.CONTROL_PORT, kept = bots.port, mesh.CONTROL_PORT
         try:
             out_file = Path(tmp) / "deep" / "watch.jsonl"
+            versions = Path(tmp) / "versions.sh"
+            versions.write_text("#!/bin/sh\necho 'ck-api host-1 v2.94.0 since Sun 2026-11-29 16:49:10 UTC state active load 0.42'\n")
+            versions.chmod(0o755)
             with quiet() as (out, _):
-                mesh.main(["watch", "--run", str(run), "--all", "--out", str(out_file), "--with-bots", "--every", "0.05", "--samples", "2"])
+                mesh.main(["watch", "--run", str(run), "--all", "--out", str(out_file), "--with-bots", "--every", "0.05", "--samples", "2", "--versions-cmd", str(versions)])
             text = out.getvalue()
             check("id         tps    avg    p95     max plyrs links  heap  load late  parts" in text, "the columns are the ones there were")
             check("-- 3 of 3 servers reporting; players 61;" in text, "the sums line")
             check("-- fleet sessions since the servers started: carried=30 carries=200" in text, "the fleet line")
-            check("-- features since the servers started, sum(worst server): mirrorEdits=40(s0000:40)" in text, "the features line")
+            check("-- features, in the last 1 meter line(s) a server, sum(server with the most): mirBytes=3000(s0000:3000)" in text and "seamWaits=5(s0000:5)" in text,
+                  f"the features line: the first reading counts a log's last line only\n{text}")
             check("-- bots: total=100" in text and "act_blocks_ok=" in text, "the bots line")
             lines = [json.loads(line) for line in out_file.read_text().splitlines()]
             equal(len(lines), 2, "--out: one object a sample")
@@ -371,30 +416,112 @@ def test_watch():
             equal((one["label"], len(one["servers"]), one["bots"]["play"], one["bots"]["generators"]), ("a label", 3, 100, 1), "a sample: label, servers, bots")
             equal(one["servers"][1]["groups"]["fleet"]["carryMsP99"], 20, "a sample has every server's groups")
             equal(one["summary"]["fleet"]["carries"]["sum"], 200, "and the sums")
+            equal((one["versions"]["lines"], one["versions"]["changed"], "versions" in lines[1]),
+                  (["ck-api host-1 v2.94.0 since Sun 2026-11-29 16:49:10"], False, False), "the platform's versions, in the sample they were read with")
             check(time.strptime(one["t"], "%Y-%m-%dT%H:%M:%SZ"), "and the time")
             with quiet() as (out, _):
                 mesh.main(["watch", "--run", str(run), "--json"])
             rows = json.loads(out.getvalue())
-            equal((rows[1]["id"], rows[1]["tps"], rows[1]["groups"]["feat"]["seamWaits"], rows[2]["signin"], rows[2]["groups"]), ("s0000", 19.9, 5, "", {"parts": {"relay": 3.1, "presence": 1.2}}),
-                  "--json: the rows there were, and groups")
+            equal((rows[1]["id"], rows[1]["tps"], rows[1]["groups"]["feat2"]["seamWaits"], rows[1]["interval"]["lines"], rows[2]["signin"], rows[2]["groups"]),
+                  ("s0000", 19.9, 5, 1, "", {"parts": {"relay": 3.1, "presence": 1.2}}), "--json: the rows there were, groups, and the interval")
+            # A sampler reads on from where it stopped: every meter line since, not only the last.
+            sampler = mesh.Sampler(run, grid)
+            first = sampler.sample()
+            log = run / "local" / "s0000" / "server.log"
+            with open(log, "a") as file:
+                file.write("\n".join([meter(tps=18.5, p95=64, fleet=dict(FLEET, carries=130), feat=feat(seamWaits=7, seamWaitMaxUs=900)),
+                                      meter(tps=20.0, p95=11, fleet=dict(FLEET, carries=150), feat=feat(seamWaits=3, seamWaitMaxUs=100))]) + "\n")
+            second = sampler.sample()
+            row = second["servers"][1]
+            equal((first["servers"][1]["interval"]["lines"], row["interval"]["lines"], row["tps"], row["groups"]["fleet"]["carries"]), (1, 2, 20.0, 150), "two lines came; the columns are the last one's")
+            equal((row["interval"]["tpsMin"], row["interval"]["p95Max"], row["interval"]["groups"]["feat2"]["seamWaits"], row["interval"]["groups"]["feat2"]["seamWaitMaxUs"]),
+                  (18.5, 64.0, 10, 900), "the dip between the readings is seen, the counts of both lines are added up")
+            equal((second["summary"]["tpsMin"], second["summary"]["tpsMinAnyLine"], second["summary"]["feat"]["seamWaits"]["sum"]), (19.8, 18.5, 10), "and the sums say so")
+            third = sampler.sample()
+            equal((third["servers"][1]["tps"], third["servers"][1]["interval"]["lines"], third["summary"].get("feat", {}).get("seamWaits", {}).get("sum", 0)), (20.0, 0, 0),
+                  "no new line: the last one stands, and nothing is counted twice")
+            sampler.heard["s0000"] -= mesh.SILENT_AFTER + 1
+            equal(sampler.sample()["servers"][1]["tps"], None, "a server with no meter line for too long is not reporting")
+            log.write_text(meter(tps=20.0, p95=9) + "\n")
+            equal(sampler.sample()["servers"][1]["tps"], 20.0, "a log that started again (a fresh server) is read from its end")
         finally:
             mesh.CONTROL_PORT = kept
             bots.close()
 
 
-STAGE_WEST = """# a clock and a lever west of the line, written for the line at x = 2000
-console forceload add 1984 -112 2015 -97
+def test_down():
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp)
+        # Two "servers": one goes when told, one takes no notice of being told.
+        polite = subprocess.Popen(["sleep", "60"])
+        deaf = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
+        time.sleep(0.5)
+        (run / "local" / "s0000" / "pid").write_text(str(polite.pid))
+        (run / "local" / "s0001" / "pid").write_text(str(deaf.pid))
+        (run / "local" / "out" / "pid").write_text("not a pid")
+        try:
+            threading.Thread(target=polite.wait, daemon=True).start()
+            threading.Thread(target=deaf.wait, daemon=True).start()
+            check("still running: s0000" in str(exits(mesh.main, ["up", "--run", str(run)])), "up does not start a server beside one that is running")
+            with quiet() as (out, _):
+                code = exits(mesh.main, ["down", "--run", str(run), "--wait", "2"])
+            equal(code, 1, "a server that did not stop is an error")
+            check(not (run / "local" / "s0000" / "pid").exists() and not mesh.pid_alive(polite.pid), "the one that stopped: gone, its pid file with it")
+            check((run / "local" / "s0001" / "pid").exists() and mesh.pid_alive(deaf.pid), "the one still running keeps its pid file")
+            check(not (run / "local" / "out" / "pid").exists(), "a pid file that names nothing is cleared")
+            equal(exits(mesh.main, ["down", "--run", str(run), "--wait", "1", "--kill"]), None, "--kill ends it")
+            check(not (run / "local" / "s0001" / "pid").exists() and not mesh.pid_alive(deaf.pid), "and then its pid file goes")
+        finally:
+            for process in (polite, deaf):
+                if process.poll() is None:
+                    process.kill()
+
+
+# A stage in the shape of the mod's tools/mesh-stages: what it says of itself first, then its steps, written for the
+# line at x = 2000 and the box every stage there uses (z -224 to -209).
+STAGE_WEST = """# stage: levers
+# box: 1984,60,-224 2015,80,-209
+# points: 1996,70,-222;2003,70,-220
+# A lever west of the line, dust over it to a lamp; a lever east of it the other way.
+console forceload add 1984 -224 2015 -209
+?seam
+console fill 1984 69 -224 1999 69 -209 minecraft:smooth_stone
+console fill 1984 70 -224 1999 80 -209 minecraft:air
+wait 2
+console fill 1997 70 -222 1999 70 -222 minecraft:redstone_wire
+console setblock 1996 70 -222 minecraft:lever[face=floor,facing=east,powered=false]
+console setblock 1996 70 -220 minecraft:redstone_lamp
+console summon minecraft:cow 1996.5 70 -218.5 {Tags:["ckstage_levers"]}
+console kill @e[type=minecraft:item,x=2000,y=70,z=-216,distance=..24]
+?near minecraft:cow 1998 -216 1
+?state 2003 70 -222 minecraft:redstone_lamp
+note done
+"""
+STAGE_EAST = """# stage: levers
+# box: 1984,60,-224 2015,80,-209
+# points: 1996,70,-222;2003,70,-220
+console forceload add 1984 -224 2015 -209
+console fill 2000 69 -224 2015 69 -209 minecraft:smooth_stone
+console fill 2000 70 -222 2002 70 -222 minecraft:redstone_wire
+console setblock 2003 70 -222 minecraft:redstone_lamp
+console setblock 2003 70 -220 minecraft:lever[face=floor,facing=east,powered=false]
+note done
+"""
+STAGE_REMOVE_WEST = """# stage: levers (removal)
+# box: 1984,60,-224 2015,80,-209
+console fill 1984 70 -224 1999 80 -209 minecraft:air
+console kill @e[type=minecraft:item,x=2000,y=70,z=-216,distance=..24]
+console forceload remove 1984 -224 2015 -209
+note done
+"""
+# A stage that says nothing of itself: its room and its levers are read from its steps.
+PLAIN_WEST = """console forceload add 1984 -112 2015 -97
 console fill 1984 69 -112 1999 69 -97 minecraft:smooth_stone
-console fill 1984 70 -112 1999 75 -97 minecraft:air
 console setblock 1996 70 -100 minecraft:lever[face=floor,facing=east,powered=false]
 console fill 1997 70 -100 1999 70 -100 minecraft:redstone_wire
 console setblock 1990 70 -104 minecraft:stone_button[face=floor]
-console kill @e[type=minecraft:item,x=2000,y=70,z=-104,distance=..20]
-note shot never-taken
 """
-STAGE_EAST = """console forceload add 1984 -112 2015 -97
-console fill 2000 69 -112 2015 69 -97 minecraft:smooth_stone
-console fill 2000 70 -100 2004 70 -100 minecraft:redstone_wire
+PLAIN_EAST = """console fill 2000 70 -100 2004 70 -100 minecraft:redstone_wire
 console setblock 2005 70 -100 minecraft:redstone_lamp
 console setblock 2002 70 -106 minecraft:water
 """
@@ -404,6 +531,10 @@ def test_stage():
     equal(scenario.shift("console fill 1984 69 -112 1999 69 -97 minecraft:stone", 192, 32, []), "console fill 2176 69 -80 2191 69 -65 minecraft:stone", "x y z twice")
     equal(scenario.shift("tp Tester1 1992.5 -199", -384, 16, []), "tp Tester1 1608.5 -183", "x z with a fraction")
     equal(scenario.shift("console kill @e[type=minecraft:item,x=2000,y=70,z=-104,distance=..20]", 192, 16, []), "console kill @e[type=minecraft:item,x=2192,y=70,z=-88,distance=..20]", "x= and z= in a selector")
+    equal(scenario.shift('console summon minecraft:cow 1996.5 70 -218.5 {Tags:["ckstage_mobpen"],PersistenceRequired:1b}', 192, -448, []),
+          'console summon minecraft:cow 2188.5 70 -666.5 {Tags:["ckstage_mobpen"],PersistenceRequired:1b}', "a summon with fractions and a tag after it")
+    equal(scenario.shift("?near minecraft:cow 1998 -216 1", 192, -448, []), "?near minecraft:cow 2190 -664 1", "x z after a word")
+    equal(scenario.shift("console forceload remove 1984 -224 2015 -209", 192, -448, []), "console forceload remove 2176 -672 2207 -657", "x z twice")
     equal(scenario.shift_z("console setblock 1996 70 -184 minecraft:lever", 100, []), "console setblock 1996 70 -84 minecraft:lever", "shift_z moves only z")
     unknown = []
     scenario.shift("frobnicate 2000 70 5", 16, 16, unknown)
@@ -413,59 +544,79 @@ def test_stage():
         run, grid = local_mesh(tmp, cols=4, rows=3)
         stages = Path(tmp) / "stages"
         stages.mkdir()
-        (stages / "clock.west").write_text(STAGE_WEST)
-        (stages / "clock.east").write_text(STAGE_EAST)
+        for name, text in (("levers.west", STAGE_WEST), ("levers.east", STAGE_EAST), ("levers.remove.west", STAGE_REMOVE_WEST),
+                           ("levers.remove.east", STAGE_REMOVE_WEST.replace("1984 70 -224 1999", "2000 70 -224 2015")),
+                           ("clock.west", STAGE_WEST.replace("stage: levers", "stage: clock").replace("# points: 1996,70,-222;2003,70,-220", "# points:")),
+                           ("clock.east", STAGE_EAST.replace("# points: 1996,70,-222;2003,70,-220", "# points:")),
+                           ("plain.west", PLAIN_WEST), ("plain.east", PLAIN_EAST)):
+            (stages / name).write_text(text)
+        equal(mesh.stage_header(stages / "levers.west"), {"box": [1984, 60, -224, 2015, 80, -209], "points": ["1996,70,-222", "2003,70,-220"]}, "what a stage says of itself")
+        equal(mesh.stage_header(stages / "clock.west")["points"], [], "a stage with nothing to use says so")
+        equal(mesh.stage_header(stages / "plain.west"), {"box": None, "points": None}, "and one that says nothing")
         pairs = mesh.line_pairs(grid)
         equal((len(pairs), pairs[0][0]["id"], pairs[0][1]["id"]), (9, "s0000", "s0001"), "every west|east pair")
-        spread = mesh.spread_pairs(grid, 3)
-        equal(len({pair[0]["row"] for pair in spread}), 3, "three pairs are in three rows")
+        equal(len({pair[0]["row"] for pair in mesh.spread_pairs(grid, 3)}), 3, "three pairs are in three rows")
         equal(len({s["id"] for pair in mesh.spread_pairs(grid, 6) for s in pair}), 12, "six pairs share no server")
         equal(len(mesh.spread_pairs(grid, 50)), 9, "no more pairs than there are")
         with quiet() as (out, _):
             mesh.main(["stage", "--run", str(run), "--stages", str(stages), "--list"])
-        check("clock" in out.getvalue(), "--list")
+        check(out.getvalue().strip().endswith("clock, levers, plain"), f"--list names the stages, not their removals: {out.getvalue()}")
+        base = ["stage", "--run", str(run), "--stages", str(stages)]
         with quiet() as (out, _):
-            mesh.main(["stage", "--run", str(run), "--stages", str(stages), "--stage", "clock", "--west", "s0101", "--east", "s0102", "--no-wait"])
+            mesh.main(base + ["--stage", "levers", "--west", "s0101", "--east", "s0102", "--no-wait"])
         text = out.getvalue()
-        # s0101|s0102: the line is at chunk 137, x 2192 (+192); the row is z -864..-673, its middle -768; the stage's middle is -104: +672 to chunk-aligned -656.
+        # s0101|s0102: the line is at chunk 137, x 2192 (+192); the row is z -864..-673, its middle -768; the box's middle is -216: -544, to z -768..-753.
         west = (run / "local" / "s0101" / "steps.txt").read_text().splitlines()
         east = (run / "local" / "s0102" / "steps.txt").read_text().splitlines()
-        check("s0101|s0102: line at x 2192 (moved +192 x, -672 z)" in text, f"where the stage goes: {text[:200]}")
-        equal(west[0], "console forceload add 2176 -784 2207 -769", "the forceload, moved")
-        equal(west[3], "console setblock 2188 70 -772 minecraft:lever[face=floor,facing=east,powered=false]", "the lever, moved")
-        equal(west[6], "console kill @e[type=minecraft:item,x=2192,y=70,z=-776,distance=..20]", "the selector, moved")
-        check(not any(line.startswith("note shot") for line in west) and west[-1].startswith("note staged clock s"), "the runner's notes are left out; one note says it is laid")
-        equal(east[3], "console setblock 2197 70 -772 minecraft:redstone_lamp", "east's half")
-        check("s0101|s0102: activity-points redstone 2188,70,-772;2182,70,-776" in text, "the lever and the button, as activity-points takes them")
-        record = json.loads((run / "stages" / "clock.json").read_text())
-        equal((record["points"], record["pairs"][0]["lineX"], record["pairs"][0]["dz"]), ({"redstone": ["2188,70,-772", "2182,70,-776"]}, 2192, -672), "the record")
-        equal(mesh.points_of(["mobs=1,2,3"], [str(run / "stages" / "clock.json")]), {"redstone": ["2188,70,-772", "2182,70,-776"], "mobs": ["1,2,3"]}, "the record's places, for bots and the ladder")
+        check("s0101|s0102: line at x 2192 (moved +192 x, -544 z)" in text, f"where the stage goes: {text[:200]}")
+        equal(west[0], "console forceload add 2176 -768 2207 -753", "the forceload, moved")
+        equal(west[6], "console setblock 2188 70 -766 minecraft:lever[face=floor,facing=east,powered=false]", "the lever, moved")
+        equal(west[8], 'console summon minecraft:cow 2188.5 70 -762.5 {Tags:["ckstage_levers"]}', "the summon, moved")
+        equal(west[9], "console kill @e[type=minecraft:item,x=2192,y=70,z=-760,distance=..24]", "the selector, moved")
+        check(not any(line == "note done" for line in west) and west[-1].startswith("note staged levers s"), "the stage's own last note is left out; one note says it is laid")
+        equal(east[4], "console setblock 2195 70 -764 minecraft:lever[face=floor,facing=east,powered=false]", "east's half")
+        check("s0101|s0102: activity-points redstone 2188,70,-766;2195,70,-764" in text, "the stage's own points, moved, as activity-points takes them")
+        record = json.loads((run / "stages" / "levers.json").read_text())
+        equal((record["points"], record["pairs"][0]["lineX"], record["pairs"][0]["dz"], record["pairs"][0]["z"]),
+              ({"redstone": ["2188,70,-766", "2195,70,-764"]}, 2192, -544, [-768, -753]), "the record")
+        equal(mesh.points_of(["mobs=1,2,3"], [str(run / "stages" / "levers.json")]), {"redstone": ["2188,70,-766", "2195,70,-764"], "mobs": ["1,2,3"]}, "the record's places, for bots and the ladder")
+        # A second and a third stage on the same pair go beside the first, a chunk apart, never on top of it.
         with quiet() as (out, _):
-            mesh.main(["stage", "--run", str(run), "--stages", str(stages), "--stage", "clock", "--pairs", "2", "--no-wait", "--points", "fluids=^minecraft:(water|lava)$"])
-        check(out.getvalue().count("activity-points fluids ") == 3, "another role's places by --points (two pairs and the sum)")
-        equal(len(json.loads((run / "stages" / "clock.json").read_text())["pairs"]), 3, "the record keeps every pair")
+            mesh.main(base + ["--stage", "clock", "--west", "s0101", "--east", "s0102", "--no-wait"])
+        check("(moved +192 x, -528 z)" in out.getvalue() and "activity-points" not in out.getvalue(), f"the next stage on the pair: one chunk on, and it has no points: {out.getvalue()[:160]}")
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "plain", "--west", "s0101", "--east", "s0102", "--no-wait", "--points", "fluids=^minecraft:(water|lava)$"])
+        text = out.getvalue()
+        check("(moved +192 x, -672 z)" in text, f"a stage that says nothing of itself is placed by the places its steps name: {text[:160]}")
+        check("activity-points redstone 2188,70,-772;2182,70,-776" in text and "activity-points fluids 2194,70,-778" in text, "its levers and buttons from its steps; another role by --points")
+        zs = sorted(json.loads(path.read_text())["pairs"][0]["z"] for path in (run / "stages").glob("*.json"))
+        check(all(a[1] < b[0] for a, b in zip(zs, zs[1:])), f"no two stages of the pair overlap: {zs}")
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "levers", "--pairs", "3", "--no-wait"])
+        equal(len(json.loads((run / "stages" / "levers.json").read_text())["pairs"]), 4, "the record keeps every pair")
         before = len((run / "local" / "s0101" / "steps.txt").read_text().splitlines())
         with quiet() as (out, _):
-            mesh.main(["stage", "--run", str(run), "--stages", str(stages), "--stage", "clock", "--west", "s0101", "--east", "s0102", "--remove", "--no-wait"])
+            mesh.main(base + ["--stage", "levers", "--west", "s0101", "--east", "s0102", "--remove", "--no-wait"])
         removal = (run / "local" / "s0101" / "steps.txt").read_text().splitlines()[before:]
-        equal(removal, ["console forceload add 2176 -784 2207 -769", "console setblock 2182 70 -776 minecraft:air", "console fill 2189 70 -772 2191 70 -772 minecraft:air",
-                        "console setblock 2188 70 -772 minecraft:air", "wait 3", "console forceload remove 2176 -784 2207 -769", removal[-1]],
-              "--remove: what is not floor is set to air, last built first, and the floor stays")
-        equal(len(json.loads((run / "stages" / "clock.json").read_text())["pairs"]), 2, "a removed pair leaves the record")
-        (stages / "clock.west-remove").write_text("console fill 1984 70 -112 1999 75 -97 minecraft:air\n")
-        (stages / "clock.east-remove").write_text("console fill 2000 70 -112 2015 75 -97 minecraft:air\n")
+        equal(removal[:3], ["console fill 2176 70 -768 2191 80 -753 minecraft:air", "console kill @e[type=minecraft:item,x=2192,y=70,z=-760,distance=..24]",
+                            "console forceload remove 2176 -768 2207 -753"], "--remove: the stage's own removal steps, at the place it was laid")
+        check(removal[-1].startswith("note unstaged levers "), "and a note that says it is gone")
+        equal(len(json.loads((run / "stages" / "levers.json").read_text())["pairs"]), 3, "a removed pair leaves the record")
+        before = len((run / "local" / "s0101" / "steps.txt").read_text().splitlines())
         with quiet() as (out, _):
-            mesh.main(["stage", "--run", str(run), "--stages", str(stages), "--stage", "clock", "--west", "s0101", "--east", "s0102", "--remove", "--dry-run"])
-        check("console fill 2192 70 -784 2207 75 -769 minecraft:air" in out.getvalue(), "a stage's own removal steps are used when it has them")
-        check("not neighbours" in str(exits(mesh.main, ["stage", "--run", str(run), "--stages", str(stages), "--stage", "clock", "--west", "s0101", "--east", "s0103", "--dry-run"])),
-              "two servers that share no line are refused")
+            mesh.main(base + ["--stage", "plain", "--west", "s0101", "--east", "s0102", "--remove", "--no-wait"])
+        removal = (run / "local" / "s0101" / "steps.txt").read_text().splitlines()[before:]
+        equal(removal[:-1], ["console forceload add 2176 -784 2207 -769", "console setblock 2182 70 -776 minecraft:air", "console fill 2189 70 -772 2191 70 -772 minecraft:air",
+                             "console setblock 2188 70 -772 minecraft:air", "wait 3", "console forceload remove 2176 -784 2207 -769"],
+              "a stage with no removal of its own: what is not floor is set to air, last built first, and the floor stays")
+        check("not neighbours" in str(exits(mesh.main, base + ["--stage", "levers", "--west", "s0101", "--east", "s0103", "--dry-run"])), "two servers that share no line are refused")
         # With servers that play their step files, the stage is seen laid; a step that fails makes it an error.
         servers = [ScriptServer(run / "local" / name) for name in ("s0201", "s0202")]
         try:
-            equal(exits(mesh.main, ["stage", "--run", str(run), "--stages", str(stages), "--stage", "clock", "--west", "s0201", "--east", "s0202", "--seconds", "10"]), None, "laid, and seen laid")
+            equal(exits(mesh.main, base + ["--stage", "clock", "--west", "s0201", "--east", "s0202", "--seconds", "10"]), None, "laid, and seen laid")
             (stages / "bad.west").write_text("boom 2000 70 -100\n")
             (stages / "bad.east").write_text("console setblock 2001 70 -100 minecraft:stone\n")
-            equal(exits(mesh.main, ["stage", "--run", str(run), "--stages", str(stages), "--stage", "bad", "--west", "s0201", "--east", "s0202", "--seconds", "10"]), 1, "a stage step that failed is an error")
+            equal(exits(mesh.main, base + ["--stage", "bad", "--west", "s0201", "--east", "s0202", "--seconds", "10"]), 1, "a stage step that failed is an error")
         finally:
             for server in servers:
                 server.close()
@@ -570,6 +721,37 @@ def test_remote_commands():
                 played.close()
         finally:
             scenario.REMOTE_DIR, scenario.ssh = kept
+    # `watch`'s reading of a remote server's log: from where the reading before ended, to the size it had then.
+    with tempfile.TemporaryDirectory() as tmp:
+        def here(server, command, timeout=120, input=None):
+            result = subprocess.run(["bash", "-c", command], capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, input=input)
+            if result.returncode != 0:
+                raise RuntimeError(f"{server['id']}: {result.stderr[-300:]}")
+            return result.stdout
+
+        kept = mesh.REMOTE_DIR, mesh.ssh
+        mesh.REMOTE_DIR, mesh.ssh = tmp, here
+        try:
+            log = Path(tmp, "server.log")
+            log.write_bytes(b"\xff not utf-8\n" + ("\n".join([meter(tps=19.0, feat=feat(seamWaits=1000)), meter(tps=20.0, players=7, feat=feat(seamWaits=5))]) + "\n").encode())
+            sampler = mesh.Sampler(tmp, {"local": False, "servers": [{"id": "far", "ssh": "not-used"}]})
+            row = sampler.rows()[0]
+            equal((row["tps"], row["players"], row["interval"]["lines"], row["interval"]["groups"]["feat2"]["seamWaits"], sampler.at["far"]),
+                  (20.0, 7, 1, 5, log.stat().st_size), "the first reading: the log's end, its last line counted, and where it ended kept")
+            check(re.fullmatch(r"\d+\.\d+", row["load"]), f"the machine's load: {row['load']!r}")
+            with open(log, "a") as file:
+                file.write("\n".join([meter(tps=18.0, p95=70, feat=feat(seamWaits=7)), "Can't keep up! Is the server overloaded?", meter(tps=20.0, feat=feat(seamWaits=3))]) + "\n")
+            row = sampler.rows()[0]
+            equal((row["interval"]["lines"], row["interval"]["tpsMin"], row["interval"]["groups"]["feat2"]["seamWaits"], row["behind"]), (2, 18.0, 10, 1),
+                  "the next reading: only what was written since, every line of it")
+            equal(sampler.rows()[0]["interval"]["lines"], 0, "nothing new, nothing read twice")
+            log.write_text(meter(tps=20.0, players=1) + "\n")
+            row = sampler.rows()[0]
+            equal((row["players"], row["interval"]["lines"]), (1, 1), "a log shorter than where the last reading ended has started again")
+            log.unlink()
+            equal(sampler.rows()[0]["interval"]["lines"], 0, "a log that is not there reads as nothing, not as an error")
+        finally:
+            mesh.REMOTE_DIR, mesh.ssh = kept
 
 
 def scripted_pair(tmp, west_steps="", delay=0.0):
@@ -770,17 +952,27 @@ def test_ladder_rows():
     def fleet(n, **more):
         return {**FLEET, "carries": 100 * n, "carryOk": 100 * n, "carryFailed": 0, "carryMsP99": 20 + n, **more}
 
-    good = [reading(f"2026-11-29T12:0{n}:00Z", {"a": meter(tps=20.0, p95=20 + n, players=500, fleet=fleet(n), feat=dict(FEAT, seamWaits=10 * n)),
-                                               "b": meter(tps=19.6, p95=30, players=500, fleet=fleet(n, carried=40), feat=dict(FEAT, seamWaits=40 * n))}, bots(n)) for n in range(1, 5)]
+    def three(n, tps, p95, group, dip=None, **feats):
+        """What a server wrote between two readings: three meter lines, the middle one slower when asked."""
+        return "\n".join(meter(tps=dip if dip and i == 1 else tps, p95=p95, players=500, fleet=group, feat=feat(**feats)) for i in range(3))
+
+    good = [reading(f"2026-11-29T12:0{n}:00Z",
+                    {"a": three(n, 20.0, 20 + n, fleet(n), dip=18.0 if n == 3 else None, seamWaits=10, seamWaitMaxUs=100 * n, entitiesNow=120),
+                     "b": three(n, 19.6, 30, fleet(n, carried=40), seamWaits=40, seamWaitMaxUs=50, entitiesNow=130)}, bots(n)) for n in range(1, 5)]
     row = ladder.summarize_step({"name": "blocks", "what": "blocks"}, good)
     equal(row["pass"], {"tps": True, "p95": True, "disconnected": True, "all": True, "why": []}, "a step that holds passes")
-    equal((row["lowestTps"], row["lowestTpsServer"], row["p95MedianLow"], row["p95MedianHigh"], row["p95Worst"], row["samplesOverP95"]), (19.6, "b", 30, 30, 30, 0), "ticks")
+    equal((row["lowestTps"], row["lowestTpsServer"], row["p95MedianLow"], row["p95MedianHigh"], row["p95Worst"], row["samplesOverP95"]), (19.6, "b", 30, 30, 30, 0), "ticks, at the readings")
+    equal((row["meterLines"], row["lowestTpsAnyLine"], row["p95WorstAnyLine"]), (18, 18.0, 30.0), "and in every meter line between them: a dip no reading landed on")
     equal((row["playersInPlay"], row["crossings"], row["rejoins"], row["bots"], row["disconnectedMostPct"]), ({"least": 1000, "most": 1000}, 300, 0, 1000, 0.0), "the bots")
     equal(row["actions"], {"blocks": {"sent": 180, "ok": 150, "refused": 30}, "_other": {"act_skipped_no_item": 3}}, "the actions the step added")
-    equal(row["fleet"]["carries"], {"sum": 600, "worst": 300, "worstServer": "a"}, "a count: what the step added, over servers")
+    equal(row["fleet"]["carries"], {"sum": 600, "worst": 300, "worstServer": "a"}, "a count since the server started: what the step added, over servers")
     equal(row["fleet"]["carried"], {"now": 70}, "carried is what is carried now")
     equal(row["fleet"]["carryMsP99"], {"median": 24, "worst": 24, "worstServer": "b"}, "a percentile: the median at the end, the worst of any reading")
-    equal(row["feat"]["seamWaits"], {"sum": 150, "worst": 120, "worstServer": "b"}, "a feature: the sum and the worst server")
+    equal(row["feat"]["seamWaits"], {"sum": 450, "worst": 360, "worstServer": "b"}, "a feature's count: the meter lines after the first reading, added up")
+    equal(row["feat"]["seamWaitUs"]["sum"], 800 * 3 * 3 * 2, "a time the same")
+    equal(row["feat"]["seamWaitMaxUs"], {"median": 400, "worst": 400, "worstServer": "a"}, "a longest: each server's longest of any line of the step (a 400, b 50)")
+    equal(row["feat"]["entitiesNow"], {"now": 250}, "what is there now: the last reading")
+    check("feat2" not in row and "boxPass" in row["feat"], "the three feature groups are one list")
     equal(row["signin"]["sent"]["sum"], 0, "sign-ins the step added")
     # A server that started again counts from 0: its count is not subtracted from the one before.
     restarted = good[:2] + [reading("2026-11-29T12:03:00Z", {"a": meter(fleet=fleet(3)), "b": meter(fleet=fleet(1, carries=7))}, bots(3))]
@@ -794,13 +986,21 @@ def test_ladder_rows():
     no_bots = [dict(one, bots=None) for one in good]
     equal(ladder.summarize_step({"name": "x"}, no_bots)["pass"]["disconnected"], False, "no bot readings, no pass")
     equal(ladder.summarize_step({"name": "x"}, [])["pass"]["all"], False, "no readings, no pass")
-    row = ladder.with_scenario(ladder.summarize_step({"name": "blocks"}, good), {"scenario": "blocks", "result": "fail", "failedSteps": ["west: tp failed"]})
-    equal((row["pass"]["all"], row["pass"]["scenario"]), (False, False), "a scenario that failed fails the step")
+    failed = ladder.with_scenario(ladder.summarize_step({"name": "fluids"}, good), {"scenario": "blocks", "result": "fail", "failedSteps": ["west: tp failed"]})
+    equal((failed["pass"]["all"], failed["pass"]["scenario"]), (False, False), "a scenario that failed fails the step")
+    rolled = ladder.summarize_step({"name": "redstone"}, good)
+    rolled.update(rolled=True, versions={"same": False})
+    rolled["pass"]["all"] = False
+    first = ladder.summarize_step({"name": "blocks"}, good)
+    first["versions"] = {"same": True}
     text = ladder.markdown({"name": "n", "run": {"label": "l", "sessionMode": "fleet", "modJar": {"sha256": "abc"}}, "lines": ladder.LINES, "mesh": {"cols": 2, "rows": 2, "servers": 5},
-                            "versions": None, "steps": [ladder.summarize_step({"name": "blocks"}, good), row, {"step": "mobs", "samples": 0}]})
+                            "versions": None, "steps": [first, failed, rolled, {"step": "mobs", "samples": 0}]})
     check("| blocks | 12:01:00 to 12:04:00 (2026-11-29) | 1,000 | 300 | 0 | 19.6 (b) | 30.0 to 30.0 ms, 30.0 (b) | 0 of 4 | 0 |" in text, f"the table's row:\n{text}")
-    check("carried 70 now; carries 600 (most 300 on a)" in text and "blocks 150 ok, 30 refused of 180" in text, "its fleet and actions cells")
+    check("carried 70 now; carries 600 (most on a)" in text and "blocks 150 ok, 30 refused of 180" in text, "its fleet and actions cells")
+    check("entitiesNow 250 now; mirBytes 54,000 (most on a); mirrorUs 27 ms (most on a); seamWaitUs 14 ms (most on a)" in text and "seamWaitMaxUs 400 (worst 400 on a)" in text, "its features cell: what moved, times in ms, a longest")
     check("| mobs | | | | | | | | | | | | not run |" in text and "sessions: fleet; mod jar sha256 `abc`" in text, "a step not run yet, and what was measured")
+    check("| **rolled: run again** |" in text and "**changed during redstone**" in text, "a step the platform was rolled under is marked, and the page says which")
+    check("- blocks: between the readings, in the 18 meter lines read, a server was as low as 18.0 TPS" in text, "a dip between the readings is said under the table")
 
 
 def test_ladder_lock():
@@ -892,18 +1092,37 @@ def test_ladder_walk():
             dropping = Bots(drop_after=1)
             mesh.CONTROL_PORT = dropping.port
             with quiet():
-                equal(ladder.main(base + ["--steps", "mobs", "--name", "drop", "--versions-cmd", "echo api v2.93.0 since Sun 2026-11-29 04:12:39 UTC; echo load 0.5"]), 1, "5% out of play")
+                equal(ladder.main(base + ["--steps", "mobs", "--name", "drop", "--versions-cmd", "echo api v2.93.0 since Sun 2026-11-29 04:12:39 UTC; echo load $RANDOM"]), 1, "5% out of play")
             row = json.loads((run / "ladder" / "drop" / "steps" / "mobs.json").read_text())
             equal((row["pass"]["disconnected"], row["disconnectedMostPct"], row["rejoins"]), (False, 5.0, 5), "the row says how many")
-            equal(json.loads((run / "ladder" / "drop" / "ladder.json").read_text())["versions"]["same"], True, "the versions command ran at both ends and matched")
+            equal((row["versions"]["same"], row["versions"]["start"], row.get("rolled")), (True, ["api v2.93.0 v2.93.0 since Sun 2026-11-29 04:12:39"], None),
+                  "the versions were read at the step's start and end and were the same; a load figure beside them does not count")
+            equal(json.loads((run / "ladder" / "drop" / "ladder.json").read_text())["versions"]["same"], True, "and at the walk's two ends")
             dropping.close()
+            # The platform is rolled under a step: the step is marked, run again once, and is not a result until it holds still.
+            steady = Bots()
+            mesh.CONTROL_PORT = steady.port
+            counter = Path(tmp) / "rolls"
+            rolling = f"n=$(cat {counter} 2>/dev/null || echo 0); echo $((n + 1)) > {counter}; echo api v2.94.$n since Sun 2026-11-29 16:49:10 UTC"
+            with quiet() as (out, _):
+                equal(ladder.main(base + ["--steps", "ground", "--name", "roll", "--versions-cmd", rolling]), 1, "a step measured across a roll does not pass")
+            row = json.loads((run / "ladder" / "roll" / "steps" / "ground.json").read_text())
+            equal((row["rolled"], row["pass"]["versions"], row["versions"]["same"]), (True, False, False), "it is marked rolled")
+            check("running it again (1 of 1)" in out.getvalue() and "rolled: run again" in (run / "ladder" / "roll" / "ladder.md").read_text(), "it was run again at once, and the table says it still needs to be")
+            # walk start + (step start, step end) x 2 tries + walk end
+            equal(int(counter.read_text()), 6, "the versions were read at the walk's and each try's start and end")
+            counter.write_text("0")
+            with quiet() as (out, _):
+                equal(ladder.main(base + ["--steps", "ground", "--name", "roll", "--versions-cmd", "echo api v2.94.0 since Sun 2026-11-29 16:49:10 UTC"]), 0, "started again, a rolled step is run again")
+            check(json.loads((run / "ladder" / "roll" / "steps" / "ground.json").read_text()).get("rolled") is None, "and counts once the platform held still")
+            steady.close()
         finally:
             mesh.CONTROL_PORT = kept
             bots.close()
 
 
 SECTIONS = {
-    "mesh": [test_meter, test_summary, test_show, test_stats, test_payload, test_bots, test_watch, test_stage],
+    "mesh": [test_meter, test_summary, test_show, test_stats, test_payload, test_bots, test_watch, test_down, test_stage],
     "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
     "managed_players": [test_managed_players],
     "ladder": [test_ladder_rows, test_ladder_lock, test_ladder_walk],

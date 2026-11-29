@@ -264,7 +264,7 @@ def jar_support(jar):
     """What a server jar knows of the switches this writes, read from its classes' names for things: whether its
     config has cluster.fleetSession, whether its in-memory CK (a class named Fake...) speaks of a fleet at all, and
     the fields of loadAccounts. A reading of names, not a proof: --force-session-mode overrules it."""
-    out = {"fleetSession": False, "fakeFleetSession": False, "loadAccounts": []}
+    out = {"fleetSession": False, "fakeFleetSession": False, "loadAccountsClass": None}
     try:
         for name, data in jar_classes(jar):
             base = name.rsplit("/", 1)[-1]
@@ -273,8 +273,7 @@ def jar_support(jar):
             if base.startswith("Fake") and b"fleet" in data.lower():
                 out["fakeFleetSession"] = True
             if base == "ServerConfig$LoadAccounts.class":
-                out["loadAccounts"] = sorted(key for key in ("names", "flyAtY", "ground", "invulnerable", "kit") if key.encode() in data)
-                out["loadAccountsClass"] = True
+                out["loadAccountsClass"] = data
     except (zipfile.BadZipFile, OSError) as e:
         out["unread"] = str(e)
     return out
@@ -294,6 +293,8 @@ def load_accounts(args):
         kit = json.loads(Path(args.kit).read_text())
         if not isinstance(kit, dict) or not all(isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0 for k, v in kit.items()):
             sys.exit(f"{args.kit}: a kit is one object of item id to a count above 0, such as {{\"minecraft:cobblestone\": 64}}")
+        if len(kit) > 9:
+            sys.exit(f"{args.kit}: a kit is at most nine items (the hotbar's slots, in the order listed); this has {len(kit)}")
         accounts["kit"] = kit
     if args.load_accounts_json:
         text = args.load_accounts_json
@@ -338,7 +339,8 @@ def cmd_payload(args):
             sys.exit(f"{args.mod_jar}'s in-memory CK does not look like it has fleet sessions (no Fake... class names one): "
                      "--session-mode fleet with --fake is refused. Pass --force-session-mode if this jar does support it")
     if support.get("loadAccountsClass"):
-        unknown = sorted(set(accounts) - set(support["loadAccounts"]))
+        # A field of the class is a name in its bytes: a key this writes that is not there is one the servers ignore.
+        unknown = sorted(key for key in accounts if key.encode() not in support["loadAccountsClass"])
         if unknown:
             print(f"payload: this jar's loadAccounts has no {', '.join(unknown)}: the servers will ignore {'it' if len(unknown) == 1 else 'them'}", file=sys.stderr)
     payload = run / "payload"
@@ -470,6 +472,10 @@ def cmd_up(args):
     (run / "fake-hub").mkdir(exist_ok=True)
     template = None
     starts = {}
+    already = [f"{s['id']} (pid {running_pid(local_folder(run, s))})" for s in servers if running_pid(local_folder(run, s))]
+    if already:
+        # A second server on the same folder and port cannot bind, and waits for a "Done" that never comes.
+        sys.exit(f"up: still running: {', '.join(already)}. `down` them first")
     for server in servers:
         folder = local_folder(run, server)
         if args.fresh and folder.exists():
@@ -523,6 +529,26 @@ def wait_for(path, pattern, seconds, start=0):
     return None
 
 
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def running_pid(folder):
+    """The pid a local server's pid file names, if that process is still there."""
+    pid_file = folder / "pid"
+    try:
+        pid = int(pid_file.read_text())
+    except (OSError, ValueError):
+        return None
+    return pid if pid_alive(pid) else None
+
+
 def cmd_down(args):
     run = Path(args.run)
     mesh = load(run)
@@ -530,22 +556,44 @@ def cmd_down(args):
     servers = [s for s in mesh["servers"] if only is None or s["id"] in only]
     if not mesh["local"]:
         return each(servers, lambda s: ssh(s, "sudo systemctl stop mc-mesh; echo stopped"), "down")
+    told = {}
     for server in servers:
-        pid_file = local_folder(run, server) / "pid"
-        if pid_file.exists():
-            try:
-                os.kill(int(pid_file.read_text()), signal.SIGTERM)
-                print(f"{server['id']} told to stop")
-            except ProcessLookupError:
-                pass
-            pid_file.unlink()
+        pid = running_pid(local_folder(run, server))
+        if pid is None:
+            (local_folder(run, server) / "pid").unlink(missing_ok=True)
+            continue
+        os.kill(pid, signal.SIGTERM)
+        told[server["id"]] = pid
+    # A server saves its world before it goes, and a busy one takes its time: the pid file stays until the process
+    # is gone, so a following `up` does not start a second server beside one that is still stopping.
+    deadline = time.time() + args.wait
+    while told and time.time() < deadline and any(pid_alive(pid) for pid in told.values()):
+        time.sleep(0.5)
+    left = 0
+    for server in servers:
+        pid = told.get(server["id"])
+        if pid is None:
+            continue
+        if pid_alive(pid) and args.kill:
+            os.kill(pid, signal.SIGKILL)
+            time.sleep(0.5)
+        if pid_alive(pid):
+            left += 1
+            print(f"{server['id']} was told to stop and is still running after {args.wait:g} s (pid {pid}); its pid file is kept. `down` again waits again, --kill ends it")
+        else:
+            (local_folder(run, server) / "pid").unlink(missing_ok=True)
+            print(f"{server['id']} stopped")
+    if left:
+        sys.exit(1)
 
 
 # ----- remote servers -----
 
 def ssh(server, command, timeout=120, input=None):
     """Tailscale SSH as ubuntu; the reply's text, or raises with what the far side said."""
-    result = subprocess.run(["tailscale", "ssh", f"ubuntu@{server['ssh']}", command], capture_output=True, text=True, timeout=timeout, input=input)
+    # A log cut at a byte count can end inside a character: decoded leniently, never an error.
+    result = subprocess.run(["tailscale", "ssh", f"ubuntu@{server['ssh']}", command], capture_output=True, encoding="utf-8", errors="replace",
+                            timeout=timeout, input=input)
     if result.returncode != 0:
         raise RuntimeError(f"{server.get('vm', server['id'])}: {result.stderr.strip()[-300:] or result.stdout.strip()[-300:]}")
     return result.stdout
@@ -658,17 +706,42 @@ echo started
 
 # ----- watching -----
 
-# The mod's meter line: a fixed head, then groups name[...] in any number. parts, sent, link and signin are the ones
-# of 2026-11-25; fleet[...] (the fleet session) and feat[...] (what the game's features cost across lines) come after,
-# and any later group is read the same way, so a new group or key needs no change here. An old jar has fewer.
+# The mod's meter line, one every ten seconds: a fixed head, then groups name[...] in any number. parts, sent, link
+# and signin are the ones of 2026-11-25; fleet[...] (the fleet session) and feat[...], feat2[...], feat3[...] (what
+# the game's features cost across lines) come after, and any later group is read the same way, so a new group or key
+# needs no change here. An old jar has fewer.
 METER = re.compile(r"Crowded Kingdoms meter: tps=(\S+) msptAvg=(\S+) msptP95=(\S+) msptMax=(\S+) players=(\d+) links=(\d+) heapMB=(\d+)(.*)")
 GROUP = re.compile(r"(\w+)\[([^\]]*)\]")
 PAIR = re.compile(r"(?:^|\s)([^\s=\[\]]+)=(-?\d+(?:\.\d+)?)(?=\s|$)")
-# A key that is a reading rather than a count since the server started: a percentile, a most, a mean. Over servers
-# these are given as the median and the worst, and over time as the worst; counts are added up and subtracted.
+# Groups whose numbers are of one meter interval (since the last line), not since the server started: the feature
+# meter's. Every line of them counts, so the lines between two readings are added up. The other groups (signin,
+# fleet) count since the server started, and the last line says it all.
+PER_LINE = re.compile(r"^feat\d*$")
+# In the other groups, a key that is a reading rather than a count: a percentile, a most, a mean.
 READING = re.compile(r"(P\d+|Max|Avg|Mean)$")
-# Counts that are "now", not "since the start": added up over servers, never subtracted over time.
+# In the other groups, counts that are "now", not "since the start": added up over servers, never subtracted over time.
 NOW = {"fleet": {"carried"}}
+# A server whose log has had no meter line for this long is not reporting.
+SILENT_AFTER = 45.0
+
+
+def kind(group, key):
+    """How one key of a meter group is read, over time and over servers:
+
+    count  since the server started: over time the difference of two readings, over servers the sum
+    tally  of one meter interval, a count or a time (a key ending Us or Ms): added up over lines and over servers
+    now    what is there now: the last reading, added up over servers
+    most   a longest or a percentile: over time the worst, over servers the median and the worst
+
+    The feature meter's groups say it in the key (docs/mesh-feature-meter.md in the mod): ...Now, ...MaxUs, anything
+    else a tally. In the others it is said here (NOW, READING)."""
+    if PER_LINE.match(group):
+        if key.endswith("Now"):
+            return "now"
+        return "most" if key.endswith(("MaxUs", "MaxMs")) else "tally"
+    if key in NOW.get(group, ()):
+        return "now"
+    return "most" if READING.search(key) else "count"
 
 
 def number(text):
@@ -702,17 +775,41 @@ def parse_meter(line):
             "groups": {name: numbers(body) for name, body in text.items()}}
 
 
+def meter_lines(text):
+    """Every meter line of a piece of log, parsed, in order."""
+    return [meter for meter in (parse_meter(line) for line in text.splitlines() if "Crowded Kingdoms meter:" in line) if meter]
+
+
 def last_meter(text):
-    found = None
-    for line in text.splitlines():
-        if "Crowded Kingdoms meter:" in line:
-            found = parse_meter(line) or found
-    return found
+    lines = meter_lines(text)
+    return lines[-1] if lines else None
 
 
-def server_row(server, text):
-    """What `watch` knows of one server from the end of its log."""
-    meter = last_meter(text) or {}
+def fold(lines):
+    """What a run of meter lines says together: how many, the lowest pace and the longest ticks of any of them, and
+    the per-interval groups (the feature meter's) with each key added up, or its most, or its last, by its kind."""
+    out = {"lines": len(lines), "groups": {}}
+    if not lines:
+        return out
+    out.update(tpsMin=min(line["tps"] for line in lines), p95Max=max(line["p95"] for line in lines), msptMax=max(line["max"] for line in lines))
+    for line in lines:
+        for name, values in line["groups"].items():
+            if not PER_LINE.match(name):
+                continue
+            into = out["groups"].setdefault(name, {})
+            for key, value in values.items():
+                how = kind(name, key)
+                into[key] = value if how == "now" or key not in into else max(into[key], value) if how == "most" else into[key] + value
+    return out
+
+
+def server_row(server, text, lines=None, meter=None):
+    """What `watch` knows of one server from a piece of its log: the last meter line's numbers (the columns), and
+    `interval`, what the meter lines of that piece say together. `lines` are the meter lines that count toward the
+    interval when they are not all of the text's; `meter` stands in when the text has no meter line."""
+    found = meter_lines(text)
+    lines = found if lines is None else lines
+    meter = (found[-1] if found else meter) or {}
     load_avg = re.search(r"LOAD (\S+)", text)
     seam = [float(v) for v in re.findall(r"redstone seam: \S+ tick=.* tps=(\S+)", text)[-8:]]
     groups = meter.get("text", {})
@@ -720,25 +817,83 @@ def server_row(server, text):
             "players": meter.get("players"), "links": meter.get("links"), "heap": meter.get("heap"), "parts": groups.get("parts", ""),
             "sent": groups.get("sent", ""), "link": groups.get("link", ""), "load": load_avg.group(1) if load_avg else "",
             "behind": len(re.findall(r"Can't keep up", text)), "seamTps": min(seam) if seam else None, "signin": groups.get("signin", ""),
-            "groups": meter.get("groups", {})}
+            "groups": meter.get("groups", {}), "interval": fold(lines)}
+
+
+class Sampler:
+    """Reads the whole mesh again and again, each server's log from where the reading before ended, so that no meter
+    line between two readings is missed: the feature meter's numbers are of one interval each, and a server that
+    dips for ten seconds between two readings is still seen. The first reading has no "before": it takes the end of
+    each log and counts its last meter line only."""
+
+    def __init__(self, run, mesh):
+        self.run, self.mesh = Path(run), mesh
+        self.at, self.known, self.heard = {}, {}, {}
+
+    def piece(self, server):
+        """(the log's text since the last reading, whether this is the first reading of it)"""
+        before = self.at.get(server["id"])
+        if self.mesh["local"]:
+            path = local_folder(self.run, server) / "server.log"
+            size = path.stat().st_size if path.exists() else 0
+            first = before is None or before > size
+            start = max(0, size - 200_000) if first else before
+            text = ""
+            if size > start:
+                with open(path, "rb") as file:
+                    file.seek(start)
+                    text = file.read(size - start).decode(errors="replace")
+            self.at[server["id"]] = size
+            return text, first
+        log = f"{REMOTE_DIR}/server.log"
+        # The size first, then exactly the bytes up to it: what is written meanwhile belongs to the next reading.
+        script = (f"s=$(stat -c %s {log} 2>/dev/null || echo 0); a={-1 if before is None else before}; first=0; "
+                  f"if [ \"$a\" -lt 0 ] || [ \"$a\" -gt \"$s\" ]; then first=1; a=$((s - 60000)); if [ \"$a\" -lt 0 ]; then a=0; fi; fi; "
+                  f"echo \"AT $s $first\"; tail -c +$((a + 1)) {log} 2>/dev/null | head -c $((s - a)) | tail -c 2000000; echo; "
+                  f"echo LOAD $(cut -d' ' -f1 /proc/loadavg)")
+        text = ssh(server, script, timeout=40)
+        head, _, rest = text.partition("\n")
+        found = re.match(r"AT (\d+) ([01])", head)
+        if not found:
+            return text, before is None
+        self.at[server["id"]] = int(found.group(1))
+        return rest, found.group(2) == "1"
+
+    def rows(self):
+        servers = self.mesh["servers"]
+        pieces = each(servers, self.piece, "watch", workers=32)
+        now = time.time()
+        rows = []
+        for server in servers:
+            text, first = pieces.get(server["id"], ("", True))
+            lines = meter_lines(text)
+            if lines:
+                self.known[server["id"]], self.heard[server["id"]] = lines[-1], now
+            # Between two meter lines a server has nothing new to say: its last line stands, for a while.
+            standing = self.known.get(server["id"]) if now - self.heard.get(server["id"], 0) <= SILENT_AFTER else None
+            rows.append(server_row(server, text, lines[-1:] if first else lines, None if server["id"] not in pieces else standing))
+        return rows
+
+    def sample(self, with_bots=False):
+        """One reading of the whole mesh: when, every server's row, the sums, and the bots' if asked."""
+        rows = self.rows()
+        out = {"t": utc(), "label": run_record(self.run).get("label", ""), "servers": rows, "summary": summarize(rows), "bots": None}
+        if with_bots:
+            try:
+                out["bots"] = bot_stats(self.run, self.mesh)
+            except (OSError, RuntimeError) as e:
+                out["bots"] = {"error": str(e)[:200]}
+        return out
 
 
 def read_servers(run, mesh):
-    """One row a server, from every server's log at once."""
-    servers = mesh["servers"]
+    """One row a server, from the end of every server's log."""
+    return Sampler(run, mesh).rows()
 
-    def read(server):
-        if mesh["local"]:
-            path = local_folder(run, server) / "server.log"
-            if not path.exists():
-                return ""
-            with open(path, "rb") as file:
-                file.seek(max(0, path.stat().st_size - 200_000))
-                return file.read().decode(errors="replace")
-        return ssh(server, f"tail -c 60000 {REMOTE_DIR}/server.log; echo; echo LOAD $(cut -d' ' -f1 /proc/loadavg)", timeout=40)
 
-    texts = each(servers, read, "watch", workers=32)
-    return [server_row(server, texts.get(server["id"], "")) for server in servers]
+def sample(run, mesh, with_bots=False):
+    """One reading with nothing before it (see Sampler)."""
+    return Sampler(run, mesh).sample(with_bots)
 
 
 def median(values):
@@ -747,20 +902,30 @@ def median(values):
 
 
 def group_totals(rows, name):
-    """One group's keys over the servers that report it, in the order first met. A count: its sum, and the server
-    with the most. A reading (a percentile, a most): its median and its worst, over the servers where it is above 0."""
+    """One group's keys over the servers that report it, in the order first met, each by its kind: a count or a
+    tally as its sum and the server with the most; what is there now as its sum; a reading (a percentile, a longest)
+    as its median over the servers where it is above 0 and its worst. A per-interval group (the feature meter's) is
+    read from the meter lines since the reading before; the others from the last line."""
+    per_line = bool(PER_LINE.match(name))
+
+    def values(row):
+        return ((row.get("interval") or {}).get("groups") or {}).get(name, {}) if per_line else (row.get("groups") or {}).get(name, {})
+
     keys = []
     for row in rows:
-        for key in (row.get("groups") or {}).get(name, {}):
+        for key in values(row):
             if key not in keys:
                 keys.append(key)
     out = {}
     for key in keys:
-        have = [(row["groups"][name][key], row["id"]) for row in rows if key in (row.get("groups") or {}).get(name, {})]
+        have = [(values(row)[key], row["id"]) for row in rows if key in values(row)]
         worst = max(have)
-        if READING.search(key):
+        how = kind(name, key)
+        if how == "most":
             above = [value for value, _ in have if value > 0]
             out[key] = {"median": median(above) if above else 0, "worst": worst[0], "worstServer": worst[1], "servers": len(have)}
+        elif how == "now":
+            out[key] = {"now": sum(value for value, _ in have), "worst": worst[0], "worstServer": worst[1], "servers": len(have)}
         else:
             out[key] = {"sum": sum(value for value, _ in have), "worst": worst[0], "worstServer": worst[1], "servers": len(have)}
     return out
@@ -778,8 +943,19 @@ def summarize(rows):
     out.update(players=sum(r["players"] for r in live), tpsMin=tps[0], tpsMinServer=slowest["id"], tpsMedian=tps[len(tps) // 2],
                p95Median=p95[len(p95) // 2], p95Worst=p95[-1], p95WorstServer=longest["id"], under19_5=sum(1 for t in tps if t < 19.5),
                over50=sum(1 for p in p95 if p > 50), signin=sign_ins(live))
+    # Every meter line since the reading before, not only the last: the lowest pace and the longest p95 of any.
+    between = [r["interval"] for r in live if (r.get("interval") or {}).get("lines")]
+    if between:
+        out.update(meterLines=max(i["lines"] for i in between), tpsMinAnyLine=min(i["tpsMin"] for i in between), p95WorstAnyLine=max(i["p95Max"] for i in between))
+    features = {}
     for name in sorted({name for r in live for name in r.get("groups") or {}} - {"parts", "sent", "link", "signin"}):
-        out[name] = group_totals(live, name)
+        if PER_LINE.match(name):
+            # feat, feat2, feat3 are one list of keys cut in three for the line's length.
+            features.update(group_totals(live, name))
+        else:
+            out[name] = group_totals(live, name)
+    if features:
+        out["feat"] = features
     return out
 
 
@@ -806,18 +982,6 @@ def sum_stats(replies):
     return totals
 
 
-def sample(run, mesh, with_bots=False):
-    """One reading of the whole mesh: when, every server's row, the sums, and the bots' if asked."""
-    rows = read_servers(run, mesh)
-    out = {"t": utc(), "label": run_record(run).get("label", ""), "servers": rows, "summary": summarize(rows), "bots": None}
-    if with_bots:
-        try:
-            out["bots"] = bot_stats(run, mesh)
-        except (OSError, RuntimeError) as e:
-            out["bots"] = {"error": str(e)[:200]}
-    return out
-
-
 def append_jsonl(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -826,15 +990,28 @@ def append_jsonl(path, value):
 
 
 def totals_line(totals):
-    """A group's sums on one line: counts as key sum, readings as key median/worst."""
-    counts = " ".join(f"{key}={show(value['sum'])}" for key, value in totals.items() if "sum" in value)
+    """A group's sums on one line: counts as key=sum, what is there now the same, readings as key median/worst."""
+    counts = " ".join(f"{key}={show(value.get('sum', value.get('now')))}" for key, value in totals.items() if "sum" in value or "now" in value)
     readings = "; ".join(f"{key} median {show(value['median'])} worst {show(value['worst'])} ({value['worstServer']})" for key, value in totals.items() if "median" in value)
     return counts + ("; " + readings if readings else "")
 
 
-def worst_line(totals):
-    """A group's counts, each with the server that has most of it."""
-    return " ".join(f"{key}={show(value['sum'])}({value['worstServer']}:{show(value['worst'])})" for key, value in totals.items() if "sum" in value and value["sum"])
+def features_line(totals, most=16):
+    """The feature meter's keys that moved, the largest first: counts as key=sum(server with the most:its share),
+    times as key=ms, a longest as key=most(server). No more than `most` of them."""
+    moved = [(key, value) for key, value in totals.items() if value.get("sum") or value.get("now") or value.get("worst")]
+    moved.sort(key=lambda item: -(item[1].get("sum") or item[1].get("now") or item[1].get("worst") or 0))
+    parts = []
+    for key, value in moved[:most]:
+        if "median" in value:
+            parts.append(f"{key}={show(value['worst'])}({value['worstServer']})")
+        elif "now" in value:
+            parts.append(f"{key}={show(value['now'])}")
+        elif key.endswith("Us"):
+            parts.append(f"{key}={show(round(value['sum'] / 1000, 1))}ms({value['worstServer']}:{show(round(value['worst'] / 1000, 1))})")
+        else:
+            parts.append(f"{key}={show(value['sum'])}({value['worstServer']}:{show(value['worst'])})")
+    return " ".join(parts) + (f" ... and {len(moved) - most} more (--json, --out)" if len(moved) > most else "")
 
 
 def print_watch(one, args):
@@ -854,12 +1031,15 @@ def print_watch(one, args):
         print(f"-- {len(live)} of {len(rows)} servers reporting; players {summary['players']}; tps min {summary['tpsMin']:.1f} median {summary['tpsMedian']:.1f}; "
               f"mspt p95 median {summary['p95Median']:.1f} worst {summary['p95Worst']:.1f}; servers under 19.5 tps: {summary['under19_5']}; "
               f"over 50 ms p95: {summary['over50']}")
+        if summary.get("meterLines", 0) > 1:
+            print(f"-- in every meter line since the reading before (up to {summary['meterLines']} a server): tps min {summary['tpsMinAnyLine']:.1f}; "
+                  f"mspt p95 worst {summary['p95WorstAnyLine']:.1f}")
         if summary["signin"]:
             print("-- sign-ins since the servers started: " + summary["signin"])
         if summary.get("fleet"):
             print("-- fleet sessions since the servers started: " + totals_line(summary["fleet"]))
         if summary.get("feat"):
-            print("-- features since the servers started, sum(worst server): " + (worst_line(summary["feat"]) or "all 0"))
+            print(f"-- features, in the last {summary.get('meterLines', 1)} meter line(s) a server, sum(server with the most): " + (features_line(summary["feat"]) or "all 0"))
         for name in sorted(set(summary) - {"fleet", "feat"}):
             if isinstance(summary[name], dict):
                 print(f"-- {name}[...] since the servers started: " + totals_line(summary[name]))
@@ -867,14 +1047,39 @@ def print_watch(one, args):
         print("-- bots: " + " ".join(f"{k}={show(v)}" for k, v in one["bots"].items()))
 
 
+def read_versions(command):
+    """What a versions command says, cut down to what should not change during a run: on each line the first two
+    words, every version-like word and every "since <time>". A service that started again has a new time."""
+    result = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=600)
+    kept = []
+    for line in result.stdout.splitlines():
+        found = re.findall(r"\bv?\d+\.\d+\.\d+\b", line)
+        since = re.findall(r"since [A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", line)
+        if found or since:
+            kept.append(" ".join(line.split()[:2] + found + since))
+    return {"at": utc(), "exit": result.returncode, "lines": kept, "text": result.stdout[-6000:]}
+
+
+def same_versions(a, b):
+    return bool(a and b) and a["exit"] == 0 and b["exit"] == 0 and a["lines"] == b["lines"]
+
+
 def cmd_watch(args):
     run = Path(args.run)
     mesh = load(run)
-    taken = 0
+    sampler = Sampler(run, mesh)
+    taken, versions, read_at = 0, None, 0.0
     try:
         while True:
             started = time.time()
-            one = sample(run, mesh, with_bots=args.with_bots)
+            one = sampler.sample(with_bots=args.with_bots)
+            if args.versions_cmd and (versions is None or started - read_at >= args.versions_every):
+                # The platform may be rolled under a run: what it was on is read again as the run goes.
+                now = read_versions(args.versions_cmd)
+                one["versions"] = {"at": now["at"], "exit": now["exit"], "lines": now["lines"], "changed": versions is not None and not same_versions(versions, now)}
+                if one["versions"]["changed"]:
+                    print(f"watch: the platform's versions changed between {versions['at']} and {now['at']}", file=sys.stderr)
+                versions, read_at = now, started
             if args.out:
                 # One line a sample, added to the file: a run's record is this file, not what scrolled past.
                 append_jsonl(args.out, one)
@@ -1027,6 +1232,23 @@ def spread_pairs(mesh, count):
     return (chosen + [pair for pair in pool if pair not in chosen])[:count]
 
 
+def stage_header(path):
+    """What a stage file says of itself in its first comment lines (the mod's tools/mesh-stages): `# box: x1,y1,z1
+    x2,y2,z2`, the room it takes at the reference line, and `# points: x,y,z;x,y,z`, the blocks a player's use is
+    aimed at (empty when it has none). A key that is not there is None."""
+    out = {"box": None, "points": None}
+    for line in path.read_text().splitlines():
+        if not line.startswith("#"):
+            break
+        found = re.match(r"#\s*box:\s*(-?\d+),(-?\d+),(-?\d+)\s+(-?\d+),(-?\d+),(-?\d+)\s*$", line)
+        if found:
+            out["box"] = [int(v) for v in found.groups()]
+        found = re.match(r"#\s*points:\s*(.*)$", line)
+        if found:
+            out["points"] = [spot for spot in found.group(1).strip().split(";") if re.fullmatch(r"-?\d+,-?\d+,-?\d+", spot)]
+    return out
+
+
 def stage_extent(lines):
     """The least and most z a stage's steps name, or None when they name no place."""
     import scenario
@@ -1100,7 +1322,8 @@ def cmd_stage(args):
     mesh = load(run)
     stages = Path(args.stages) if args.stages else mod_folder("tools/mesh-stages")
     if args.list:
-        names = sorted({path.stem for path in stages.glob("*.west")} & {path.stem for path in stages.glob("*.east")}) if stages.is_dir() else []
+        names = sorted({path.name[:-5] for path in stages.glob("*.west") if ".remove." not in path.name}
+                       & {path.name[:-5] for path in stages.glob("*.east") if ".remove." not in path.name}) if stages.is_dir() else []
         print(f"{stages}: " + (", ".join(names) or "no stages"))
         return
     if not args.stage:
@@ -1120,19 +1343,44 @@ def cmd_stage(args):
             print(f"stage: this grid has {len(pairs)} pair(s) with a north-south line", file=sys.stderr)
     else:
         sys.exit("stage: name a pair (--west, --east) or how many (--pairs)")
-    patterns = dict(POINTS)
+    token = time.strftime("s%H%M%S")
+    raw = {side: [line for line in scenario.steps_of(files[side], token) if line.split()[0] != "note"] for side in files}
+    # The stage's own way down: <name>.remove.west and .east, as the mod names them.
+    removal = {side: next((path for path in (stages / f"{args.stage}.remove.{side}", stages / f"{args.stage}.{side}-remove") if path.exists()), None)
+               for side in files}
+    own_removal = all(removal.values())
+    header = stage_header(files["west"])
+    # Where the stage is, north to south: its box when it says one, else the places its steps name.
+    extent = (min(header["box"][2], header["box"][5]), max(header["box"][2], header["box"][5])) if header["box"] else stage_extent(raw["west"] + raw["east"])
+    # The blocks a bot's use is aimed at: the stage's own list when it has one, else the levers and buttons its steps set.
+    patterns = {} if header["points"] is not None else dict(POINTS)
     for item in args.points or []:
         role, _, pattern = item.partition("=")
         patterns[role] = pattern
-    token = time.strftime("s%H%M%S")
-    raw = {side: [line for line in scenario.steps_of(files[side], token) if line.split()[0] != "note"] for side in files}
-    removal = {side: stages / f"{args.stage}.{side}-remove" for side in files}
-    own_removal = all(path.exists() for path in removal.values())
-    extent = stage_extent(raw["west"] + raw["east"])
     reach = scenario.Reach(run, mesh)
     record_path = run / "stages" / f"{args.stage}.json"
     record = read_json(record_path, {"stage": args.stage, "pairs": []})
+    others = [entry for path in sorted((run / "stages").glob("*.json")) if path != record_path for entry in read_json(path, {}).get("pairs", [])]
     done, word = [], "unstaged" if args.remove else "staged"
+
+    def place(west, z0, z1):
+        """How far the stage's z moves on this pair: where it already is, else the free place nearest the middle of
+        the pair's row, in whole chunks, clear of the row's own lines and of the other stages laid on the pair."""
+        if args.shift_z is not None or extent is None:
+            return args.shift_z or 0
+        for entry in record["pairs"]:
+            if entry["west"] == west["id"]:
+                return entry["dz"]
+        taken = [entry["z"] for entry in others if entry["west"] == west["id"] and entry.get("z")]
+        step = -(-int(extent[1] - extent[0] + 1) // 16) * 16
+        middle = round(((z0 + z1 + 1) / 2 - (extent[0] + extent[1] + 1) / 2) / 16) * 16
+        edge = 16 if z1 - z0 + 1 >= step + 64 else 0
+        for k in range(0, 2 * ((z1 - z0) // step + 2)):
+            dz = middle + step * ((k + 1) // 2) * (1 if k % 2 else -1)
+            low, high = extent[0] + dz, extent[1] + dz
+            if z0 + edge <= low and high <= z1 - edge and not any(low <= other[1] and other[0] <= high for other in taken):
+                return dz
+        sys.exit(f"stage: no room left for {args.stage} in {west['id']}'s row (z {z0} to {z1}): {len(taken)} stage(s) are laid there")
 
     def plan(west, east):
         if west.get("default") or east.get("default") or west["row"] != east["row"] or east["col"] != west["col"] + 1:
@@ -1140,15 +1388,18 @@ def cmd_stage(args):
         line_x = (west["maxChunkX"] + 1) * 16
         dx = line_x - scenario.REFERENCE_LINE_X
         z0, z1 = west["minChunkZ"] * 16, west["maxChunkZ"] * 16 + 15
-        dz = args.shift_z
-        if dz is None:
-            # The stage's middle to the middle of the pair's row, in whole chunks.
-            dz = 0 if extent is None else round(((z0 + z1 + 1) / 2 - (extent[0] + extent[1] + 1) / 2) / 16) * 16
+        dz = place(west, z0, z1)
         if extent is not None and not (z0 <= extent[0] + dz and extent[1] + dz <= z1):
             sys.exit(f"stage: {args.stage} spans z {extent[0] + dz:g} to {extent[1] + dz:g} there, and {west['id']}'s row is z {z0} to {z1}")
         unshifted = []
         steps = {side: [scenario.shift(line, dx, dz, unshifted) for line in raw[side]] for side in raw}
         points = stage_points(steps["west"] + steps["east"], patterns)
+        if header["points"]:
+            moved = []
+            for spot in header["points"]:
+                x, y, z = (int(v) for v in spot.split(","))
+                moved.append(f"{x + dx},{y},{z + dz}")
+            points[args.points_role] = moved + [spot for spot in points.get(args.points_role, []) if spot not in moved]
         left = []
         if args.remove:
             if own_removal:
@@ -1158,7 +1409,8 @@ def cmd_stage(args):
                 for side in steps:
                     steps[side], kept = removal_steps(steps[side])
                     left += kept
-        return {"west": west["id"], "east": east["id"], "lineX": line_x, "dx": dx, "dz": dz, "steps": steps, "points": points,
+        return {"west": west["id"], "east": east["id"], "lineX": line_x, "dx": dx, "dz": dz,
+                "z": None if extent is None else [int(extent[0] + dz), int(extent[1] + dz)], "steps": steps, "points": points,
                 "unshifted": unshifted, "left": left}
 
     plans = [plan(west, east) for west, east in pairs]
@@ -1186,7 +1438,7 @@ def cmd_stage(args):
             seen = scenario.follow(reach, server, offsets[side], f"note {word} {args.stage} {token}", args.seconds)
             result["laid"] = (result["laid"] is not False) and seen is not None
             text = reach.log_from(server, offsets[side], 8_000_000).decode(errors="replace")
-            result["failed"] += [f"{side}: {line[-200:]}" for line in text.splitlines() if (what := scenario.classify(line))]
+            result["failed"] += [f"{side}: {line[-200:]}" for line in text.splitlines() if scenario.classify(line)]
         return result
 
     if not args.dry_run:
@@ -1195,9 +1447,9 @@ def cmd_stage(args):
         for one, result in zip(plans, results):
             one.update(result)
             state = "sent" if result["laid"] is None else ("done" if result["laid"] else f"NOT seen done in {args.seconds} s")
-            print(f"{one['west']}|{one['east']}: {state}" + (f"; {len(result['failed'])} step(s) failed: {result['failed'][0]}" if result["failed"] else ""))
+            print(f"{one['west']}|{one['east']}: {state}" + (f"; {len(result['failed'])} step(s) failed or ran out: {result['failed'][0]}" if result["failed"] else ""))
             done.append(one)
-        key = lambda entry: (entry["west"], entry["east"])
+        key = lambda entry: (entry["west"], entry["east"])  # noqa: E731
         kept = [entry for entry in record["pairs"] if key(entry) not in {key(one) for one in done}]
         if not args.remove:
             kept += [{k: v for k, v in one.items() if k != "steps"} | {"at": utc(), "steps": {side: len(lines) for side, lines in one["steps"].items()}}
@@ -1477,6 +1729,8 @@ def main(argv=None):
 
     p = add("down", cmd_down)
     p.add_argument("--only")
+    p.add_argument("--wait", type=float, default=60.0, help="a local mesh: seconds to wait for each server to be gone")
+    p.add_argument("--kill", action="store_true", help="a local mesh: end a server that is still there after the wait (its world may not be saved)")
 
     p = add("allow", cmd_allow)
     p.add_argument("address", help="an address outside the run (a camera's, a tester's) that may join the servers")
@@ -1490,6 +1744,9 @@ def main(argv=None):
     p.add_argument("--with-bots", action="store_true", help="ask the generators for `stats` too, and add them up")
     p.add_argument("--every", type=float, default=0, help="sample again every so many seconds, until stopped (or --samples)")
     p.add_argument("--samples", type=int, default=0, help="with --every: stop after so many")
+    p.add_argument("--versions-cmd", help="a command that prints the platform's versions: run at the first sample and every --versions-every "
+                                          "seconds after, kept in that sample, and a change is said")
+    p.add_argument("--versions-every", type=float, default=300.0)
 
     p = add("say", cmd_say)
     p.add_argument("--only")
@@ -1503,11 +1760,14 @@ def main(argv=None):
     p.add_argument("--west", help="the id of the server west of the line")
     p.add_argument("--east", help="the id of its neighbour to the east")
     p.add_argument("--pairs", type=int, help="lay it on so many pairs spread over the grid, instead of one named pair")
-    p.add_argument("--shift-z", type=int, help="move every z by so many blocks (default: the stage's middle to the middle of the pair's row)")
+    p.add_argument("--shift-z", type=int, help="move every z by so many blocks (default: the free place nearest the middle of the pair's row, in "
+                                               "whole chunks, clear of the other stages laid on the pair)")
     p.add_argument("--remove", action="store_true",
-                   help="take the stage back: its own <name>.west-remove and .east-remove steps, or else every block it set that is not floor, set to air")
+                   help="take the stage back: its own <name>.remove.west and .remove.east steps, or else every block it set that is not floor, set to air")
+    p.add_argument("--points-role", default="redstone", help="the role the stage's own `# points:` are for (default: redstone)")
     p.add_argument("--points", action="append",
-                   help="role=regex: blocks of a matching id are that role's activity-points (default: redstone, levers and buttons)")
+                   help="role=regex: blocks of a matching id that the steps set are that role's activity-points too "
+                        "(a stage without a `# points:` line gets redstone, its levers and buttons)")
     p.add_argument("--dry-run", action="store_true", help="print the moved steps and send nothing")
     p.add_argument("--no-wait", action="store_true", help="do not wait for the servers to say they played the steps")
     p.add_argument("--seconds", type=int, default=180, help="how long to wait for that")
