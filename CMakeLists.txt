@@ -109,6 +109,15 @@ set_tests_properties(fleet_needs_org_token PROPERTIES
   ENVIRONMENT "CK_ORG_TOKEN="
   WILL_FAIL TRUE)
 
+# The Minecraft mesh tools (minecraft/mesh): Python 3, standard library only. No game
+# server and no network beyond 127.0.0.1: recorded meter lines, and stand-ins for a
+# server's step file, the load client's control port and the API.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME mesh_tools_self_test
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/minecraft/mesh/tests/self_test.py)
+endif()
+
 install(TARGETS cks-loadtest cks-loadtest-ctl ck-fleet-load RUNTIME DESTINATION bin)
 
 add_subdirectory(minecraft/cpp)

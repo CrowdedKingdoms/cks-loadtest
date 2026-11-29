@@ -5,22 +5,45 @@ The tools that put 3,009 players in one survival world on 2026-11-25: a grid of 
 real game clients among them. What the mod had to change, and what was measured, is in the mod's
 `docs/seamless-handoff.md`, "A hundred servers, 3,000 players"; the platform team's handoff of that date has the
 rest of the record. The same mesh ran again that evening on dev's fixes (the mod's "The mesh again, on CK's fixes"),
-which added the wall of game windows, the sign-in totals in `watch` and `managed_players.py`.
+which added the wall of game windows, the sign-in totals in `watch` and `managed_players.py`. The runs after that
+put the servers on CK fleet sessions and the bots on the ground, and measure the servers one step at a time: that
+is "A mesh on fleet sessions, and the ladder" below.
 
 | File | What it does |
 | --- | --- |
-| `mesh.py` | Plans a grid, builds the payload, brings servers up (locally or on VMs over Tailscale SSH), reads every server's meter, adds bots through the generators |
+| `mesh.py` | Plans a grid, builds the payload, brings servers up (locally or on VMs over Tailscale SSH), reads every server's meter, adds bots through the generators, lays stages across lines |
+| `ladder.py` | Walks the measurement steps on a mesh that is up: sets what the bots do, holds, reads, and writes a row and a pass or fail for each step |
 | `scenario.py` | Plays one of the mod's two-server scenarios on a pair of a running mesh's servers |
 | `meshcam/` | A Fabric client mod and launcher that film a crowd from a real game client with nobody at the keyboard; `wall.py` places several of them side by side and records the screen |
 | `managed_players.py` | Counts or deletes the organization's managed players made in a time range (what a run of new players leaves behind) |
+| `tests/self_test.py` | The self-test of the four scripts above (`<script> --self-test` runs its part; `ctest` runs all of it). No game server, no machine but this one |
 | `../loadgen-fleet.mjs` | Creates and deletes the VMs (OVH) and keeps the state file that the teardown needs |
 | `../cpp/` | `ck-mc-load`, the load client (`CK-MC-LOAD.md` there) |
 | `sky-2026-11-24/` | The scripts of the run before this one, kept for the record |
 
 Everything about one mesh lives in a run folder outside git (`--run`): `mesh.json` (the plan), `cluster.json` (what
-every server loads), `hosts.txt` and `generators.txt`, `allow.json`, `settings.json`, the payload. Secrets come from a
+every server loads), `hosts.txt` and `generators.txt`, `allow.json`, `settings.json`, the payload, `run.json` (what
+the payload measures: its label, session mode and the mod jar's sha256), `stages/` and `ladder/`. Secrets come from a
 file you name (`--secrets-env`: `CROWDY_API_ORIGIN`, `CROWDY_APP_ID`, `CROWDY_ORG_TOKEN`, `CROWDY_ID_PEPPER`,
 `CROWDY_CLUSTER_SECRET`); none are written into git or printed.
+
+## The rules
+
+- **Dev only.** Nothing here is pointed at the test or production tier.
+- **One load at a time.** One mesh under load on the tier, one ladder in a run folder (`ladder.lock` refuses a
+  second), one scenario on a pair. Say when a run starts and when it ends.
+- **Versions are read at the start and at the end of every measurement.** The platform may be rolled while a run
+  goes on, and nobody here rolls, pins or rolls back a platform service. A result names the versions and the
+  service start times it ran on, and one whose window saw a change does not count: it is marked and run again.
+  `ladder.py --versions-cmd <command>` reads them at each step's start and end and does that; `watch --out
+  --versions-cmd <command>` keeps them in the file as it samples.
+- **Leave dev on.** Turning a tier off is the operator's call.
+- **Delete the VMs with their state files**, then check the provider's instance list has none of the names left.
+  The VMs are named `mc-mesh-*` so that nothing else matches them; only `loadgen-fleet.mjs` with the state file
+  that made them deletes them.
+- **Tailscale SSH only.** These tools reach another machine no other way, and a pair that is not on the tailnet is
+  not a pair they can use.
+- **No commands on a realtime server while a load runs.** Read its journal afterwards.
 
 ## The run, step by step
 
@@ -63,6 +86,161 @@ one VM, which looks exactly like a server dropping its players), and one iptable
 machines reach the game and link ports. `mesh.py allow --run $RUN <address>` adds one more (a camera's, a tester's)
 and keeps it across later `up`s.
 
+## A mesh on fleet sessions, and the ladder
+
+With a fleet session a game server opens one realtime session and carries its players on it, so a player who
+crosses a line is carried by the next server and nobody signs in again. `payload --session-mode` picks how the
+servers hold sessions:
+
+| `--session-mode` | In `crowdedkingdoms-server.json` | What a crossing costs CK |
+| --- | --- | --- |
+| `fleet` | `cluster.fleetSession: true`, `sessionAtHome: false` | A carry on the next server's fleet session; no sign-in |
+| `home` (the default) | `cluster.sessionAtHome: true` | One save and one claim; the server a load account joined keeps its session |
+| `everywhere` (also `--session-everywhere`) | `cluster.sessionAtHome: false` | A sign-in and a new session on every server that plays the player |
+
+`fleet` needs a jar built with fleet sessions and an org token with the scope `fleet:session` (the names in the
+secrets file are the same). `payload` reads the jar: one whose config has no `cluster.fleetSession` would ignore the
+switch and run as `everywhere`, so it is refused, and so is `fleet` with `--fake` on a jar whose in-memory CK has
+no fleet session. `--force-session-mode` takes it anyway, and `run.json` says it was forced.
+
+```
+# 1 and 2 as above: machines, hosts, plan. Then the payload: fleet sessions, bots on the ground with a kit.
+python3 minecraft/mesh/mesh.py payload --run $RUN --mod-jar <crowdycraft-server.jar> --fabric-api <jar> --fabric-launch <jar> \
+        --bots 3200 --secrets-env <file> --country-database <GeoLite2-Country.mmdb> --xmx 3G \
+        --session-mode fleet --ground --kit kit.json --label "101 servers, fleet, <jar commit>"
+python3 minecraft/mesh/mesh.py up --run $RUN
+python3 minecraft/mesh/mesh.py pregen --run $RUN
+
+# The bots, walking. Then the stages: persistent builds across a line, on some pairs of servers.
+python3 minecraft/mesh/mesh.py gen-install --run $RUN
+python3 minecraft/mesh/mesh.py bots --run $RUN --count 3012 --wave 5 --wave-seconds 5 --roam --start --ground
+python3 minecraft/mesh/mesh.py stage --run $RUN --list
+python3 minecraft/mesh/mesh.py stage --run $RUN --stage <name> --pairs 10
+
+# The ladder: seven steps, each held 10 minutes and read every 30 seconds.
+python3 minecraft/mesh/ladder.py --run $RUN --versions-cmd <a command that prints the platform's versions>
+python3 minecraft/mesh/mesh.py stage --run $RUN --stage <name> --pairs 10 --remove      # when the stages are done with
+```
+
+**`payload`'s new switches.** `--ground` sets `loadAccounts.ground` and leaves `flyAtY` out: no forced flight and
+no height to start at. `--vulnerable` sets `loadAccounts.invulnerable` false (the mod's default keeps them unhurt).
+`--kit <file.json>` is one object of item id to count (`{"minecraft:cobblestone": 64, "minecraft:water_bucket": 1,
+"minecraft:redstone": 64, "minecraft:stick": 16}`: a block to build with, a bucket to pour, dust to lay, and
+something that places nothing, which the load client's redstone bots click with; a lava bucket only if lava
+flowing through the world is wanted), at most nine items: they are the hotbar's slots in the order listed, set when a load account joins, arrives or
+respawns and filled again every `kitRefillSeconds`. `--load-accounts-json <object or file>` is laid over
+`loadAccounts` last, and a key given as `null` is left out, so a key the mod adds or renames needs no change here:
+`{"kitRefillSeconds": 30, "buildBox": {"above": 16, "below": 8, "insideGrid": true}}` are the mod's other two (a
+build box keeps the bots' blocks and buckets near the ground and inside the grid).
+`--label` names the run. Every `payload` writes `run.json` (the label, the session mode, the jar's sha256 and size,
+the `cluster` and `loadAccounts` it wrote, the mesh's size; no secret) and adds the same line to `runs.jsonl`;
+`watch --out` and the ladder put the label in every reading, so a result names what it measured. `payload` also
+says when the jar's `loadAccounts` has none of a key it wrote: that server would ignore it.
+
+**`bots`' new switches.** A bot flies at the height an `altitude` line names and walks on the ground without one,
+and the height is the load client's for every bot, so `bots` says it each time: the payload's `flyAtY` (or
+`--altitude <y>`), and `altitude off` with `--ground`. `--activity <role=share,...>` (or `off`; the roles are `blocks`, `fluids`, `redstone`, `mobs`
+and `items`, a share is the part of the bots given that role, and the shares come to 1 at most), `--activity-rate
+<n>` (actions a bot with a role starts in a minute), `--activity-flow <share>` (of the fluids poured, the part
+left to flow) and `--activity-points <role>=x,y,z;x,y,z` (as often as needed; or `--activity-points-file
+<run>/stages/<name>.json`) are sent to every load client once the bots are added, as its `activity`,
+`activity-rate`, `activity-flow` and `activity-points` lines. A role's points are what its bots click (only
+`redstone` bots click), and no bot of any role digs, builds or pours within six blocks of a point of any role. A load client that does not know them answers `err
+unknown`; `bots` prints that with the generator's name and exits 1. A bot a server turns away at its first login is
+closed for good (the load client does not try it again): a few seconds after the last wave (`--check-seconds`)
+`bots` names the ones of this call that are closed already, with the reason, so that they can be added again
+(`--first`, `--count`) rather than found missing later. On a local mesh `up` waits for each server's first meter
+line before it returns, because the game says "Done" a moment before the mod takes logins. `botctl` sends any one line the same way
+(`botctl --run $RUN activity off`), and `botctl --sum stats` adds up every `key=number` it is answered with, the
+activities' `act_<role>_sent`, `_ok`, `_refused` and `act_skipped_no_item` among them (a key ending `_max` keeps the
+most). `CK_MC_CONTROL_PORT` names another control port than 9100, for two local meshes on one machine.
+
+**`stage`.** A stage is a persistent build across a line: `clock`, `pistonline`, `waterfall`, `lavafall`,
+`hopperline`, `levers` and `mobpen` in the mod's `tools/mesh-stages` (`--stages` names another folder; `--list`
+names what is there). Each is `<name>.west` and `<name>.east`, in the language of the scenarios, written for the
+line at block x = 2000, and says of itself in its first lines the room it takes (`# box: x1,y1,z1 x2,y2,z2`) and the
+blocks a player's use is aimed at (`# points: x,y,z;...`, empty for all but `levers`). `stage --west <id> --east
+<id>` lays it on that pair; `--pairs N` on N pairs spread over the grid's rows and columns, no server in two of
+them while there are enough, and the same pairs for every stage. Every x is moved to the pair's own line and every
+z, in whole chunks, to the free place nearest the middle of the pair's row: the stages all use the same box where
+they are written, so a second stage on a pair goes a chunk beside the first, never on top of it (`--shift-z` names
+another move; `--dry-run` prints the moved steps and sends nothing). The steps are sent to both servers and no pass
+or fail is waited for; `stage` only waits until both logs say the steps were played (`--no-wait` does not) and
+exits 1 if a step failed or a wait of the stage's own ran out. It prints, for each pair, the stage's points as the
+load client takes them (`activity-points redstone x,y,z;x,y,z`; `--points-role` names another role), and keeps
+them in `<run>/stages/<name>.json`, which `bots` and the ladder read. The record also holds guard points, eight
+blocks apart over the stage's floor: sent with the others (under `blocks`, a role that clicks nothing), they keep
+the bots from digging a stage up or pouring into it. A stage that says nothing of itself is placed
+by the places its steps name and gets its levers and buttons as points; `--points role=regex` gives a role the
+blocks whose id matches as well. `stage --remove` takes a stage back from where it was laid: with the stage's own
+`<name>.remove.west` and `.remove.east`, and for a stage without them by setting every block it set that is not
+floor (stone, smooth stone, dirt and the like) to air, last built first. What a machine moved or something summoned
+is not taken back that second way, and it says so.
+
+**`ladder.py`.** Run it once the servers are up and the bots have joined. The steps, in order:
+
+| Step | The bots |
+| --- | --- |
+| `flying` | `altitude <the payload's flyAtY, or 210>`, `activity off`: the baseline of 2026-11-25 |
+| `ground` | `altitude off`, `activity off` |
+| `blocks` | `activity blocks=0.2`: a fifth of the bots dig and build |
+| `fluids` | `activity fluids=0.2`: a fifth pour water and lava and take it up |
+| `redstone` | `activity redstone=0.2`: a fifth use the stages' levers and buttons and lay dust; needs a stage with points (`levers`) |
+| `mobs` | `activity mobs=0.2`: a fifth hit mobs |
+| `all` | `activity blocks=0.2,fluids=0.2,redstone=0.2,mobs=0.2,items=0.2`: every role at once, items dropped and picked up too |
+
+`--share` (0.2) is the part of the bots each role of a step gets, so the last step is the steps before it added
+together; five roles never get more than a fifth each, since the shares come to 1 at most. A bot acts only on the
+ground, and with what its kit gives it.
+
+Each step sends its lines to every load client (with `activity-rate`, `--rate`, 12 actions a minute for a bot with
+a role; `--flow` for `activity-flow`; and in a step that acts every place the stages named, the points to click
+and the floors to keep off), waits `--settle` seconds (60), then holds `--hold` minutes (10) and reads the mesh
+every `--every` seconds (30): one JSON object a reading in `<run>/ladder/<name>/samples/<step>.jsonl`, the same
+object `watch --out --with-bots` writes. Then it writes the step's row to `steps/<step>.json` and the whole table
+to `ladder.md` and `ladder.json`.
+
+- **A row:** when; players in play (least to most over the readings); crossings; bots that joined again; the lowest
+  TPS of any server in any reading; the whole tick's p95 as the median over servers (least to most) and the worst
+  server; readings with a server at or over 50 ms; the servers' sign-ins; what the step added to the fleet
+  session's counters and what the features did in it; the bots' actions taken and refused.
+- **Pass or fail:** every server at 19.5 TPS or more and under 50 ms p95 in every reading, and under 1% of the
+  bots out of play at any reading (`--min-tps`, `--max-p95`, `--max-disconnected`). A server with no meter line in
+  a reading, and a step whose bots could not be read, do not pass. The row says which line failed and by how much.
+  The lines are judged on the readings, as on 2026-11-25; the ladder also reads every meter line between two
+  readings (one every ten seconds a server), and when one of them was lower or longer than any reading, a note
+  under the table says so (`lowestTpsAnyLine`, `p95WorstAnyLine` in the row).
+- **The platform under it:** with `--versions-cmd <command>` the platform's versions and service start times are
+  read at each step's start and end and kept in the row. A step whose two readings differ (a service was rolled,
+  or the command failed) is marked `rolled`, does not pass, and is run again at once (`--roll-repeats`, 1); a step
+  still marked is run again the next time the ladder is started.
+- **The bots must keep playing:** CK ends a realtime session after 15 minutes without gameplay input (the app's
+  idle timeout), so a step whose bots would stand still that long needs them moving, or the app's timeout set to 0
+  for the run and put back.
+- **Resuming:** a step with a result is not run again. Start the same command again after a stop and it goes on
+  with the first step without one. `--redo a,b` runs steps again, `--from <step>` that step and those after it,
+  `--steps a,b` only those. The readings of a step that is run again are kept under another name.
+- **One at a time:** `<run>/ladder.lock` holds the running ladder's process. A second one exits 3 and sends
+  nothing. A lock left by a process of this machine that no longer runs is taken over.
+- **A step that cannot be measured is not run:** a load client that answers `err` to an activity line, or a step
+  that wants places (`redstone`) when no stage is laid, stops the ladder with exit 2 (`--allow-no-points` runs
+  the step without places). The flying and ground steps run on a load client without activities.
+- **A scenario during the hold:** `--scenario <name> --scenario-pair WEST,EAST --scenario-names Sa,Sb,...` plays
+  one of the mod's scenarios on that pair in every step (a name prefix a step: a test player's name is used once),
+  with `--strict` unless `--no-strict`. A scenario that does not pass fails the step.
+- **Other steps:** `--steps-file <file.json>` is a list of `{"name", "what", "altitude", "roles" (each gets
+  `--share`) or "activity" (as the load client takes it), "rate", "flow", "points", "hold", "settle", "lines"}`.
+  `--dry-run` prints what each step would send.
+- **Redstone needs bots near levers.** A redstone bot clicks the points in its reach (four blocks) and nothing
+  else of a stage. On a local pair with one `levers` stage and six redstone bots roaming, none came into reach in
+  ninety seconds (`act_skipped_no_target`): lay `levers` on many pairs (`--pairs`) before the redstone step.
+
+The ladder is walked at 4, 10 and 101 servers: each size is a plan and a run folder of its own, and the label says
+which. The session modes are compared at the baseline: make the payload with `--session-mode home`, run
+`ladder.py --name home --steps flying`, make it again with `--session-mode fleet`, `up`, let the bots join, and run
+the whole ladder. Each row keeps the label, mode and jar it was measured on, and the table says when a row's differ
+from the run folder's.
+
 ## What the numbers mean
 
 `watch` reads the server mod's meter (`-Dcrowdedkingdoms.server.meter=true`, which `payload` sets): ticks a second and
@@ -75,9 +253,44 @@ time ends before Fabric's end-of-tick handlers, so it leaves out most of what th
 `retryAfterMs` CK named. They are totals, so a step's numbers are the difference of two readings; a server that
 restarts starts again from zero. `--json` rows carry the same under `signin`.
 
+The meter line (one every ten seconds) ends in groups, `name[key=number ...]`, and `watch` reads every one of them
+the same way, so a group or a key the mod adds later needs no change here, and an older jar simply has fewer. Two
+kinds have lines of their own in the summary:
+
+- **`fleet[...]`, the fleet session, since the server started:** `carried` (players it carries now), `carries`
+  (asked), `carryOk`, `carryFailed`, `released` (players another server took over), `moved` (times the session was
+  placed on a realtime server again), `refreshes`, `carryMsP50` and `carryMsP99`, `tableFull`, `notPresent`,
+  `recarried`, `tokenRefreshes`, `hubCalls`, `apiCalls` (this server's calls to CK's API for sessions and sign-ins:
+  a crossing adds none) and `gqlCalls` (what its features asked as players). The line gives each count added up
+  over the servers, and each percentile as the median over servers and the worst server.
+- **`feat[...]`, `feat2[...]`, `feat3[...]`, what the game's features did across lines, in that one ten-second
+  line:** block changes and the block mirror's edits and bytes, the redstone seam's waits, fluids, pistons, mobs,
+  items and falling blocks over a line, hub mailbox calls, and what the server holds. The key says what it is: one
+  ending `Now` is what is there as the line is written, `Us` or `Ms` a time spent, `MaxUs` the longest single one,
+  anything else a count. The mod's `docs/mesh-feature-meter.md` has every key, and its `tools/meter-report.py`
+  adds a log's lines up. The summary gives what moved, the largest first, as `key=sum(server with the most:its
+  share)`, times in milliseconds.
+
+Because the feature groups are of one line each, every line counts: `watch --every` and the ladder read each
+server's log from where the reading before ended and add the lines up (`interval` in a row: how many lines, the
+lowest TPS and longest p95 of any of them, and the feature groups summed; a `MaxUs` is the longest, a `Now` the
+last). A single `watch` has no reading before it and counts each log's last line only. The sign-ins and the fleet
+group count since each server started: a step's numbers are the difference of two readings, which the ladder works
+out. A server with no meter line for 45 seconds is "no meter line", not its last one. `kind()` in `mesh.py` is
+where all of this is said, should a key be read otherwise.
+
+`watch --json` prints one line of rows a sample; each row has the columns, each group's text (`parts`, `sent`,
+`link`, `signin`), `groups` (every group's numbers by name, from the last line) and `interval`. `watch --out
+<file.jsonl>` adds one JSON object a sample to a file (the time, the run's label, every server's row, the sums,
+with `--with-bots` the generators' `stats` added up, with `--versions-cmd` the platform's versions when they were
+read), so a run's record is a file and not what scrolled past. `--every <seconds>` samples again until stopped, or
+`--samples <n>` times.
+
 `botctl --sum stats` adds up the generators. `play` counts clients in the play state; `closed` are bots the servers
 refused at login (they are not retried); `rejoins` counts bots that lost their connection and joined again;
-`crossings` counts changes of the server a bot is played on.
+`crossings` counts changes of the server a bot is played on. `act_<role>_sent`, `_ok` and `_refused` count a role's
+actions asked of the server, taken and refused, and `act_skipped_no_item` the actions a bot did not try for want of
+the item.
 
 ## Scenarios on a live mesh
 
@@ -107,7 +320,19 @@ nothing crossed the line between two servers' second ranges. What to know before
   server's process until it restarts, so the next scenario's `?client` is never met. Whitelist more names than
   scenarios times four.
 - **Only a wait that ran out is a miss**, as in the mod's own runner. A step that "failed" (a tp of a player who is
-  not on that server yet) is how some scenarios mark time; the result counts them as `stepsThatFailed`.
+  not on that server yet) is how some scenarios mark time; the result counts them as `stepsThatFailed` and lists
+  them as `failedSteps`. **`--strict` makes them a fail** and the exit 1: a step that failed, a step the server does
+  not know and a forceload whose chunks did not load. The ladder plays its scenarios strict.
+- **An earlier run cannot fire into this one.** A server remembers how many lines of its step file it has read,
+  plays what comes after, and reads the file from the top when it starts. Before a run each server of the pair is
+  sent `abort` (it drops what it has not played) and, once its log says so, its step file is written again as that
+  many empty lines. `--no-isolate` leaves the file alone. Nothing else may write to the pair's step files meanwhile
+  (a `say`, a `stage`): the runner stops if the file changed under it.
+- **A game client is waited for.** In a scenario with a `note client`, the steps after that note are held on both
+  sides until the server's log says the client's player logged in (`--client-seconds`, 240, then the run is a
+  fail); a cross, and the other side's wait for it, would otherwise start while the game is still opening.
+  `--no-hold` sends everything at once.
+- **A local mesh works too**: its servers' logs and step files are read in the run folder.
 - **Steps a mesh cannot meet** are dropped by name (`--drop '^\?relays'`: "exactly one relay on this server").
 - **Scenarios that restart a server** (`rules`) are refused. `sleep` needs half the world's players in bed.
 - **Do not change the load while a scenario plays.** A crowd called to one corner, or the bots' speed raised, made
@@ -154,13 +379,17 @@ time before the first joins, then:
 
 ```
 python3 minecraft/mesh/managed_players.py count  --secrets-env <file> --org <organization id> --since <ISO time> [--until <ISO time>]
-python3 minecraft/mesh/managed_players.py delete --secrets-env <file> --org <organization id> --since <ISO time> --until <ISO time> --rate 10 --yes
+python3 minecraft/mesh/managed_players.py delete --secrets-env <file> --org <organization id> --since <ISO time> --until <ISO time> --yes
 ```
 
-It lists the organization's players with the org token (`players:manage`), keeps those made in the range and deletes
-them one call each, waiting when CK says it is busy. On dev that went at about 3 a second whatever `--rate` asked,
-so 3,000 players take a quarter of an hour. It prints its progress every 200 and its count when it ends or is
-stopped; `count` again says what is left.
+It lists the organization's players with the org token (`players:manage`), keeps those made in the range and
+deletes them through `deleteManagedPlayers(input: { orgId, externalIds })`, 100 a call (`--batch`), one call after
+another and no faster than `--rate` players a second (100). The answer names each player `DELETED`, `NOT_FOUND`
+(already gone: a call is safe to send again) or `LEGAL_HOLD` (kept as it was), and the last line counts them. When
+CK says it is busy (`PLATFORM_BUSY`) it has deleted nothing of that call: the tool waits the `retryAfterMs` CK named
+and sends the same call again. An API without the bulk mutation (before Application API v2.90.0) is asked one
+`deleteManagedPlayer` a player instead, as before (about 3 a second on dev, a quarter of an hour for 3,000);
+`--single` asks for that, `--single-rate` is its ceiling. `count` again says what is left.
 
 ## Limits found
 
@@ -175,5 +404,23 @@ stopped; `count` again says what is left.
   80-block square, 12.3 with 118 and 3.4 with 135, and then the whole mesh joined again. Stop the bots before the next run: their
   records all name that server, and the next ramp's first players are all sent there.
 - Start a sampling loop as its own background command. One started inside a command that ends is killed with it.
-- The bots fly above the clouds and cannot be hurt (`loadAccounts` in the server's config): the run measures servers
-  with mob spawning on, not players fighting mobs.
+- On 2026-11-25 the bots flew above the clouds and could not be hurt (`loadAccounts` in the server's config): those
+  runs measured servers with mob spawning on, not players fighting mobs. `payload --ground` and the ladder's steps
+  are for that.
+
+## Testing these tools
+
+```
+python3 minecraft/mesh/tests/self_test.py          # all of it; ctest runs it as mesh_tools_self_test
+python3 minecraft/mesh/ladder.py --self-test       # one script's part (also mesh.py, scenario.py, managed_players.py)
+```
+
+No game server is needed: recorded meter lines stand in for the servers' logs, a thread plays a step file the way
+the mod's script does, a socket answers like the load client's control port and an HTTP server like the API. For
+the real thing without a tier, `mesh.py plan` with no `--hosts` plans a mesh on this machine and `payload --fake`
+runs it on the mod's in-memory CK: `up`, `bots --start`, `watch`, `stage`, `scenario.py` and `ladder.py` all work
+on it (`CK_MC_LOAD` names the load client's binary). `plan --local-port` and `CK_MC_CONTROL_PORT` keep two local
+meshes on one machine apart: look at what is listening before you start one. `down` waits for each local server to
+be gone (`--wait`, 60 s) and keeps the pid file of one that is not, so that `up` does not start a second server
+beside it; `--kill` ends it. Build the jar in a worktree of your own, and never run `gradlew --stop` on a shared
+machine: it stops every Gradle daemon there, and other people's servers run inside them.
