@@ -1414,6 +1414,28 @@ static void testGroundWalk() {
   check(putBack && over, "ground: a bot put back from a level step did not go over a block higher");
   check(!stoodInAir, "ground: the bot said it stood while it was a block up");
 
+  // The server stands the bot a block under the heightmap it sent (a leaf has gone since,
+  // and the mod snaps a player who says it stands above the ground). The bot takes the
+  // server's word for that column and does not rise back.
+  Buf keep;
+  keep.wI64(4411);
+  sendPacket(r, pid(CbPlay::PLAYER_POSITION), positionBody(41, 8.5, 63.0, 8.5));
+  sendPacket(r, pid(CbPlay::KEEP_ALIVE), keep);
+  bool marked = false;
+  bool first = true;
+  Move lowered;
+  collect(r, kPatienceMs, [&](int id, Buf& body) {
+    if (id == pid(SbPlay::KEEP_ALIVE) && body.rI64() == 4411) marked = true;
+    Move m;
+    if (!marked || id != pid(SbPlay::MOVE_PLAYER_POS_ROT) || !readMove(body, m)) return false;
+    if (first) lowered = m;
+    first = false;
+    return true;
+  });
+  check(!first, "ground: no move after the server lowered the bot");
+  check(lowered.y == 63.0 && !lowered.airborne, "ground: stood a block under its heightmap by the server, the bot went to y " +
+                                                   std::to_string(lowered.y));
+
   fleet.stopAll();
   fleet.stop();
   ::close(r.fd);

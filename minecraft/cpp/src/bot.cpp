@@ -59,6 +59,8 @@ constexpr size_t kInShrinkBytes = 256 * 1024;
 constexpr int kRiseRefusedTicks = 3;
 // How long it then walks at the server's Y before it tries the heightmap again.
 constexpr int kCoverTicks = 200;
+// A server position this far or less under the heightmap is the ground having gone down.
+constexpr double kLowerGroundBlocks = 2.0;
 // A standing bot put back from a level step goes a block higher for this many ticks.
 constexpr int kLiftTicks = 12;
 // Heightmaps kept per bot. A server forgets a chunk when it leaves the view; past this
@@ -324,6 +326,28 @@ bool Bot::columnFeet(double x, double z, int& feet) const {
   int16_t y = it->second[static_cast<size_t>(lx + lz * 16)];
   if (y == kNoColumn) return false;
   feet = y;
+  return true;
+}
+
+bool Bot::lowerGround(double x, double y, double z) {
+  double feet = 0;
+  if (!supportFeet(x, z, feet)) return false;
+  // The lowest whole Y the bot can be standing on, given where the server has its feet.
+  double to = std::ceil(y - 1e-6);
+  if (to >= feet || feet - to > kLowerGroundBlocks) return false;
+  constexpr double reach = 0.3 - 1e-5;
+  for (double dx : {-reach, reach}) {
+    for (double dz : {-reach, reach}) {
+      int bx = static_cast<int>(std::floor(x + dx));
+      int bz = static_cast<int>(std::floor(z + dz));
+      int cx = static_cast<int>(std::floor(static_cast<double>(bx) / 16.0));
+      int cz = static_cast<int>(std::floor(static_cast<double>(bz) / 16.0));
+      auto it = ground_.find(chunkKey(cx, cz));
+      if (it == ground_.end()) continue;
+      int16_t& column = it->second[static_cast<size_t>((bx - cx * 16) + (bz - cz * 16) * 16)];
+      if (column != kNoColumn && column > to) column = static_cast<int16_t>(to);
+    }
+  }
   return true;
 }
 
@@ -882,6 +906,10 @@ void Bot::onPosition(const uint8_t* body, size_t len) {
     if (wasPlaced && ticks_ - lastRiseTick_ <= kRiseRefusedTicks) {
       // Put back while it was rising: there is a block over its head. Walk at the server's Y.
       coverTicks_ = kCoverTicks;
+      liftTicks_ = 0;
+    } else if (wasPlaced && coverTicks_ == 0 && lowerGround(nx, ny, nz)) {
+      // The server stood the bot lower than the heightmap it was sent: a block has gone
+      // since (a leaf, snow). The columns under it are now as low as the server says.
       liftTicks_ = 0;
     } else if (wasPlaced && coverTicks_ == 0 && std::fabs(ny - prevY) < 1.5 && std::hypot(nx - prevX, nz - prevZ) < 1.5) {
       // Put back from a step on level ground: something the heightmap does not count is in

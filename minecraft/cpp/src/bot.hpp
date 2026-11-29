@@ -290,6 +290,9 @@ class Bot {
   // Highest motion-blocking feet under the bot's corners, or false while a corner's chunk
   // is not in yet. Same reach HeightmapSnap uses (0.3).
   bool supportFeet(double x, double z, double& feet) const;
+  // The server has the bot's feet at y, up to two blocks under the heightmap it was sent:
+  // lowers the columns under the bot to that. False when the heightmap is not above y.
+  bool lowerGround(double x, double y, double z);
   // Ends the bot and logs `closed: why`.
   void fail(const std::string& why);
   // The connection is gone. Schedules a rejoin when the bot has been placed and has attempts left.
