@@ -172,7 +172,18 @@ struct FleetStats {
   uint64_t respawns = 0;
   uint64_t crossings = 0;
   uint64_t tickMsMax = 0;
+  // Activities, by role: idle (never counted), blocks, fluids, redstone, mobs, items.
+  std::array<uint64_t, 6> actSent{};
+  std::array<uint64_t, 6> actOk{};
+  std::array<uint64_t, 6> actRefused{};
+  uint64_t actSkippedNoItem = 0;
+  uint64_t actSkippedNoTarget = 0;
+  uint64_t actItemsPicked = 0;
+  uint64_t actEscapes = 0;
 };
+
+// The role names in the `stats` keys and the `activity` spec, by role number.
+inline constexpr const char* kRoleNames[6] = {"idle", "blocks", "fluids", "redstone", "mobs", "items"};
 
 // The `stats` reply, without the newline.
 std::string formatStats(const FleetStats& stats);

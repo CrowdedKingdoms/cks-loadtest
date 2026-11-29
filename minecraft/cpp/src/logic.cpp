@@ -201,6 +201,16 @@ std::string formatStats(const FleetStats& s) {
   field("respawns", s.respawns);
   field("crossings", s.crossings);
   field("tick_ms_max", s.tickMsMax);
+  for (size_t role = 1; role < 6; role++) {
+    std::string base = std::string("act_") + kRoleNames[role];
+    field((base + "_sent").c_str(), s.actSent[role]);
+    field((base + "_ok").c_str(), s.actOk[role]);
+    field((base + "_refused").c_str(), s.actRefused[role]);
+  }
+  field("act_skipped_no_item", s.actSkippedNoItem);
+  field("act_skipped_no_target", s.actSkippedNoTarget);
+  field("act_items_picked", s.actItemsPicked);
+  field("act_escapes", s.actEscapes);
   return out;
 }
 

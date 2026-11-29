@@ -24,7 +24,21 @@ namespace {
 
 // One message from a control thread to a worker.
 struct Cmd {
-  enum class Kind { Add, StopOne, StopAll, Bounds, Speed, Altitude, GridSet, Rally, Unrally };
+  enum class Kind {
+    Add,
+    StopOne,
+    StopAll,
+    Bounds,
+    Speed,
+    Altitude,
+    GridSet,
+    Rally,
+    Unrally,
+    Activity,
+    ActivityRate,
+    ActivityFlow,
+    ActivityPoints
+  };
   Kind kind = Kind::StopAll;
   BotSpec spec;
   std::shared_ptr<BotView> view;
@@ -38,6 +52,9 @@ struct Cmd {
   double c = 0;
   // Rally: the bots picked, by seq, ascending.
   std::shared_ptr<const std::vector<uint64_t>> seqs;
+  ActivitySpec activity;
+  Role role = Role::Idle;
+  std::vector<BlockPos> points;
 };
 
 Cmd cmdOf(Cmd::Kind kind) {
@@ -238,6 +255,20 @@ struct Fleet::Worker {
           for (auto& b : bots) {
             if (b && !b->dead) b->clearRally();
           }
+          break;
+        case Cmd::Kind::Activity:
+          shared.activity = cmd.activity;
+          shared.activityGen++;
+          break;
+        case Cmd::Kind::ActivityRate:
+          shared.actionsPerMinute = cmd.a;
+          break;
+        case Cmd::Kind::ActivityFlow:
+          shared.flowShare = cmd.a;
+          break;
+        case Cmd::Kind::ActivityPoints:
+          shared.points[static_cast<size_t>(cmd.role)] = std::move(cmd.points);
+          shared.pointsGen++;
           break;
       }
     }
@@ -489,6 +520,39 @@ void Fleet::setGrid(const Grid& grid) {
   }
 }
 
+void Fleet::setActivity(const ActivitySpec& spec) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::Activity);
+    cmd.activity = spec;
+    w->push(std::move(cmd));
+  }
+}
+
+void Fleet::setActivityRate(double perMinute) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::ActivityRate);
+    cmd.a = perMinute;
+    w->push(std::move(cmd));
+  }
+}
+
+void Fleet::setActivityFlow(double share) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::ActivityFlow);
+    cmd.a = share;
+    w->push(std::move(cmd));
+  }
+}
+
+void Fleet::setActivityPoints(Role role, std::vector<BlockPos> points) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::ActivityPoints);
+    cmd.role = role;
+    cmd.points = points;
+    w->push(std::move(cmd));
+  }
+}
+
 size_t Fleet::rally(double x, double z, double radius, long count) {
   auto picked = std::make_shared<std::vector<uint64_t>>();
   {
@@ -551,6 +615,16 @@ FleetStats Fleet::stats() {
   s.deaths = c.deaths.load(std::memory_order_relaxed);
   s.respawns = c.respawns.load(std::memory_order_relaxed);
   s.crossings = c.crossings.load(std::memory_order_relaxed);
+  ActivityCounters& a = activityCounters();
+  for (size_t role = 0; role < static_cast<size_t>(kRoles); role++) {
+    s.actSent[role] = a.sent[role].load(std::memory_order_relaxed);
+    s.actOk[role] = a.ok[role].load(std::memory_order_relaxed);
+    s.actRefused[role] = a.refused[role].load(std::memory_order_relaxed);
+  }
+  s.actSkippedNoItem = a.skippedNoItem.load(std::memory_order_relaxed);
+  s.actSkippedNoTarget = a.skippedNoTarget.load(std::memory_order_relaxed);
+  s.actItemsPicked = a.picked.load(std::memory_order_relaxed);
+  s.actEscapes = a.escapes.load(std::memory_order_relaxed);
   int64_t us = 0;
   for (auto& w : workers_) us = std::max(us, w->tickMaxUs.exchange(0, std::memory_order_relaxed));
   s.tickMsMax = static_cast<uint64_t>((us + 500) / 1000);

@@ -204,6 +204,35 @@ std::string ControlHandler::execute(const std::string& line, bool& quit) {
       fleet_.setAltitude(true, y);
       return "ok";
     }
+    if (cmd == "activity") {
+      if (tok.size() != 2) throw std::runtime_error("activity needs role=share[,role=share...] or off");
+      fleet_.setActivity(parseActivity(tok[1]));
+      return "ok";
+    }
+    if (cmd == "activity-rate") {
+      if (tok.size() != 2) throw std::runtime_error("activity-rate needs actions per bot per minute");
+      double rate = parseNumber(tok[1]);
+      if (rate < 0.1 || rate > 600.0) throw std::runtime_error("activity-rate is 0.1 to 600 a minute");
+      fleet_.setActivityRate(rate);
+      return "ok";
+    }
+    if (cmd == "activity-flow") {
+      if (tok.size() != 2) throw std::runtime_error("activity-flow needs a share, 0 to 1");
+      double share = parseNumber(tok[1]);
+      if (share < 0.0 || share > 1.0) throw std::runtime_error("activity-flow is 0 to 1");
+      fleet_.setActivityFlow(share);
+      return "ok";
+    }
+    if (cmd == "activity-points") {
+      if (tok.size() != 3) throw std::runtime_error("activity-points needs a role and x,y,z;x,y,z;... or off");
+      Role role = Role::Idle;
+      if (!roleByName(tok[1], role) || role == Role::Idle) throw std::runtime_error("unknown role " + tok[1]);
+      std::vector<BlockPos> points;
+      if (tok[2] != "off") points = parsePoints(tok[2]);
+      size_t count = points.size();
+      fleet_.setActivityPoints(role, std::move(points));
+      return "ok points=" + std::to_string(count);
+    }
     if (cmd == "grid") {
       if (tok.size() == 2 && tok[1] == "off") {
         fleet_.setGrid(Grid{});
