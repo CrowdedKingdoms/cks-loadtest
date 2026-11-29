@@ -674,6 +674,17 @@ def number(text):
     return float(text) if "." in text else int(text)
 
 
+def show(value, thousands=False):
+    """A number as it is written out: whole ones in full (a count in the millions is not rounded), others to a tenth
+    or a hundredth."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return str(value)
+    if float(value).is_integer():
+        return f"{int(value):,}" if thousands else str(int(value))
+    text = f"{value:,.2f}" if thousands else f"{value:.2f}"
+    return text.rstrip("0").rstrip(".")
+
+
 def numbers(text):
     """key=number pairs of one group's text, in order; a value that is not one number (a range, a list) is left out."""
     return {key: number(value) for key, value in PAIR.findall(text or "")}
@@ -815,14 +826,14 @@ def append_jsonl(path, value):
 
 def totals_line(totals):
     """A group's sums on one line: counts as key sum, readings as key median/worst."""
-    counts = " ".join(f"{key}={value['sum']:g}" for key, value in totals.items() if "sum" in value)
-    readings = "; ".join(f"{key} median {value['median']:g} worst {value['worst']:g} ({value['worstServer']})" for key, value in totals.items() if "median" in value)
+    counts = " ".join(f"{key}={show(value['sum'])}" for key, value in totals.items() if "sum" in value)
+    readings = "; ".join(f"{key} median {show(value['median'])} worst {show(value['worst'])} ({value['worstServer']})" for key, value in totals.items() if "median" in value)
     return counts + ("; " + readings if readings else "")
 
 
 def worst_line(totals):
     """A group's counts, each with the server that has most of it."""
-    return " ".join(f"{key}={value['sum']:g}({value['worstServer']}:{value['worst']:g})" for key, value in totals.items() if "sum" in value and value["sum"])
+    return " ".join(f"{key}={show(value['sum'])}({value['worstServer']}:{show(value['worst'])})" for key, value in totals.items() if "sum" in value and value["sum"])
 
 
 def print_watch(one, args):
@@ -852,7 +863,7 @@ def print_watch(one, args):
             if isinstance(summary[name], dict):
                 print(f"-- {name}[...] since the servers started: " + totals_line(summary[name]))
     if one["bots"] is not None:
-        print("-- bots: " + " ".join(f"{k}={v:g}" if isinstance(v, (int, float)) else f"{k}={v}" for k, v in one["bots"].items()))
+        print("-- bots: " + " ".join(f"{k}={show(v)}" for k, v in one["bots"].items()))
 
 
 def cmd_watch(args):
@@ -1391,7 +1402,7 @@ def cmd_botctl(args):
     # act_skipped_no_item are added up like the rest, and a counter added later is too.
     totals = sum_stats(replies.values())
     if totals:
-        print("sum: " + " ".join(f"{k}={v:g}" for k, v in totals.items()))
+        print("sum: " + " ".join(f"{k}={show(v)}" for k, v in totals.items()))
     if args.json:
         print(json.dumps({"t": utc(), "line": line, "generators": len(replies), "sum": totals}))
 

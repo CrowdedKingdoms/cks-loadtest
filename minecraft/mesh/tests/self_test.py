@@ -16,6 +16,7 @@ import json
 import os
 import socket
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
@@ -252,6 +253,13 @@ def test_summary():
     check("carryMsP99 median 30 worst 85 (b)" in mesh.totals_line(s["fleet"]), "the fleet line of the summary")
     check("seamWaits=95(b:90)" in mesh.worst_line(s["feat"]), "the features line of the summary")
     equal(mesh.summarize([mesh.server_row({"id": "a"}, OLD)]).get("fleet"), None, "no fleet line for a jar without one")
+
+
+def test_show():
+    equal([mesh.show(v) for v in (1234567, 20.0, 19.45, 0.1, 3)], ["1234567", "20", "19.45", "0.1", "3"], "numbers are written in full")
+    equal([mesh.show(v, True) for v in (1234567, 2500.5)], ["1,234,567", "2,500.5"], "and with thousands in a table")
+    big = mesh.sum_stats(["ok crossings=1234567 play=3000", "ok crossings=7654321 play=12"])
+    equal("crossings=" + mesh.show(big["crossings"]), "crossings=8888888", "a sum in the millions is not rounded")
 
 
 def test_stats():
@@ -520,6 +528,48 @@ def test_isolate():
             for server in servers:
                 server.close()
         check("did not answer `abort`" in scenario.isolate_steps(reach, [west], seconds=1), "a server that does not read its step file is said so")
+
+
+def test_remote_commands():
+    """The commands a remote mesh is sent over Tailscale SSH, run here by bash instead of there. On Linux only: they
+    are written for the servers' Ubuntu (stat -c, wc, yes, head, tail, grep)."""
+    if not sys.platform.startswith("linux"):
+        print("     (the far side's commands are not run off Linux)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        def here(server, command, timeout=60, input=None, binary=False):
+            result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=timeout, input=input.encode() if isinstance(input, str) else input)
+            if result.returncode != 0:
+                raise RuntimeError(f"{server['id']}: {result.stderr.decode(errors='replace')[-300:]}")
+            return result.stdout if binary else result.stdout.decode(errors="replace")
+
+        kept = scenario.REMOTE_DIR, scenario.ssh
+        scenario.REMOTE_DIR, scenario.ssh = tmp, here
+        try:
+            server = {"id": "far", "ssh": "not-used"}
+            Path(tmp, "steps.txt").write_text("console say old one\n?arrived Tester1")
+            Path(tmp, "server.log").write_bytes(b"[12:00:00] an earlier line\n\xff\xfe not utf-8\n")
+            reach = scenario.Reach(tmp, {"local": False})
+            size = reach.log_size(server)
+            equal(size, Path(tmp, "server.log").stat().st_size, "the log's size")
+            played = ScriptServer(tmp, from_top=True, delay=0.5)
+            try:
+                equal(scenario.isolate_steps(reach, [server], seconds=10), None, "cleared over the far side's commands")
+                equal(Path(tmp, "steps.txt").read_text(), "\n" * 3, "as many empty lines as it had")
+                equal(played.played, [], "and nothing of the earlier run played")
+                reach.append(server, "console say now\nnote done\n")
+                equal(reach.step_lines(server), 5, "lines counted there")
+                check("note done" in (scenario.follow(reach, server, size, "note done|not met after", 10) or ""), "a line found past an offset")
+                data = reach.log_from(server, size)
+                check(isinstance(data, bytes) and b"Server script: console say now" in data and b"an earlier line" not in data, "the log from an offset, as bytes")
+                equal(reach.log_from(server, 0, 10), b"[12:00:00]", "and no more of it than asked")
+                Path(tmp, "steps.txt").write_text("a\nb\n")
+                equal(reach.blank_steps(server, 3), False, "a file that changed is not blanked")
+                equal(Path(tmp, "steps.txt").read_text(), "a\nb\n", "and is left as it was")
+            finally:
+                played.close()
+        finally:
+            scenario.REMOTE_DIR, scenario.ssh = kept
 
 
 def scripted_pair(tmp, west_steps="", delay=0.0):
@@ -853,8 +903,8 @@ def test_ladder_walk():
 
 
 SECTIONS = {
-    "mesh": [test_meter, test_summary, test_stats, test_payload, test_bots, test_watch, test_stage],
-    "scenario": [test_scenario_units, test_isolate, test_scenario_runs],
+    "mesh": [test_meter, test_summary, test_show, test_stats, test_payload, test_bots, test_watch, test_stage],
+    "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
     "managed_players": [test_managed_players],
     "ladder": [test_ladder_rows, test_ladder_lock, test_ladder_walk],
 }

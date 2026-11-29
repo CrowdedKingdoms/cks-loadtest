@@ -259,12 +259,12 @@ def group_cell(change):
     parts = []
     for key, value in change.items():
         if "now" in value:
-            parts.append(f"{key} {value['now']:,g} now")
+            parts.append(f"{key} {meshlib.show(value['now'], True)} now")
         elif "sum" in value and value["sum"]:
-            parts.append(f"{key} {value['sum']:,g}" + (f" (most {value['worst']:,g} on {value['worstServer']})" if value["worst"] != value["sum"] else ""))
+            parts.append(f"{key} {meshlib.show(value['sum'], True)}" + (f" (most {meshlib.show(value['worst'], True)} on {value['worstServer']})" if value["worst"] != value["sum"] else ""))
     for key, value in change.items():
         if "median" in value and (value["median"] or value["worst"]):
-            parts.append(f"{key} {value['median']:g} (worst {value['worst']:g} on {value['worstServer']})")
+            parts.append(f"{key} {meshlib.show(value['median'])} (worst {meshlib.show(value['worst'])} on {value['worstServer']})")
     return "; ".join(parts) or "all 0"
 
 
@@ -273,8 +273,8 @@ def signin_cell(change):
     if not change:
         return ""
     count = lambda key: (change.get(key) or {}).get("sum", 0)  # noqa: E731
-    more = [f"{count(key):,g} {words}" for key, words in (("told", "told to wait"), ("gaveUp", "given up"), ("openFailed", "sessions not opened")) if count(key)]
-    return f"{count('sent'):,g}" + (" (" + ", ".join(more) + ")" if more else "")
+    more = [f"{meshlib.show(count(key), True)} {words}" for key, words in (("told", "told to wait"), ("gaveUp", "given up"), ("openFailed", "sessions not opened")) if count(key)]
+    return meshlib.show(count("sent"), True) + (" (" + ", ".join(more) + ")" if more else "")
 
 
 def actions_cell(actions):
