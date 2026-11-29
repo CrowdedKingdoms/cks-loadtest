@@ -593,11 +593,25 @@ def test_stage():
         record = json.loads((run / "stages" / "levers.json").read_text())
         equal((record["points"], record["pairs"][0]["lineX"], record["pairs"][0]["dz"], record["pairs"][0]["z"]),
               ({"redstone": ["2188,70,-766", "2195,70,-764"]}, 2192, -544, [-768, -753]), "the record")
-        equal(mesh.points_of(["mobs=1,2,3"], [str(run / "stages" / "levers.json")]), {"redstone": ["2188,70,-766", "2195,70,-764"], "mobs": ["1,2,3"]}, "the record's places, for bots and the ladder")
+        equal(mesh.points_of(["mobs=1,2,3"], [str(run / "stages" / "levers.json")], guards=False), {"redstone": ["2188,70,-766", "2195,70,-764"], "mobs": ["1,2,3"]},
+              "the record's places, for bots and the ladder")
+        equal(record["pairs"][0]["guard"], ["2180,70,-764", "2180,70,-756", "2188,70,-764", "2188,70,-756", "2196,70,-764", "2196,70,-756", "2204,70,-764", "2204,70,-756"],
+              "and guard points over its floor, eight blocks apart, at the height it is built at")
+        equal(mesh.points_of([], [str(run / "stages" / "levers.json")])["blocks"], record["pairs"][0]["guard"], "which go to the load client under a role that clicks nothing")
+        kept = mesh.LINE_ROOM
+        mesh.LINE_ROOM = 60
+        with quiet() as (_, err):
+            crowded = mesh.points_of([], [str(run / "stages" / "levers.json")])
+        mesh.LINE_ROOM = kept
+        check(len(crowded["blocks"]) == 4 and len(crowded["fluids"]) == 4 and "redstone" in crowded and len(crowded["redstone"]) == 2,
+              f"more guard points than one control line takes go on under the next role: {crowded}")
+        equal(mesh.guard_points([1984, 60, -224, 2015, 80, -209]), ["1988,70,-220", "1988,70,-212", "1996,70,-220", "1996,70,-212", "2004,70,-220", "2004,70,-212", "2012,70,-220", "2012,70,-212"],
+              "the mod's stage box: eight guard points")
         # A second and a third stage on the same pair go beside the first, a chunk apart, never on top of it.
         with quiet() as (out, _):
             mesh.main(base + ["--stage", "clock", "--west", "s0101", "--east", "s0102", "--no-wait"])
-        check("(moved +192 x, -528 z)" in out.getvalue() and "activity-points" not in out.getvalue(), f"the next stage on the pair: one chunk on, and it has no points: {out.getvalue()[:160]}")
+        check("(moved +192 x, -528 z)" in out.getvalue() and ": activity-points " not in out.getvalue() and "8 guard points" in out.getvalue(),
+              f"the next stage on the pair: one chunk on; it has no points to click, and its floor is guarded: {out.getvalue()[:300]}")
         with quiet() as (out, _):
             mesh.main(base + ["--stage", "plain", "--west", "s0101", "--east", "s0102", "--no-wait", "--points", "fluids=^minecraft:(water|lava)$"])
         text = out.getvalue()
@@ -1045,7 +1059,7 @@ def test_ladder_walk():
         run, grid = local_mesh(tmp, logs=logs)
         (run / "run.json").write_text(json.dumps({"label": "self test", "sessionMode": "fleet", "modJar": {"sha256": "f" * 64}, "loadAccounts": {"ground": True}}))
         (run / "stages").mkdir()
-        (run / "stages" / "clock.json").write_text(json.dumps({"points": {"redstone": ["2001,70,-900"]}}))
+        (run / "stages" / "clock.json").write_text(json.dumps({"points": {"redstone": ["2001,70,-900"]}, "pairs": [{"guard": ["2004,70,-900"]}]}))
         bots = Bots()
         mesh.CONTROL_PORT, kept = bots.port, mesh.CONTROL_PORT
         base = ["--run", str(run), "--hold", "0.01", "--every", "0.2", "--settle", "0"]
@@ -1053,14 +1067,27 @@ def test_ladder_walk():
         try:
             with quiet() as (out, _):
                 equal(ladder.main(base + ["--dry-run"]), 0, "--dry-run")
-            check("redstone (to run; hold 0.01 min after 0 s): altitude off | activity-points redstone 2001,70,-900 | activity-rate 6 | activity redstone=1" in out.getvalue(),
-                  f"what a step would send: {out.getvalue()}")
+            text = out.getvalue()
+            check("redstone (to run; hold 0.01 min after 0 s): altitude off | activity-points redstone 2001,70,-900 | activity-points blocks 2004,70,-900 | activity-rate 12 | activity redstone=0.2" in text,
+                  f"what a step would send: the points to click, the stage's floor to keep off, the rate, a fifth of the bots on the role:\n{text}")
+            check("flying (to run; hold 0.01 min after 0 s): altitude 210 | activity off\n" in text, "a step with no role sends no places and no rate")
+            check("| activity blocks=0.2,fluids=0.2,redstone=0.2,mobs=0.2,items=0.2" in text, "the last step: every role at once, the steps before it added together")
+            with quiet() as (out, _):
+                ladder.main(base + ["--dry-run", "--share", "0.5", "--rate", "30", "--flow", "0"])
+            check("activity-rate 30 | activity-flow 0 | activity blocks=0.5\n" in out.getvalue() and "activity blocks=0.2,fluids=0.2,redstone=0.2,mobs=0.2,items=0.2" in out.getvalue(),
+                  "--share, --rate and --flow; five roles never get more than a fifth each")
+            steps_file = Path(tmp) / "steps.json"
+            steps_file.write_text(json.dumps([{"name": "mine", "altitude": "off", "activity": "blocks=0.9,items=0.1", "rate": 3, "lines": ["speed 6"]}]))
+            with quiet() as (out, _):
+                ladder.main(base + ["--dry-run", "--steps-file", str(steps_file)])
+            check("activity-rate 3 | activity blocks=0.9,items=0.1 | speed 6" in out.getvalue(), "--steps-file: a step's own activity, rate and more lines")
             equal(bots.lines, [], "--dry-run sends nothing")
             with quiet() as (out, err):
                 code = ladder.main(base + ["--steps", "flying,ground,blocks"])
             equal(code, 0, f"three steps pass: {err.getvalue()} {out.getvalue()[-600:]}")
             sent = [line for line in bots.lines if line != "stats"]
-            equal(sent, ["altitude 210", "activity off", "altitude off", "activity off", "altitude off", "activity-rate 6", "activity blocks=1", "activity off"],
+            places = ["activity-points redstone 2001,70,-900", "activity-points blocks 2004,70,-900"]
+            equal(sent, ["altitude 210", "activity off", "altitude off", "activity off", "altitude off", *places, "activity-rate 12", "activity blocks=0.2", "activity off"],
                   "each step's control lines, and activity off at the end")
             row = json.loads((folder / "steps" / "blocks.json").read_text())
             equal((row["pass"]["all"], row["run"]["sessionMode"], row["lowestTps"], row["bots"]), (True, "fleet", 19.8, 100), "a step's stored row")
@@ -1076,7 +1103,7 @@ def test_ladder_walk():
             bots.lines.clear()
             with quiet() as (out, _):
                 equal(ladder.main(base + ["--steps", "flying,ground,blocks,fluids"]), 0, "resumed")
-            equal([line for line in bots.lines if line != "stats"], ["altitude off", "activity-rate 6", "activity fluids=1", "activity off"], "only the step without a result ran")
+            equal([line for line in bots.lines if line != "stats"], ["altitude off", *places, "activity-rate 12", "activity fluids=0.2", "activity off"], "only the step without a result ran")
             bots.lines.clear()
             with quiet() as (out, _):
                 equal(ladder.main(base + ["--steps", "flying,ground"]), 0, "nothing left to run")

@@ -124,8 +124,10 @@ python3 minecraft/mesh/mesh.py stage --run $RUN --stage <name> --pairs 10 --remo
 
 **`payload`'s new switches.** `--ground` sets `loadAccounts.ground` and leaves `flyAtY` out: no forced flight and
 no height to start at. `--vulnerable` sets `loadAccounts.invulnerable` false (the mod's default keeps them unhurt).
-`--kit <file.json>` is one object of item id to count (`{"minecraft:cobblestone": 64, "minecraft:water_bucket": 1}`),
-at most nine items: they are the hotbar's slots in the order listed, set when a load account joins, arrives or
+`--kit <file.json>` is one object of item id to count (`{"minecraft:cobblestone": 64, "minecraft:water_bucket": 1,
+"minecraft:redstone": 64, "minecraft:stick": 16}`: a block to build with, a bucket to pour, dust to lay, and
+something that places nothing, which the load client's redstone bots click with; a lava bucket only if lava
+flowing through the world is wanted), at most nine items: they are the hotbar's slots in the order listed, set when a load account joins, arrives or
 respawns and filled again every `kitRefillSeconds`. `--load-accounts-json <object or file>` is laid over
 `loadAccounts` last, and a key given as `null` is left out, so a key the mod adds or renames needs no change here:
 `{"kitRefillSeconds": 30, "buildBox": {"above": 16, "below": 8, "insideGrid": true}}` are the mod's other two (a
@@ -137,10 +139,13 @@ says when the jar's `loadAccounts` has none of a key it wrote: that server would
 
 **`bots`' new switches.** A bot flies at the height an `altitude` line names and walks on the ground without one,
 and the height is the load client's for every bot, so `bots` says it each time: the payload's `flyAtY` (or
-`--altitude <y>`), and `altitude off` with `--ground`. `--activity <role=share,...>` (or `off`), `--activity-rate
-<n>` (actions a bot a minute) and `--activity-points <role>=x,y,z;x,y,z` (as often as needed; or
-`--activity-points-file <run>/stages/<name>.json`) are sent to every load client once the bots are added, as its
-`activity`, `activity-rate` and `activity-points` lines. A load client that does not know them answers `err
+`--altitude <y>`), and `altitude off` with `--ground`. `--activity <role=share,...>` (or `off`; the roles are `blocks`, `fluids`, `redstone`, `mobs`
+and `items`, a share is the part of the bots given that role, and the shares come to 1 at most), `--activity-rate
+<n>` (actions a bot with a role starts in a minute), `--activity-flow <share>` (of the fluids poured, the part
+left to flow) and `--activity-points <role>=x,y,z;x,y,z` (as often as needed; or `--activity-points-file
+<run>/stages/<name>.json`) are sent to every load client once the bots are added, as its `activity`,
+`activity-rate`, `activity-flow` and `activity-points` lines. A role's points are what its bots click (only
+`redstone` bots click), and no bot of any role digs, builds or pours within six blocks of a point of any role. A load client that does not know them answers `err
 unknown`; `bots` prints that with the generator's name and exits 1. A bot a server turns away at its first login is
 closed for good (the load client does not try it again): a few seconds after the last wave (`--check-seconds`)
 `bots` names the ones of this call that are closed already, with the reason, so that they can be added again
@@ -163,7 +168,9 @@ another move; `--dry-run` prints the moved steps and sends nothing). The steps a
 or fail is waited for; `stage` only waits until both logs say the steps were played (`--no-wait` does not) and
 exits 1 if a step failed or a wait of the stage's own ran out. It prints, for each pair, the stage's points as the
 load client takes them (`activity-points redstone x,y,z;x,y,z`; `--points-role` names another role), and keeps
-them in `<run>/stages/<name>.json`, which `bots` and the ladder read. A stage that says nothing of itself is placed
+them in `<run>/stages/<name>.json`, which `bots` and the ladder read. The record also holds guard points, eight
+blocks apart over the stage's floor: sent with the others (under `blocks`, a role that clicks nothing), they keep
+the bots from digging a stage up or pouring into it. A stage that says nothing of itself is placed
 by the places its steps name and gets its levers and buttons as points; `--points role=regex` gives a role the
 blocks whose id matches as well. `stage --remove` takes a stage back from where it was laid: with the stage's own
 `<name>.remove.west` and `.remove.east`, and for a stage without them by setting every block it set that is not
@@ -176,16 +183,22 @@ is not taken back that second way, and it says so.
 | --- | --- |
 | `flying` | `altitude <the payload's flyAtY, or 210>`, `activity off`: the baseline of 2026-11-25 |
 | `ground` | `altitude off`, `activity off` |
-| `blocks` | `activity blocks=1` |
-| `fluids` | `activity fluids=1` |
-| `redstone` | `activity-points redstone <the stages' levers and buttons>`, `activity redstone=1` |
-| `mobs` | `activity mobs=1` |
-| `all` | `activity blocks=1,fluids=1,redstone=1,mobs=1,items=1` |
+| `blocks` | `activity blocks=0.2`: a fifth of the bots dig and build |
+| `fluids` | `activity fluids=0.2`: a fifth pour water and lava and take it up |
+| `redstone` | `activity redstone=0.2`: a fifth use the stages' levers and buttons and lay dust; needs a stage with points (`levers`) |
+| `mobs` | `activity mobs=0.2`: a fifth hit mobs |
+| `all` | `activity blocks=0.2,fluids=0.2,redstone=0.2,mobs=0.2,items=0.2`: every role at once, items dropped and picked up too |
 
-Each step sends its lines to every load client (with `activity-rate`, `--rate`, 6 a bot a minute), waits `--settle`
-seconds (60), then holds `--hold` minutes (10) and reads the mesh every `--every` seconds (30): one JSON object a
-reading in `<run>/ladder/<name>/samples/<step>.jsonl`, the same object `watch --out --with-bots` writes. Then it
-writes the step's row to `steps/<step>.json` and the whole table to `ladder.md` and `ladder.json`.
+`--share` (0.2) is the part of the bots each role of a step gets, so the last step is the steps before it added
+together; five roles never get more than a fifth each, since the shares come to 1 at most. A bot acts only on the
+ground, and with what its kit gives it.
+
+Each step sends its lines to every load client (with `activity-rate`, `--rate`, 12 actions a minute for a bot with
+a role; `--flow` for `activity-flow`; and in a step that acts every place the stages named, the points to click
+and the floors to keep off), waits `--settle` seconds (60), then holds `--hold` minutes (10) and reads the mesh
+every `--every` seconds (30): one JSON object a reading in `<run>/ladder/<name>/samples/<step>.jsonl`, the same
+object `watch --out --with-bots` writes. Then it writes the step's row to `steps/<step>.json` and the whole table
+to `ladder.md` and `ladder.json`.
 
 - **A row:** when; players in play (least to most over the readings); crossings; bots that joined again; the lowest
   TPS of any server in any reading; the whole tick's p95 as the median over servers (least to most) and the worst
@@ -215,9 +228,12 @@ writes the step's row to `steps/<step>.json` and the whole table to `ladder.md` 
 - **A scenario during the hold:** `--scenario <name> --scenario-pair WEST,EAST --scenario-names Sa,Sb,...` plays
   one of the mod's scenarios on that pair in every step (a name prefix a step: a test player's name is used once),
   with `--strict` unless `--no-strict`. A scenario that does not pass fails the step.
-- **Other steps or other roles:** `--steps-file <file.json>` is a list of `{"name", "what", "altitude", "activity",
-  "rate", "points", "hold", "settle", "lines"}`. The role names above are the load client's; if it names them
-  otherwise, this file is where to say so. `--dry-run` prints what each step would send.
+- **Other steps:** `--steps-file <file.json>` is a list of `{"name", "what", "altitude", "roles" (each gets
+  `--share`) or "activity" (as the load client takes it), "rate", "flow", "points", "hold", "settle", "lines"}`.
+  `--dry-run` prints what each step would send.
+- **Redstone needs bots near levers.** A redstone bot clicks the points in its reach (four blocks) and nothing
+  else of a stage. On a local pair with one `levers` stage and six redstone bots roaming, none came into reach in
+  ninety seconds (`act_skipped_no_target`): lay `levers` on many pairs (`--pairs`) before the redstone step.
 
 The ladder is walked at 4, 10 and 101 servers: each size is a plan and a run folder of its own, and the label says
 which. The session modes are compared at the baseline: make the payload with `--session-mode home`, run

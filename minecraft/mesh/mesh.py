@@ -1254,6 +1254,31 @@ def stage_header(path):
     return out
 
 
+def stage_box(lines):
+    """The room a stage's steps take, [x1, y1, z1, x2, y2, z2], from the places they name; None when they name none."""
+    import scenario
+    xs, ys, zs = [], [], []
+    for line in lines:
+        words = line.split(" ")
+        for first, last in scenario.coordinate_groups(words)[0]:
+            xs.append(float(words[first]))
+            zs.append(float(words[last]))
+            if last - first == 2:
+                ys.append(float(words[first + 1]))
+    if not xs:
+        return None
+    ys = ys or [70]
+    return [int(min(xs)), int(min(ys)), int(min(zs)), int(max(xs)), int(max(ys)), int(max(zs))]
+
+
+def guard_points(box, level=None):
+    """Places eight blocks apart over a stage's floor, at the height it is built at: named to the load client, they
+    keep every bot's digging, building and pouring six blocks away, so the stage is not taken apart."""
+    x1, y1, z1, x2, y2, z2 = box
+    y = (y1 + y2) // 2 if level is None else level
+    return [f"{x},{y},{z}" for x in range(min(x1, x2) + 4, max(x1, x2) + 4, 8) for z in range(min(z1, z2) + 4, max(z1, z2) + 4, 8)]
+
+
 def stage_extent(lines):
     """The least and most z a stage's steps name, or None when they name no place."""
     import scenario
@@ -1414,9 +1439,11 @@ def cmd_stage(args):
                 for side in steps:
                     steps[side], kept = removal_steps(steps[side])
                     left += kept
+        box = header["box"] or stage_box(raw["west"] + raw["east"])
+        guard = [] if box is None else guard_points([box[0] + dx, box[1], box[2] + dz, box[3] + dx, box[4], box[5] + dz])
         return {"west": west["id"], "east": east["id"], "lineX": line_x, "dx": dx, "dz": dz,
                 "z": None if extent is None else [int(extent[0] + dz), int(extent[1] + dz)], "steps": steps, "points": points,
-                "unshifted": unshifted, "left": left}
+                "guard": guard, "unshifted": unshifted, "left": left}
 
     plans = [plan(west, east) for west, east in pairs]
     for one in plans:
@@ -1479,8 +1506,9 @@ def cmd_stage(args):
                 merged[role] += [spot for spot in spots if spot not in merged[role]]
         for role, spots in merged.items():
             print(f"to the bots: python3 {Path(__file__).name} botctl --run {run} 'activity-points {role} {';'.join(spots)}'")
-        if not args.dry_run and merged:
-            print(f"or: bots/ladder --activity-points-file {record_path}")
+        if not args.dry_run and (merged or any(one["guard"] for one in plans)):
+            print(f"for the bots and the ladder: --activity-points-file {record_path} (the points above, and {sum(len(one['guard']) for one in plans)} "
+                  f"guard points over the stage's floor that keep the bots' digging, building and pouring six blocks away)")
     bad = [one for one in done if one.get("laid") is False or one.get("failed")]
     if bad:
         sys.exit(1)
@@ -1543,33 +1571,61 @@ def refused(answers):
     return [line for line, by_reply in answers.items() if not by_reply or any(not reply.startswith("ok") for reply in by_reply)]
 
 
-def activity_lines(activity=None, rate=None, points=None):
-    """The control lines that set what the bots do besides moving: `activity <role=share,...>` or `activity off`,
-    `activity-rate <n per bot per minute>`, and `activity-points <role> <x,y,z;...>` for each role's places."""
+# The load client's roles, in its own order. A role's `activity-points` are what its bots click (redstone) and,
+# for every role, places no bot digs, builds or pours within six blocks of: so a stage's whole floor is named too,
+# under a role that clicks nothing.
+ROLES = ("blocks", "fluids", "redstone", "mobs", "items")
+GUARD_ROLE = "blocks"
+# The load client takes a control line of 64 KB at most.
+LINE_ROOM = 60_000
+
+
+def activity_lines(activity=None, rate=None, points=None, flow=None):
+    """The control lines that set what the bots do besides moving: `activity-points <role> <x,y,z;...>` for each
+    role's places, `activity-rate <n per bot per minute>`, `activity-flow <share of pours left to flow>`, and last
+    `activity <role=share,...>` or `activity off`."""
     lines = []
     for role, spots in (points or {}).items():
         if spots:
             lines.append(f"activity-points {role} " + ";".join(spots if isinstance(spots[0], str) else [",".join(str(int(v)) for v in spot) for spot in spots]))
     if rate is not None:
         lines.append(f"activity-rate {rate:g}")
+    if flow is not None:
+        lines.append(f"activity-flow {flow:g}")
     if activity is not None:
         lines.append(f"activity {activity}")
     return lines
 
 
-def points_of(args_points, files):
-    """{role: ["x,y,z", ...]} from --activity-points role=x,y,z;x,y,z (as often as needed) and the files `stage` writes."""
-    points = {}
+def points_of(args_points, files, guards=True):
+    """{role: ["x,y,z", ...]} from --activity-points role=x,y,z;x,y,z (as often as needed) and the files `stage`
+    writes: a stage's points by role, and its guard points (its floor, so that no bot takes it apart), which go
+    under a role that clicks nothing, and on to the next role when one line would be too long."""
+    points, guard = {}, []
     for path in files or []:
-        for role, spots in (json.loads(Path(path).read_text()).get("points") or {}).items():
+        record = json.loads(Path(path).read_text())
+        for role, spots in (record.get("points") or {}).items():
             points.setdefault(role, [])
             points[role] += [spot for spot in spots if spot not in points[role]]
+        for entry in record.get("pairs") or []:
+            guard += [spot for spot in entry.get("guard") or [] if spot not in guard]
     for item in args_points or []:
         role, _, spots = item.partition("=")
         if not spots or not all(re.fullmatch(r"-?\d+,-?\d+,-?\d+", spot) for spot in spots.split(";")):
             sys.exit(f"--activity-points {item}: wanted role=x,y,z;x,y,z")
         points.setdefault(role, [])
         points[role] += [spot for spot in spots.split(";") if spot not in points[role]]
+    if guards and guard:
+        for role in (GUARD_ROLE,) + tuple(r for r in ROLES if r not in (GUARD_ROLE, "redstone")):
+            room = LINE_ROOM - sum(len(spot) + 1 for spot in points.get(role, []))
+            take = []
+            while guard and room > len(guard[0]) + 1:
+                room -= len(guard[0]) + 1
+                take.append(guard.pop(0))
+            if take:
+                points[role] = points.get(role, []) + take
+        if guard:
+            print(f"points: {len(guard)} guard points do not fit the load client's control lines and are left out: those stages are not kept from the bots", file=sys.stderr)
     return points
 
 
@@ -1654,7 +1710,7 @@ def cmd_bots(args):
               + ", ".join(f"{reason}: {count}" for reason, count in sorted(reasons.items(), key=lambda item: -item[1]))
               + f"): {', '.join(sorted(gone)[:8])}{', ...' if len(gone) > 8 else ''}. Were the servers ready? Add them again with --first/--count.", file=sys.stderr)
     # What they do besides moving, once they are all asked to join: the ramp is not loaded with it.
-    lines = activity_lines(args.activity, args.activity_rate, points)
+    lines = activity_lines(args.activity, args.activity_rate, points, args.activity_flow)
     if lines:
         bad = refused(tell_bots(run, mesh, lines, "bots"))
         print(f"bots: {len(lines) - len(bad)} of {len(lines)} activity line(s) taken by every generator" + ("" if not bad else "; not taken: " + "; ".join(l[:60] for l in bad)))
@@ -1823,8 +1879,10 @@ def main(argv=None):
     p.add_argument("--check-seconds", type=float, default=5.0, help="how long after the last wave to ask which of the bots are closed already")
     p.add_argument("--ground", action="store_true", help="the bots walk: no altitude and no clearance (a payload made with --ground)")
     p.add_argument("--altitude", help="the height the bots fly at (default: the payload's flyAtY), or off")
-    p.add_argument("--activity", help="what the bots do besides moving, once added: role=share,... as the load client's `activity` takes it, or off")
+    p.add_argument("--activity", help="what the bots do besides moving, once added: role=share,... (the share of the bots given each role, "
+                                      "1 in all at most) as the load client's `activity` takes it, or off")
     p.add_argument("--activity-rate", type=float, help="actions a bot a minute (`activity-rate`)")
+    p.add_argument("--activity-flow", type=float, help="the share of the fluids a bot pours that it leaves to flow (`activity-flow`)")
     p.add_argument("--activity-points", action="append", help="role=x,y,z;x,y,z: places for a role's actions (`activity-points`); as often as needed")
     p.add_argument("--activity-points-file", action="append", help="a file `stage` wrote (<run>/stages/<name>.json): its points, by role")
 

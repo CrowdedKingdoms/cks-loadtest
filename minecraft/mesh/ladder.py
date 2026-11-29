@@ -21,9 +21,14 @@ Steps that have a result are not run again: start the same command again after a
 first step without one (--redo names steps to run again, --from the step to start at). One ladder at a time in a
 run folder: <run>/ladder.lock names the one that is running, and a second one stops at once.
 
---steps-file is a JSON list of steps for a load client whose roles are named otherwise, or for other steps: each
-{"name", "what", "altitude" ("fly", "off" or a height), "activity" ("off" or role=share,...), "rate", "points"
-(roles whose places come from `mesh.py stage`), "hold", "settle", "lines" (more control lines)}.
+A step that acts gives --share of the bots each of its roles (a fifth, so the last step is every role at once and
+the steps before it added together) and tells the load client every place the stages named: the points to click,
+and the stages' floors, which keeps the bots from taking a stage apart.
+
+--steps-file is a JSON list of other steps: each {"name", "what", "altitude" ("fly", "off" or a height), "roles"
+(each gets --share) or "activity" (as the load client takes it: "off" or role=share,...), "rate", "flow", "points"
+(roles the step cannot do without places for: `mesh.py stage` names them), "hold", "settle", "lines" (more
+control lines)}.
 
 Dev only, one load at a time. The platform may be rolled while a ladder runs: --versions-cmd reads its versions
 at every step's start and end, a step whose two readings differ is marked rolled, does not count and is run again.
@@ -45,15 +50,18 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mesh as meshlib  # noqa: E402
 
-# The roles are the load client's (`activity <role=share,...>`); --steps-file replaces these when they differ.
+# The roles are the load client's (`activity <role=share,...>`: the share of the bots given each role, 1 in all at
+# most). A step names its roles and each gets --share of the bots, so the last step, every role at once, is the
+# steps before it added together. --steps-file replaces these.
 STEPS = [
-    {"name": "flying", "what": "flying wander (the baseline)", "altitude": "fly", "activity": "off"},
-    {"name": "ground", "what": "ground wander", "altitude": "off", "activity": "off"},
-    {"name": "blocks", "what": "blocks broken and placed", "altitude": "off", "activity": "blocks=1"},
-    {"name": "fluids", "what": "water and lava buckets", "altitude": "off", "activity": "fluids=1"},
-    {"name": "redstone", "what": "levers and buttons", "altitude": "off", "activity": "redstone=1", "points": ["redstone"]},
-    {"name": "mobs", "what": "mobs attacked", "altitude": "off", "activity": "mobs=1"},
-    {"name": "all", "what": "all together", "altitude": "off", "activity": "blocks=1,fluids=1,redstone=1,mobs=1,items=1", "points": ["redstone"]},
+    {"name": "flying", "what": "flying wander (the baseline)", "altitude": "fly", "roles": []},
+    {"name": "ground", "what": "ground wander", "altitude": "off", "roles": []},
+    {"name": "blocks", "what": "blocks dug and built", "altitude": "off", "roles": ["blocks"]},
+    {"name": "fluids", "what": "water and lava poured and taken up", "altitude": "off", "roles": ["fluids"]},
+    {"name": "redstone", "what": "levers and buttons used, dust laid", "altitude": "off", "roles": ["redstone"], "points": ["redstone"]},
+    {"name": "mobs", "what": "mobs hit", "altitude": "off", "roles": ["mobs"]},
+    {"name": "all", "what": "all together, items dropped and picked up too", "altitude": "off", "roles": ["blocks", "fluids", "redstone", "mobs", "items"],
+     "points": ["redstone"]},
 ]
 LINES = {"minTps": 19.5, "maxP95Ms": 50.0, "maxDisconnectedPct": 1.0}
 
@@ -381,17 +389,30 @@ def markdown(ladder):
 
 # ----- walking -----
 
+def step_activity(step, share):
+    """A step's `activity`: its own when it names one, else each of its roles at `share` of the bots (and no more
+    than they can all have at once), or off."""
+    if "activity" in step:
+        return step["activity"]
+    roles = step.get("roles") or []
+    if not roles:
+        return "off"
+    each = min(share, 1.0 / len(roles))
+    return ",".join(f"{role}={each:g}" for role in roles)
+
+
 def step_lines(step, args, run_record, points):
-    """The control lines that put the bots into a step."""
+    """The control lines that put the bots into a step, and the roles it wants places for that have none."""
     altitude = step.get("altitude", "off")
     if altitude == "fly":
         altitude = str(args.fly_y if args.fly_y is not None else (run_record.get("loadAccounts") or {}).get("flyAtY") or 210)
     lines = [f"altitude {altitude}"]
-    wanted = {role: points.get(role, []) for role in step.get("points", [])}
-    activity = step.get("activity", "off")
-    rate = None if activity == "off" else step.get("rate", args.rate)
-    lines += meshlib.activity_lines(activity, rate, wanted)
-    return lines + list(step.get("lines", [])), [role for role, spots in wanted.items() if not spots]
+    activity = step_activity(step, args.share)
+    acting = activity != "off"
+    # Every place there is goes with a step that acts: the stages' points to click, and their floors to keep off.
+    lines += meshlib.activity_lines(activity, step.get("rate", args.rate) if acting else None, points if acting else None,
+                                    step.get("flow", args.flow) if acting else None)
+    return lines + list(step.get("lines", [])), [role for role in step.get("points", []) if not points.get(role)]
 
 
 def play_scenario(args, step_index, hold_seconds, out_dir):
@@ -617,7 +638,10 @@ def main(argv=None):
     p.add_argument("--settle", type=float, default=60.0, help="seconds between telling the bots and the first reading")
     p.add_argument("--steps", help="these steps only, by name, in this order (default: all, " + ",".join(step["name"] for step in STEPS) + ")")
     p.add_argument("--steps-file", help="a JSON list of steps instead of the built-in ones")
-    p.add_argument("--rate", type=float, default=6.0, help="actions a bot a minute in the steps that act (`activity-rate`)")
+    p.add_argument("--share", type=float, default=0.2, help="the share of the bots given each role of a step (0.2: a fifth dig, a fifth pour, ..., and in "
+                                                            "the last step all five at once)")
+    p.add_argument("--rate", type=float, default=12.0, help="actions a bot with a role starts in a minute (`activity-rate`)")
+    p.add_argument("--flow", type=float, help="the share of the fluids poured that are left to flow (`activity-flow`; the load client's own is 0.1)")
     p.add_argument("--fly-y", type=int, help="the height of the flying step (default: the payload's flyAtY, or 210)")
     p.add_argument("--from", dest="from_step", help="run again from this step on")
     p.add_argument("--redo", help="run these steps again, though they have results")
