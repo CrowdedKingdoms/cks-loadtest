@@ -112,6 +112,15 @@ def cmd_hosts(args):
             lines.append(f"{vm['name']} {vm['tailnetIp'] if args.tailnet else vm['ip']} {vm['tailnetIp']}")
         (run / out).write_text("\n".join(lines) + "\n")
         print(f"{out}: {len(lines)} machines")
+    if args.default_on_generator:
+        # The default server holds no players: with one game machine a cell it can run beside the load client. `plan`
+        # gives the first host to the default, so the first generator goes first in hosts.txt.
+        gens = [line for line in (run / "generators.txt").read_text().splitlines() if line.strip()] if (run / "generators.txt").exists() else []
+        if not gens:
+            sys.exit("hosts: --default-on-generator needs --loadgen-state with a machine in it")
+        rest = [line for line in (run / "hosts.txt").read_text().splitlines() if line.strip() and line != gens[0]]
+        (run / "hosts.txt").write_text("\n".join([gens[0]] + rest) + "\n")
+        print(f"hosts.txt: the default server goes on {gens[0].split()[0]}, beside its load client ({len(rest)} machines for the grid)")
     # Who may reach the game and link ports besides the tailnet: every machine of the run, by its public address.
     allow = []
     for name in ("hosts.txt", "generators.txt"):
@@ -368,6 +377,18 @@ def cmd_payload(args):
         # As before fleet sessions: a jar without the switch is given a file without it.
         del sessions["fleetSession"]
     cluster.update(sessions)
+    if args.cluster_json:
+        # Laid over the cluster's switches last, as --load-accounts-json is over loadAccounts: a run that turns one
+        # feature off to see what it costs (redstone, blockMirror, presenceBlocks). run.json keeps what was written.
+        text = args.cluster_json
+        extra = json.loads(text if text.lstrip().startswith("{") else Path(text).read_text())
+        if not isinstance(extra, dict):
+            sys.exit("--cluster-json is one JSON object, or a file that holds one")
+        for key, value in extra.items():
+            if value is None:
+                cluster.pop(key, None)
+            else:
+                cluster[key] = value
     config = {"version": 2, "environment": "dev", "operatorVetsPlayersOutOfBand": False,
               "viewDistanceBlocks": args.ck_view,
               "cluster": cluster,
@@ -1664,10 +1685,14 @@ def cmd_bots(args):
     altitude = "off" if args.ground else args.altitude if args.altitude is not None else str(settings.get("flyAtY") or "off")
     points = points_of(args.activity_points, args.activity_points_file)
     per = {gen["id"]: [] for gen in gens}
+    if args.process_box and not args.roam:
+        sys.exit("--process-box is the whole grid's box for every bot: it goes with --roam")
     for i in range(first, last + 1):
         server = targets[(i - 1) % len(targets)]
         gen = gens[(i - 1) % len(gens)]
-        waypoints = box if args.roam else (f"{server['minChunkX'] * 16 + inset},{server['minChunkZ'] * 16 + inset},"
+        # With --process-box a bot has no box of its own: the load client's `bounds` holds them all, and a later
+        # `botctl bounds ...` moves every bot (to a strip along a line, into one cell) without adding them again.
+        waypoints = "-" if args.process_box else box if args.roam else (f"{server['minChunkX'] * 16 + inset},{server['minChunkZ'] * 16 + inset},"
                                            f"{server['maxChunkX'] * 16 + 15 - inset},{server['maxChunkZ'] * 16 + 15 - inset}")
         per[gen["id"]].append(f"add {settings['botPrefix']}{i} {server['host']} {server['port']} wander {args.bps} {args.clearance} {args.seconds} {waypoints} /dev/null")
 
@@ -1678,7 +1703,7 @@ def cmd_bots(args):
         host = gen["ssh"]
         if args.start:
             start_client(run, mesh, gen, args.threads)
-        for reply in control(host, CONTROL_PORT, [f"grid {grid}", f"altitude {altitude}"]):
+        for reply in control(host, CONTROL_PORT, [f"grid {grid}", f"altitude {altitude}"] + ([f"bounds {box.replace(',', ' ')}"] if args.process_box else [])):
             if not reply.startswith("ok"):
                 print(f"{gen['id']}: {reply}")
         added = 0
@@ -1762,6 +1787,8 @@ def main(argv=None):
     p.add_argument("--game-state", help="loadgen-fleet.mjs state file(s) of the game servers, comma-separated")
     p.add_argument("--loadgen-state", help="loadgen-fleet.mjs state file(s) of the generators, comma-separated")
     p.add_argument("--tailnet", action="store_true", help="servers and bots talk over the tailnet rather than the public addresses")
+    p.add_argument("--default-on-generator", action="store_true",
+                   help="the default server (no players) runs on the first generator, beside its load client: one game machine a cell")
 
     p = add("gen-install", cmd_gen_install)
     p.add_argument("--threads", type=int, default=3)
@@ -1799,6 +1826,8 @@ def main(argv=None):
     p.add_argument("--vulnerable", action="store_true", help="load accounts can be hurt (loadAccounts.invulnerable false)")
     p.add_argument("--kit", help="a JSON file, item id to count: what a load account is handed when it joins and topped up with (loadAccounts.kit)")
     p.add_argument("--load-accounts-json", help="a JSON object, or a file with one, laid over loadAccounts last (null leaves a key out)")
+    p.add_argument("--cluster-json", help="a JSON object, or a file with one, laid over the config's cluster switches last (null leaves a key "
+                                          "out): {\"redstone\": false}, {\"blockMirror\": false}, {\"presenceBlocks\": 8}")
     p.add_argument("--label", help="a name for what this run measures; written to run.json with the session mode and the jar's sha256")
     p.add_argument("--fake", action="store_true", help="the in-memory CK, its records shared through a folder (a local mesh)")
     p.add_argument("--secrets-env", help="live CK: a file with CROWDY_ORG_TOKEN, CROWDY_ID_PEPPER and CROWDY_CLUSTER_SECRET")
@@ -1872,6 +1901,9 @@ def main(argv=None):
     p.add_argument("--seconds", type=int, default=86400)
     p.add_argument("--inset", type=int, default=24, help="blocks the bots keep from the edge of their box")
     p.add_argument("--roam", action="store_true", help="every bot wanders the whole grid and crosses lines; else each stays in the cell it joined")
+    p.add_argument("--process-box", action="store_true",
+                   help="with --roam: the bots get no box of their own; the grid's box is the load client's `bounds`, which a later "
+                        "`botctl bounds minX minZ maxX maxZ` changes for all of them at once")
     p.add_argument("--wave", type=int, default=20)
     p.add_argument("--wave-seconds", type=float, default=2.0)
     p.add_argument("--start", action="store_true", help="start (or restart) the load client first")
