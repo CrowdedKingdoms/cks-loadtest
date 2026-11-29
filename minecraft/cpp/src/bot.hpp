@@ -221,6 +221,9 @@ class Bot {
   // Ticks left of walking at the server's Y, after the server refused a rise.
   int coverTicks_ = 0;
   int lastRiseTick_ = -1000000;
+  // Ticks left of walking a block above liftY_ - 1, after the server refused a level step.
+  int liftTicks_ = 0;
+  double liftY_ = 0;
   // Where the bot itself was when the stall watch began. The server putting it back is
   // what keeps it near there.
   double wanderStallX_ = 0;

@@ -1377,8 +1377,46 @@ static void testGroundWalk() {
   check(lifted <= 3, "ground: the bot kept rising into the roof, " + std::to_string(lifted) + " times");
 
   fleet.stopAll();
-  fleet.stop();
+  waitFor([&] { return fleet.stats().closed == 2; }, kPatienceMs, "ground: second stop-all");
   ::close(q.fd);
+
+  // Something the heightmap does not count (snow two layers deep, a lily pad): the server
+  // refuses a level step. The bot goes over it a block higher, and does not say it stands.
+  spec.name = "Snow1";
+  fleet.add(spec);
+  Peer r;
+  r.fd = acceptWithin(lst, kPatienceMs);
+  if (r.fd < 0) fail("ground: no third connection");
+  joinWorld(r, o);
+  for (int cx = -1; cx <= 1; cx++) {
+    for (int cz = -1; cz <= 1; cz++) sendPacket(r, pid(CbPlay::LEVEL_CHUNK_WITH_LIGHT), flatChunk(cx, cz, 64));
+  }
+  int level0 = 0;
+  bool putBack = false;
+  bool over = false;
+  bool stoodInAir = false;
+  Move last;
+  collect(r, kPatienceMs, [&](int id, Buf& body) {
+    Move m;
+    if (id != pid(SbPlay::MOVE_PLAYER_POS_ROT) || !readMove(body, m)) return false;
+    if (!putBack) {
+      if (m.y == 64.0 && ++level0 == 10) {
+        putBack = true;
+        sendPacket(r, pid(CbPlay::PLAYER_POSITION), positionBody(40, last.x, 64.0, last.z));
+      }
+      last = m;
+      return false;
+    }
+    if (m.y > 64.0 + 1e-9 && !m.airborne) stoodInAir = true;
+    if (m.y >= 65.0 - 1e-9 && std::hypot(m.x - last.x, m.z - last.z) > 0.3) over = true;
+    return over;
+  });
+  check(putBack && over, "ground: a bot put back from a level step did not go over a block higher");
+  check(!stoodInAir, "ground: the bot said it stood while it was a block up");
+
+  fleet.stopAll();
+  fleet.stop();
+  ::close(r.fd);
   ::close(lst);
 }
 

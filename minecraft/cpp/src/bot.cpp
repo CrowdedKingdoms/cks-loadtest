@@ -59,6 +59,8 @@ constexpr size_t kInShrinkBytes = 256 * 1024;
 constexpr int kRiseRefusedTicks = 3;
 // How long it then walks at the server's Y before it tries the heightmap again.
 constexpr int kCoverTicks = 200;
+// A standing bot put back from a level step goes a block higher for this many ticks.
+constexpr int kLiftTicks = 12;
 // Heightmaps kept per bot. A server forgets a chunk when it leaves the view; past this
 // many the bot drops those more than kKeepGroundChunks chunks away by itself.
 constexpr size_t kMaxGroundChunks = 1600;
@@ -208,6 +210,7 @@ void Bot::resetConnection() {
   groundSeeking_ = false;
   fallVy_ = 0;
   coverTicks_ = 0;
+  liftTicks_ = 0;
   jumpUnstick_ = 0;
   wanderStallSet_ = false;
   in_.clear();
@@ -792,6 +795,7 @@ void Bot::onRespawnPacket() {
   groundSeeking_ = false;
   fallVy_ = 0;
   coverTicks_ = 0;
+  liftTicks_ = 0;
   jumpUnstick_ = 0;
   wanderStallSet_ = false;
   needLoaded_ = true;
@@ -875,8 +879,16 @@ void Bot::onPosition(const uint8_t* body, size_t len) {
     // A teleport is the new start. The next wander tick falls from here onto the heightmap.
     y_ = ny;
     fallVy_ = 0;
-    // Put back while it was rising: there is a block over its head. Walk at the server's Y.
-    if (wasPlaced && ticks_ - lastRiseTick_ <= kRiseRefusedTicks) coverTicks_ = kCoverTicks;
+    if (wasPlaced && ticks_ - lastRiseTick_ <= kRiseRefusedTicks) {
+      // Put back while it was rising: there is a block over its head. Walk at the server's Y.
+      coverTicks_ = kCoverTicks;
+      liftTicks_ = 0;
+    } else if (wasPlaced && coverTicks_ == 0 && std::fabs(ny - prevY) < 1.5 && std::hypot(nx - prevX, nz - prevZ) < 1.5) {
+      // Put back from a step on level ground: something the heightmap does not count is in
+      // the way (snow layers, a lily pad, a carpet, an azalea). Go over it a block higher.
+      liftTicks_ = kLiftTicks;
+      liftY_ = ny + 1.0;
+    }
   }
   else y_ = surfaceY_ + spec_.clearance;
   if (!progressSet_) {
@@ -1047,6 +1059,20 @@ void Bot::walkOnGround(double dx, double dz, double step) {
   }
   bool onGround = false;
   bool rising = false;
+  if (liftTicks_ > 0 && coverTicks_ == 0) {
+    liftTicks_--;
+    double over = haveFeet ? std::max(liftY_, feet) : liftY_;
+    fallVy_ = 0;
+    if (y_ < over - 1e-6) {
+      y_ = rampAltitude(y_, over);
+      lastRiseTick_ = ticks_;
+    } else {
+      x_ = nx;
+      z_ = nz;
+    }
+    sendWalkPose(false);
+    return;
+  }
   if (coverTicks_ > 0) {
     // The server put the bot back when it rose: something is over its head (a cave, a tree
     // it was placed under). Walk on at the Y the server gave until the sky is open again.
