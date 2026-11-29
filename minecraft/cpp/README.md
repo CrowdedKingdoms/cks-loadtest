@@ -1,22 +1,27 @@
 # ck-mc-load
 
-One process, many offline Minecraft **26.3** clients. Each client logs in, flies
-above the last server feet position, and sends the movement, sprint, and arm-swing
-inputs a player sends. It does not chat, break blocks, or speak the CK UDP protocol.
-
-Horizontal paths match LoadWalker so a mesh climb can still count seam crossings:
+One process, many offline Minecraft **26.3** clients. Each client logs in and moves as a
+player's game does. A `seam` or `triangle` bot flies above the last server feet position
+and sends the movement, sprint and arm-swing inputs. A `wander` bot walks on the ground:
+it reads each chunk's heightmap, falls onto it, and rises where the ground does. It does
+not chat, break blocks, or speak the CK UDP protocol.
 
 - `seam` — east to about x=2013, pause, west to about x=1986, pause, repeat
 - `triangle` — `LT_MC_WAYPOINTS=x,y,z,side;...` (the y is not a fly height)
-- `wander` — random heading at `LT_MC_WANDER_BPS` blocks per second (default 2)
+- `wander` — random headings at `LT_MC_WANDER_BPS` blocks per second (default 2), inside
+  the bot's box or `bounds` when there is one, LoadWalker's headings when there is none
 
-`ClientboundTransferPacket` is logged as `TRANSFER FAILURE` and not followed.
-The same stdout lines LoadWalker prints (`phase=play`, `at x y z`, `east pause done`)
-go to stdout and, when the harness asks, to that bot's log file.
+A `ClientboundTransferPacket` is followed, and a lost connection is joined again.
+The same lines LoadWalker prints (`phase=play`, `at x y z`, `east pause done`) go to
+stdout, or to the journal, and, when the harness asks, to that bot's log file.
 
 Flight is `LT_MC_FLY_CLEARANCE` blocks above the last server teleport (default 8),
-with `onGround` clear and the player-abilities flying bit set. These servers already
-run with `allow-flight=true`. The harness widens its near-seam Y check by the clearance.
+with `onGround` clear and the player-abilities flying bit set. The servers run with
+`allow-flight=true`, which the ground walk needs too. The harness widens its near-seam
+Y check by the clearance.
+
+[CK-MC-LOAD.md](CK-MC-LOAD.md) is the full description: paths, the ground walk, the
+control commands, the lines to count, the tests.
 
 Packet ids are generated from the deobfuscated 26.3 common jar:
 
