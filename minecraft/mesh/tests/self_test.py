@@ -597,6 +597,35 @@ console setblock 2002 70 -106 minecraft:water
 """
 
 
+def test_remote_stop():
+    """A remote server is stopped by the console's `stop` first, and by systemd only after a wait."""
+    text = mesh.remote_stop(45)
+    check(text.index("console stop") < text.index("seq 1 45") < text.index("sudo systemctl stop mc-mesh"), "the console's stop, the wait, then systemd's stop")
+    check(f">> {mesh.REMOTE_DIR}/steps.txt" in text, "the stop goes through the step file the server reads")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "run"
+        (tmp / "hosts.txt").write_text("a 192.0.2.1 100.64.0.1\nb 192.0.2.2 100.64.0.2\n")
+        with quiet():
+            mesh.main(["plan", "--run", str(run), "--cols", "1", "--rows", "1", "--hosts", str(tmp / "hosts.txt")])
+        sent, kept = [], mesh.ssh
+
+        def far(server, command, timeout=120, input=None):
+            sent.append((server["id"], command, timeout))
+            return ("still running after 30 s of the console's stop; ended by systemd\n" if server["id"] == "out" else "") + "stopped\n"
+
+        mesh.ssh = far
+        try:
+            with quiet() as (out, _):
+                mesh.main(["down", "--run", str(run), "--wait", "30"])
+        finally:
+            mesh.ssh = kept
+        equal(sorted(name for name, _, _ in sent), ["out", "s0000"], "down reaches every server")
+        check(all("console stop" in command and command.rstrip().endswith("echo stopped") and timeout >= 90 for _, command, timeout in sent),
+              "each is sent the console's stop and waited for")
+        check("down: 2 of 2 stopped" in out.getvalue() and "out: still running after 30 s" in out.getvalue(), "and a server that had to be ended by systemd is named")
+
+
 def test_stage():
     equal(scenario.shift("console fill 1984 69 -112 1999 69 -97 minecraft:stone", 192, 32, []), "console fill 2176 69 -80 2191 69 -65 minecraft:stone", "x y z twice")
     equal(scenario.shift("tp Tester1 1992.5 -199", -384, 16, []), "tp Tester1 1608.5 -183", "x z with a fraction")
@@ -1219,7 +1248,7 @@ def test_ladder_walk():
 
 
 SECTIONS = {
-    "mesh": [test_meter, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_watch, test_down, test_stage],
+    "mesh": [test_meter, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_watch, test_down, test_remote_stop, test_stage],
     "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
     "managed_players": [test_managed_players],
     "ladder": [test_ladder_rows, test_ladder_lock, test_ladder_walk],

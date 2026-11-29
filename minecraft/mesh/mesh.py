@@ -45,6 +45,20 @@ REMOTE_DIR = "/opt/mc-mesh"
 BOT_DIR = "/opt/ck-mc-load"
 
 
+def remote_stop(wait=90):
+    """Shell lines that stop a remote server the way an operator would: the console's `stop` through the step file,
+    then a wait for the process to be gone, and only then systemd's stop. A SIGTERM alone ended the JVM with status
+    143 and no "Stopping server" in its log (2026-11-29): nothing said the world was saved, a redstone clock across a
+    line stood still after the restart, and a fleet session of such a server would stay open at CK until it expires."""
+    return f"""if systemctl is-active --quiet mc-mesh 2>/dev/null; then
+  echo 'console stop' >> {REMOTE_DIR}/steps.txt
+  for i in $(seq 1 {int(wait)}); do systemctl is-active --quiet mc-mesh || break; sleep 1; done
+  systemctl is-active --quiet mc-mesh && echo "still running after {int(wait)} s of the console's stop; ended by systemd"
+fi
+sudo systemctl stop mc-mesh 2>/dev/null || true
+"""
+
+
 QUIET_UPGRADES = r"""# This machine lives a few hours. Ubuntu upgrades packages by itself soon after a first boot, and needrestart then
 # restarts the services that use an upgraded library, ours among them: every player on the server is dropped.
 sudo mkdir -p /etc/needrestart/conf.d
@@ -600,7 +614,13 @@ def cmd_down(args):
     only = set(args.only.split(",")) if args.only else None
     servers = [s for s in mesh["servers"] if only is None or s["id"] in only]
     if not mesh["local"]:
-        return each(servers, lambda s: ssh(s, "sudo systemctl stop mc-mesh; echo stopped"), "down")
+        # The console's stop first, so the world is saved and the server says so; systemd's stop after it.
+        done = each(servers, lambda s: ssh(s, remote_stop(args.wait) + "echo stopped", timeout=args.wait + 60).strip().splitlines(), "down")
+        for name, lines in sorted(done.items()):
+            if len(lines) > 1:
+                print(f"{name}: {lines[0]}")
+        print(f"down: {sum(1 for lines in done.values() if lines and lines[-1] == 'stopped')} of {len(servers)} stopped")
+        return None
     told = {}
     for server in servers:
         pid = running_pid(local_folder(run, server))
@@ -711,8 +731,7 @@ def remote_up(run, mesh, settings, servers, args):
   sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update -qq >/tmp/apt-java.log 2>&1
   sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq openjdk-25-jre-headless >>/tmp/apt-java.log 2>&1
 fi
-sudo systemctl stop mc-mesh 2>/dev/null || true
-sudo mkdir -p {REMOTE_DIR}
+{remote_stop()}sudo mkdir -p {REMOTE_DIR}
 sudo chown -R ubuntu:ubuntu {REMOTE_DIR}
 cd {REMOTE_DIR}
 {'true' if args.restart_only else 'tar -xf /tmp/mc-mesh-payload.tar -C ' + REMOTE_DIR}
@@ -1884,7 +1903,7 @@ def main(argv=None):
 
     p = add("down", cmd_down)
     p.add_argument("--only")
-    p.add_argument("--wait", type=float, default=60.0, help="a local mesh: seconds to wait for each server to be gone")
+    p.add_argument("--wait", type=float, default=60.0, help="seconds to wait for each server to be gone (a remote one: after the console's stop, before systemd's)")
     p.add_argument("--kill", action="store_true", help="a local mesh: end a server that is still there after the wait (its world may not be saved)")
 
     p = add("allow", cmd_allow)
