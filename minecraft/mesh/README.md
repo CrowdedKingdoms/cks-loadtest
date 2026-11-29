@@ -194,7 +194,8 @@ writes the step's row to `steps/<step>.json` and the whole table to `ladder.md` 
   "rate", "points", "hold", "settle", "lines"}`. The role names above are the load client's; if it names them
   otherwise, this file is where to say so. `--dry-run` prints what each step would send.
 
-The session modes are compared at the baseline: make the payload with `--session-mode home`, run
+The ladder is walked at 4, 10 and 101 servers: each size is a plan and a run folder of its own, and the label says
+which. The session modes are compared at the baseline: make the payload with `--session-mode home`, run
 `ladder.py --name home --steps flying`, make it again with `--session-mode fleet`, `up`, let the bots join, and run
 the whole ladder. Each row keeps the label, mode and jar it was measured on, and the table says when a row's differ
 from the run folder's.
