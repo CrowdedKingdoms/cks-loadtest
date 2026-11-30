@@ -51,7 +51,7 @@ def meter(tps=20.0, p95=10.0, players=30, fleet=None, feat=None, extra=""):
             "link[out=0 in=0 direct=0 refused=0] signin[sent=10 ok=10 told=0 retried=0 gaveUp=0 openFailed=0 waitedMs=0 afterMs=0-0 codes=-]")
     if fleet is not None:
         line += " fleet[" + " ".join(f"{k}={v}" for k, v in fleet.items()) + "]"
-    for name, group in zip(("feat", "feat2", "feat3"), [feat] if isinstance(feat, dict) else feat or []):
+    for name, group in zip(("feat", "feat2", "feat3", "feat4", "feat5"), [feat] if isinstance(feat, dict) else feat or []):
         line += f" {name}[" + " ".join(f"{k}={v}" for k, v in group.items()) + "]"
     return line + extra
 
@@ -267,6 +267,13 @@ def test_meter():
            together["groups"]["feat3"]["entitiesNow"], together["groups"]["feat"]["mirBytes"]), (13, 2400, 900, 125, 9000),
           "a count and a time are added up, a longest is the longest, a now is the last")
     check("fleet" not in mesh.fold(mesh.meter_lines(meter(fleet=FLEET)))["groups"], "a group that counts since the server started is not added up over lines")
+    # The server thread's work a tick: the mean tick, and what feat5 says of the packets and the tasks outside it, over 200 ticks a line.
+    equal((together["avg"], "busy" in together), (round((5.0 + 30.5 + 6.0) / 3, 3), False), "the mean tick of the lines; no busy from a jar without feat5")
+    outside = [meter(p95=20, feat=FEAT + [{"moves": 9}, {"packetUs": 600000, "taskUs": 40000, "trackUs": 100}]),
+               meter(p95=24, feat=FEAT + [{"moves": 9}, {"packetUs": 800000, "taskUs": 0, "trackUs": 100}])]
+    busy = mesh.fold(mesh.meter_lines("\n".join(outside)))
+    equal((busy["avg"], busy["packetMs"], busy["taskMs"], busy["busy"]), (11.0, 3.5, 0.1, 14.6), "busy: mean tick 11 ms, packets 1.4 s over 400 ticks, tasks 40 ms")
+    check("busy" not in mesh.fold(mesh.meter_lines("\n".join([outside[0], meter(feat=FEAT)]))), "a line without feat5 among them: no busy rather than a wrong one")
 
 
 def test_summary():
@@ -1076,6 +1083,13 @@ def test_ladder_rows():
     equal(row["pass"], {"tps": True, "p95": True, "disconnected": True, "all": True, "why": []}, "a step that holds passes")
     equal((row["lowestTps"], row["lowestTpsServer"], row["p95MedianLow"], row["p95MedianHigh"], row["p95Worst"], row["samplesOverP95"]), (19.6, "b", 30, 30, 30, 0), "ticks, at the readings")
     equal((row["meterLines"], row["lowestTpsAnyLine"], row["p95WorstAnyLine"]), (18, 18.0, 30.0), "and in every meter line between them: a dip no reading landed on")
+    equal((row["tickMsMean"], row.get("busyMs")), (13.25, None), "the mean tick of the step (a 11, 11.5 and 12 ms; b 15); no busy without feat5")
+    outside = [reading(f"2026-11-29T13:0{n}:00Z",
+                       {"a": "\n".join(meter(p95=20, feat=FEAT + [{"moves": 1}, {"packetUs": 600000, "taskUs": 20000}]) for _ in range(3)),
+                        "b": "\n".join(meter(p95=30, feat=FEAT + [{"moves": 1}, {"packetUs": 1000000, "taskUs": 0}]) for _ in range(3))}, bots(n)) for n in range(1, 4)]
+    busy = ladder.summarize_step({"name": "ground"}, outside)
+    equal((busy["tickMsMean"], busy["busyMs"], busy["packetMs"]), (12.5, {"mean": 16.55, "worst": 20.0, "worstServer": "b"}, 4.0),
+          "busy: a 10 + 3 + 0.1, b 15 + 5 + 0; the servers' mean and the worst")
     equal((row["playersInPlay"], row["crossings"], row["rejoins"], row["bots"], row["disconnectedMostPct"]), ({"least": 1000, "most": 1000}, 300, 0, 1000, 0.0), "the bots")
     equal(row["actions"], {"blocks": {"sent": 180, "ok": 150, "refused": 30}, "_other": {"act_skipped_no_item": 3}}, "the actions the step added")
     equal(row["fleet"]["carries"], {"sum": 600, "worst": 300, "worstServer": "a"}, "a count since the server started: what the step added, over servers")
@@ -1108,10 +1122,12 @@ def test_ladder_rows():
     first["versions"] = {"same": True}
     text = ladder.markdown({"name": "n", "run": {"label": "l", "sessionMode": "fleet", "modJar": {"sha256": "abc"}}, "lines": ladder.LINES, "mesh": {"cols": 2, "rows": 2, "servers": 5},
                             "versions": None, "steps": [first, failed, rolled, {"step": "mobs", "samples": 0}]})
-    check("| blocks | 12:01:00 to 12:04:00 (2026-11-29) | 1,000 | 300 | 0 | 19.6 (b) | 30.0 to 30.0 ms, 30.0 (b) | 0 of 4 | 0 |" in text, f"the table's row:\n{text}")
+    check("| blocks | 12:01:00 to 12:04:00 (2026-11-29) | 1,000 | 300 | 0 | 19.6 (b), 18.0 | 30.0 to 30.0 ms, 30.0 (b) |  | 0 of 4 | 0 |" in text, f"the table's row:\n{text}")
+    check(f"| 20.0 (a), 20.0 | 30.0 to 30.0 ms, 30.0 (b) | {busy['busyMs']['mean']:.1f} ms, 20.0 (b) |" in ladder.markdown({"name": "n", "run": {}, "lines": ladder.LINES, "mesh": {}, "versions": None, "steps": [busy]}),
+          "the busy cell of a jar that has feat5")
     check("carried 70 now; carries 600 (most on a)" in text and "blocks 150 ok, 30 refused of 180" in text, "its fleet and actions cells")
     check("entitiesNow 250 now; mirBytes 54,000 (most on a); mirrorUs 27 ms (most on a); seamWaitUs 14 ms (most on a)" in text and "seamWaitMaxUs 400 (worst 400 on a)" in text, "its features cell: what moved, times in ms, a longest")
-    check("| mobs | | | | | | | | | | | | not run |" in text and "sessions: fleet; mod jar sha256 `abc`" in text, "a step not run yet, and what was measured")
+    check("| mobs | | | | | | | | | | | | | not run |" in text and "sessions: fleet; mod jar sha256 `abc`" in text, "a step not run yet, and what was measured")
     check("| **rolled: run again** |" in text and "**changed during redstone**" in text, "a step the platform was rolled under is marked, and the page says which")
     check("- blocks: between the readings, in the 18 meter lines read, a server was as low as 18.0 TPS" in text, "a dip between the readings is said under the table")
 
@@ -1180,7 +1196,7 @@ def test_ladder_walk():
             samples = [json.loads(line) for line in (folder / "samples" / "blocks.jsonl").read_text().splitlines()]
             equal((samples[0]["step"], samples[0]["bots"]["play"], len(samples[0]["servers"])), ("blocks", 100, 3), "the readings are a file, as watch --out writes them")
             table = (folder / "ladder.md").read_text()
-            check("| flying |" in table and "| blocks |" in table and "| redstone | | | | | | | | | | | | not run |" in table, "the table has every step, run or not")
+            check("| flying |" in table and "| blocks |" in table and "| redstone | | | | | | | | | | | | | not run |" in table, "the table has every step, run or not")
             report = json.loads((folder / "ladder.json").read_text())
             equal(([step["step"] for step in report["steps"]], report["run"]["label"]), (["flying", "ground", "blocks", "fluids", "redstone", "mobs", "all"], "self test"), "ladder.json")
             check(not (run / "ladder.lock").exists(), "the lock is gone when the walk ends")
