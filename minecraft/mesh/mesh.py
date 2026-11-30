@@ -45,6 +45,20 @@ REMOTE_DIR = "/opt/mc-mesh"
 BOT_DIR = "/opt/ck-mc-load"
 
 
+def remote_stop(wait=90):
+    """Shell lines that stop a remote server the way an operator would: the console's `stop` through the step file,
+    then a wait for the process to be gone, and only then systemd's stop. A SIGTERM alone ended the JVM with status
+    143 and no "Stopping server" in its log (2026-11-29): nothing said the world was saved, a redstone clock across a
+    line stood still after the restart, and a fleet session of such a server would stay open at CK until it expires."""
+    return f"""if systemctl is-active --quiet mc-mesh 2>/dev/null; then
+  echo 'console stop' >> {REMOTE_DIR}/steps.txt
+  for i in $(seq 1 {int(wait)}); do systemctl is-active --quiet mc-mesh || break; sleep 1; done
+  systemctl is-active --quiet mc-mesh && echo "still running after {int(wait)} s of the console's stop; ended by systemd"
+fi
+sudo systemctl stop mc-mesh 2>/dev/null || true
+"""
+
+
 QUIET_UPGRADES = r"""# This machine lives a few hours. Ubuntu upgrades packages by itself soon after a first boot, and needrestart then
 # restarts the services that use an upgraded library, ours among them: every player on the server is dropped.
 sudo mkdir -p /etc/needrestart/conf.d
@@ -109,9 +123,27 @@ def cmd_hosts(args):
                 print(f"{vm['name']} has no address yet; left out")
                 continue
             # name, the address servers and bots use (public, or the tailnet's with --tailnet), the address this machine uses
-            lines.append(f"{vm['name']} {vm['tailnetIp'] if args.tailnet else vm['ip']} {vm['tailnetIp']}")
+            row = f"{vm['name']} {vm['tailnetIp'] if args.tailnet else vm['ip']} {vm['tailnetIp']}"
+            if out == "generators.txt" and args.clients > 1:
+                # Several load clients on one machine, each on a control port of its own: with as many clients as the
+                # grid has servers, `bots` gives each client the bots of one server, so a `bounds` sent to one client
+                # (botctl --only) moves one cell's bots.
+                lines += [f"{vm['name']}-c{k} {row.split()[1]} {vm['tailnetIp']}:{CONTROL_PORT + k}" for k in range(args.clients)]
+                continue
+            lines.append(row)
         (run / out).write_text("\n".join(lines) + "\n")
         print(f"{out}: {len(lines)} machines")
+    if args.default_on_generator:
+        # The default server holds no players: with one game machine a cell it can run beside the load client. `plan`
+        # gives the first host to the default, so the first generator goes first in hosts.txt.
+        gens = [line.split() for line in (run / "generators.txt").read_text().splitlines() if line.strip()] if (run / "generators.txt").exists() else []
+        if not gens:
+            sys.exit("hosts: --default-on-generator needs --loadgen-state with a machine in it")
+        # A generator's row may name a client and a control port (--clients): the server's row is the machine's.
+        first = f"{re.sub(r'-c[0-9]+$', '', gens[0][0]) if args.clients > 1 else gens[0][0]} {gens[0][1]} {gens[0][2].split(':')[0]}"
+        rest = [line for line in (run / "hosts.txt").read_text().splitlines() if line.strip() and line != first]
+        (run / "hosts.txt").write_text("\n".join([first] + rest) + "\n")
+        print(f"hosts.txt: the default server goes on {first.split()[0]}, beside its load client ({len(rest)} machines for the grid)")
     # Who may reach the game and link ports besides the tailnet: every machine of the run, by its public address.
     allow = []
     for name in ("hosts.txt", "generators.txt"):
@@ -128,39 +160,49 @@ def cmd_gen_install(args):
     archive = run / "ck-mc-load-src.tar"
     subprocess.run(["tar", "-cf", str(archive), "--exclude", "build", "-C", str(source), "."], check=True)
 
-    def install(gen):
+    # The load client is built once a machine; each client of that machine (generators.txt may name several, each
+    # with a control port of its own) is a service of its own with a journal of its own.
+    machines = {}
+    for gen in gens:
+        machines.setdefault(gen["ssh"], []).append(gen)
+
+    def unit_of(gen):
+        return "\n".join([
+            "[Unit]", f"Description={gen['unit']}", "After=network-online.target", "[Service]", f"WorkingDirectory={BOT_DIR}", "User=ubuntu",
+            "LimitNOFILE=200000",
+            f"ExecStart={BOT_DIR}/build/ck-mc-load --control {gen['ssh']}:{gen['port']} --threads {args.threads} --journal {BOT_DIR}/{gen['journal']}",
+            "Restart=on-failure", "RestartSec=2", f"StandardOutput=append:{BOT_DIR}/{gen['unit']}.log", f"StandardError=append:{BOT_DIR}/{gen['unit']}.log",
+            "[Install]", "WantedBy=multi-user.target", ""])
+
+    def install(first):
+        clients = machines[first["ssh"]]
         with open(archive, "rb") as file:
-            copy = subprocess.run(["tailscale", "ssh", f"ubuntu@{gen['ssh']}", "cat > /tmp/ck-mc-load-src.tar"], stdin=file, capture_output=True, timeout=300)
+            copy = subprocess.run(["tailscale", "ssh", f"ubuntu@{first['ssh']}", "cat > /tmp/ck-mc-load-src.tar"], stdin=file, capture_output=True, timeout=300)
         if copy.returncode != 0:
             raise RuntimeError("copy: " + copy.stderr.decode(errors="replace").strip()[-200:])
-        unit = "\n".join([
-            "[Unit]", "Description=ck-mc-load", "After=network-online.target", "[Service]", f"WorkingDirectory={BOT_DIR}", "User=ubuntu",
-            "LimitNOFILE=200000",
-            f"ExecStart={BOT_DIR}/build/ck-mc-load --control {gen['ssh']}:{CONTROL_PORT} --threads {args.threads} --journal {BOT_DIR}/bots.journal",
-            "Restart=on-failure", "RestartSec=2", f"StandardOutput=append:{BOT_DIR}/ck-mc-load.log", f"StandardError=append:{BOT_DIR}/ck-mc-load.log",
-            "[Install]", "WantedBy=multi-user.target", ""])
+        names = " ".join(gen["unit"] for gen in clients)
+        units = "".join(f"sudo tee /etc/systemd/system/{gen['unit']}.service >/dev/null <<'UNIT'\n{unit_of(gen)}UNIT\n" for gen in clients)
         script = f"""set -euo pipefail
 {QUIET_UPGRADES}if ! command -v cmake >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update -qq >/tmp/apt-build.log 2>&1
   sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq cmake g++ make libssl-dev zlib1g-dev >>/tmp/apt-build.log 2>&1
 fi
-sudo systemctl stop ck-mc-load 2>/dev/null || true
+for unit in $(systemctl list-units --all --plain --no-legend 'ck-mc-load*' | cut -d' ' -f1); do sudo systemctl stop $unit 2>/dev/null || true; done
+for unit in /etc/systemd/system/ck-mc-load*.service; do [ -e "$unit" ] && sudo systemctl disable $(basename $unit) >/dev/null 2>&1; sudo rm -f $unit; done
 sudo mkdir -p {BOT_DIR}
 sudo chown -R ubuntu:ubuntu {BOT_DIR}
 rm -rf {BOT_DIR}/src-tree && mkdir -p {BOT_DIR}/src-tree && tar -xf /tmp/ck-mc-load-src.tar -C {BOT_DIR}/src-tree
 cmake -S {BOT_DIR}/src-tree -B {BOT_DIR}/build -DCMAKE_BUILD_TYPE=Release >/tmp/ck-mc-load-cmake.log 2>&1
 cmake --build {BOT_DIR}/build -j 4 >/tmp/ck-mc-load-build.log 2>&1 || {{ tail -30 /tmp/ck-mc-load-build.log; exit 1; }}
 {BOT_DIR}/build/protocol_test | tail -1
-sudo tee /etc/systemd/system/ck-mc-load.service >/dev/null <<'UNIT'
-{unit}UNIT
-sudo systemctl daemon-reload
-sudo systemctl restart ck-mc-load
+{units}sudo systemctl daemon-reload
+sudo systemctl restart {names}
 sleep 1
-systemctl is-active ck-mc-load
+echo $(systemctl is-active {names})
 """
-        return ssh(gen, "bash -s", timeout=900, input=script).strip().splitlines()[-2:]
+        return ssh(first, "bash -s", timeout=900, input=script).strip().splitlines()[-2:]
 
-    done = each(gens, install, "gen-install", workers=len(gens))
+    done = each([clients[0] for clients in machines.values()], install, "gen-install", workers=len(machines))
     for name, lines in sorted(done.items()):
         print(name, " | ".join(lines))
 
@@ -368,6 +410,18 @@ def cmd_payload(args):
         # As before fleet sessions: a jar without the switch is given a file without it.
         del sessions["fleetSession"]
     cluster.update(sessions)
+    if args.cluster_json:
+        # Laid over the cluster's switches last, as --load-accounts-json is over loadAccounts: a run that turns one
+        # feature off to see what it costs (redstone, blockMirror, presenceBlocks). run.json keeps what was written.
+        text = args.cluster_json
+        extra = json.loads(text if text.lstrip().startswith("{") else Path(text).read_text())
+        if not isinstance(extra, dict):
+            sys.exit("--cluster-json is one JSON object, or a file that holds one")
+        for key, value in extra.items():
+            if value is None:
+                cluster.pop(key, None)
+            else:
+                cluster[key] = value
     config = {"version": 2, "environment": "dev", "operatorVetsPlayersOutOfBand": False,
               "viewDistanceBlocks": args.ck_view,
               "cluster": cluster,
@@ -560,7 +614,13 @@ def cmd_down(args):
     only = set(args.only.split(",")) if args.only else None
     servers = [s for s in mesh["servers"] if only is None or s["id"] in only]
     if not mesh["local"]:
-        return each(servers, lambda s: ssh(s, "sudo systemctl stop mc-mesh; echo stopped"), "down")
+        # The console's stop first, so the world is saved and the server says so; systemd's stop after it.
+        done = each(servers, lambda s: ssh(s, remote_stop(args.wait) + "echo stopped", timeout=args.wait + 60).strip().splitlines(), "down")
+        for name, lines in sorted(done.items()):
+            if len(lines) > 1:
+                print(f"{name}: {lines[0]}")
+        print(f"down: {sum(1 for lines in done.values() if lines and lines[-1] == 'stopped')} of {len(servers)} stopped")
+        return None
     told = {}
     for server in servers:
         pid = running_pid(local_folder(run, server))
@@ -671,8 +731,7 @@ def remote_up(run, mesh, settings, servers, args):
   sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update -qq >/tmp/apt-java.log 2>&1
   sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq openjdk-25-jre-headless >>/tmp/apt-java.log 2>&1
 fi
-sudo systemctl stop mc-mesh 2>/dev/null || true
-sudo mkdir -p {REMOTE_DIR}
+{remote_stop()}sudo mkdir -p {REMOTE_DIR}
 sudo chown -R ubuntu:ubuntu {REMOTE_DIR}
 cd {REMOTE_DIR}
 {'true' if args.restart_only else 'tar -xf /tmp/mc-mesh-payload.tar -C ' + REMOTE_DIR}
@@ -969,7 +1028,7 @@ def bot_stats(run, mesh):
     gens = generators(run, mesh)
 
     def ask(gen):
-        return control(gen["ssh"], CONTROL_PORT, ["stats"])[0]
+        return control(gen["ssh"], gen["port"], ["stats"])[0]
 
     replies = each(gens, ask, "bots", workers=max(1, len(gens)))
     totals = sum_stats(replies.values())
@@ -1537,9 +1596,18 @@ def control(host, port, lines, timeout=30):
 def generators(run, mesh):
     """Where the load clients run: this machine for a local mesh, else generators.txt (name, address the control is reached by)."""
     if mesh["local"]:
-        return [{"id": "local", "ssh": "127.0.0.1"}]
+        return [{"id": "local", "ssh": "127.0.0.1", "port": CONTROL_PORT}]
     rows = [line.split() for line in (Path(run) / "generators.txt").read_text().splitlines() if line.strip() and not line.startswith("#")]
-    return [{"id": row[0], "ssh": row[-1], "vm": row[0]} for row in rows]
+    out = []
+    for row in rows:
+        # The last word is the address this machine reaches the client by, with `:port` when the machine runs
+        # several clients (hosts --clients): the port is then in the service's and the journal's names too.
+        host, _, port = row[-1].partition(":")
+        port = int(port) if port else CONTROL_PORT
+        own = port != CONTROL_PORT or ":" in row[-1]
+        out.append({"id": row[0], "ssh": host, "vm": row[0], "port": port, "unit": f"ck-mc-load-{port}" if own else "ck-mc-load",
+                    "journal": f"bots-{port}.journal" if own else "bots.journal"})
+    return out
 
 
 def tell_bots(run, mesh, lines, what="bots"):
@@ -1549,7 +1617,7 @@ def tell_bots(run, mesh, lines, what="bots"):
     gens = generators(run, mesh)
     if not lines:
         return {}
-    replies = each(gens, lambda gen: control(gen["ssh"], CONTROL_PORT, lines), what, workers=max(1, len(gens)))
+    replies = each(gens, lambda gen: control(gen["ssh"], gen["port"], lines), what, workers=max(1, len(gens)))
     out = {line: {} for line in lines}
     for gen in gens:
         got = replies.get(gen["id"])
@@ -1632,7 +1700,7 @@ def points_of(args_points, files, guards=True):
 def closed_bots(run, mesh):
     """{name: [reasons]} of the bots every load client lists as closed (ended, not retried), `stopped` ones left out."""
     gens = generators(run, mesh)
-    replies = each(gens, lambda gen: control(gen["ssh"], CONTROL_PORT, ["list closed"])[0], "bots", workers=max(1, len(gens)))
+    replies = each(gens, lambda gen: control(gen["ssh"], gen["port"], ["list closed"])[0], "bots", workers=max(1, len(gens)))
     out = {}
     for reply in replies.values():
         for item in reply[3:].split(",") if reply.startswith("ok ") else []:
@@ -1664,10 +1732,14 @@ def cmd_bots(args):
     altitude = "off" if args.ground else args.altitude if args.altitude is not None else str(settings.get("flyAtY") or "off")
     points = points_of(args.activity_points, args.activity_points_file)
     per = {gen["id"]: [] for gen in gens}
+    if args.process_box and not args.roam:
+        sys.exit("--process-box is the whole grid's box for every bot: it goes with --roam")
     for i in range(first, last + 1):
         server = targets[(i - 1) % len(targets)]
         gen = gens[(i - 1) % len(gens)]
-        waypoints = box if args.roam else (f"{server['minChunkX'] * 16 + inset},{server['minChunkZ'] * 16 + inset},"
+        # With --process-box a bot has no box of its own: the load client's `bounds` holds them all, and a later
+        # `botctl bounds ...` moves every bot (to a strip along a line, into one cell) without adding them again.
+        waypoints = "-" if args.process_box else box if args.roam else (f"{server['minChunkX'] * 16 + inset},{server['minChunkZ'] * 16 + inset},"
                                            f"{server['maxChunkX'] * 16 + 15 - inset},{server['maxChunkZ'] * 16 + 15 - inset}")
         per[gen["id"]].append(f"add {settings['botPrefix']}{i} {server['host']} {server['port']} wander {args.bps} {args.clearance} {args.seconds} {waypoints} /dev/null")
 
@@ -1675,16 +1747,16 @@ def cmd_bots(args):
         lines = per[gen["id"]]
         if not lines:
             return 0
-        host = gen["ssh"]
+        host, port = gen["ssh"], gen["port"]
         if args.start:
             start_client(run, mesh, gen, args.threads)
-        for reply in control(host, CONTROL_PORT, [f"grid {grid}", f"altitude {altitude}"]):
+        for reply in control(host, port, [f"grid {grid}", f"altitude {altitude}"] + ([f"bounds {box.replace(',', ' ')}"] if args.process_box else [])):
             if not reply.startswith("ok"):
                 print(f"{gen['id']}: {reply}")
         added = 0
         # In waves, so a server signs in a few players at a time: CK takes so many a minute.
         for at in range(0, len(lines), args.wave):
-            replies = control(host, CONTROL_PORT, lines[at:at + args.wave], timeout=120)
+            replies = control(host, port, lines[at:at + args.wave], timeout=120)
             added += sum(1 for r in replies if r.startswith("ok"))
             bad = [r for r in replies if not r.startswith("ok")]
             if bad:
@@ -1722,20 +1794,27 @@ def start_client(run, mesh, gen, threads):
     if mesh["local"]:
         binary = os.environ.get("CK_MC_LOAD", str(Path(__file__).resolve().parents[1] / "cpp" / "build" / "ck-mc-load"))
         log = open(Path(run) / "ck-mc-load.log", "ab")
-        process = subprocess.Popen([binary, "--control", f"127.0.0.1:{CONTROL_PORT}", "--threads", str(threads), "--journal", str(Path(run) / "bots.journal")],
+        process = subprocess.Popen([binary, "--control", f"127.0.0.1:{gen['port']}", "--threads", str(threads), "--journal", str(Path(run) / "bots.journal")],
                                    stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
         (Path(run) / "ck-mc-load.pid").write_text(str(process.pid))
         time.sleep(1)
         return
-    ssh(gen, f"sudo systemctl restart ck-mc-load && sleep 1 && systemctl is-active ck-mc-load")
+    ssh(gen, f"sudo systemctl restart {gen['unit']} && sleep 1 && systemctl is-active {gen['unit']}")
 
 
 def cmd_botctl(args):
     run = Path(args.run)
     mesh = load(run)
     gens = generators(run, mesh)
+    if args.only:
+        # One load client, or a few, by name: with a client a server (hosts --clients), one cell's bots.
+        only = set(args.only.split(","))
+        unknown = only - {gen["id"] for gen in gens}
+        if unknown:
+            sys.exit(f"botctl: no load client named {', '.join(sorted(unknown))} (there are: {', '.join(gen['id'] for gen in gens)})")
+        gens = [gen for gen in gens if gen["id"] in only]
     line = " ".join(args.line)
-    replies = each(gens, lambda gen: control(gen["ssh"], CONTROL_PORT, [line])[0], "botctl", workers=len(gens))
+    replies = each(gens, lambda gen: control(gen["ssh"], gen["port"], [line])[0], "botctl", workers=len(gens))
     for gen in gens:
         if not args.sum:
             print(f"{gen['id']:14} {replies.get(gen['id'], 'no reply')}")
@@ -1762,6 +1841,11 @@ def main(argv=None):
     p.add_argument("--game-state", help="loadgen-fleet.mjs state file(s) of the game servers, comma-separated")
     p.add_argument("--loadgen-state", help="loadgen-fleet.mjs state file(s) of the generators, comma-separated")
     p.add_argument("--tailnet", action="store_true", help="servers and bots talk over the tailnet rather than the public addresses")
+    p.add_argument("--clients", type=int, default=1,
+                   help="load clients a generator, each on a control port of its own (9100, 9101, ...): with as many as the grid has servers, "
+                        "each client holds one server's bots and `botctl --only` moves one cell's")
+    p.add_argument("--default-on-generator", action="store_true",
+                   help="the default server (no players) runs on the first generator, beside its load client: one game machine a cell")
 
     p = add("gen-install", cmd_gen_install)
     p.add_argument("--threads", type=int, default=3)
@@ -1799,6 +1883,8 @@ def main(argv=None):
     p.add_argument("--vulnerable", action="store_true", help="load accounts can be hurt (loadAccounts.invulnerable false)")
     p.add_argument("--kit", help="a JSON file, item id to count: what a load account is handed when it joins and topped up with (loadAccounts.kit)")
     p.add_argument("--load-accounts-json", help="a JSON object, or a file with one, laid over loadAccounts last (null leaves a key out)")
+    p.add_argument("--cluster-json", help="a JSON object, or a file with one, laid over the config's cluster switches last (null leaves a key "
+                                          "out): {\"redstone\": false}, {\"blockMirror\": false}, {\"presenceBlocks\": 8}")
     p.add_argument("--label", help="a name for what this run measures; written to run.json with the session mode and the jar's sha256")
     p.add_argument("--fake", action="store_true", help="the in-memory CK, its records shared through a folder (a local mesh)")
     p.add_argument("--secrets-env", help="live CK: a file with CROWDY_ORG_TOKEN, CROWDY_ID_PEPPER and CROWDY_CLUSTER_SECRET")
@@ -1817,7 +1903,7 @@ def main(argv=None):
 
     p = add("down", cmd_down)
     p.add_argument("--only")
-    p.add_argument("--wait", type=float, default=60.0, help="a local mesh: seconds to wait for each server to be gone")
+    p.add_argument("--wait", type=float, default=60.0, help="seconds to wait for each server to be gone (a remote one: after the console's stop, before systemd's)")
     p.add_argument("--kill", action="store_true", help="a local mesh: end a server that is still there after the wait (its world may not be saved)")
 
     p = add("allow", cmd_allow)
@@ -1872,6 +1958,9 @@ def main(argv=None):
     p.add_argument("--seconds", type=int, default=86400)
     p.add_argument("--inset", type=int, default=24, help="blocks the bots keep from the edge of their box")
     p.add_argument("--roam", action="store_true", help="every bot wanders the whole grid and crosses lines; else each stays in the cell it joined")
+    p.add_argument("--process-box", action="store_true",
+                   help="with --roam: the bots get no box of their own; the grid's box is the load client's `bounds`, which a later "
+                        "`botctl bounds minX minZ maxX maxZ` changes for all of them at once")
     p.add_argument("--wave", type=int, default=20)
     p.add_argument("--wave-seconds", type=float, default=2.0)
     p.add_argument("--start", action="store_true", help="start (or restart) the load client first")
@@ -1889,6 +1978,7 @@ def main(argv=None):
     p = add("botctl", cmd_botctl)
     p.add_argument("--sum", action="store_true", help="print only the sum of every key=number in the replies (a key ending _max: the most)")
     p.add_argument("--json", action="store_true", help="the sum once more as one JSON line")
+    p.add_argument("--only", help="these load clients only, by name, comma-separated (generators.txt's first words)")
     p.add_argument("line", nargs="+")
 
     if "--self-test" in (sys.argv[1:] if argv is None else argv):

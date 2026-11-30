@@ -356,8 +356,51 @@ def test_payload():
             mesh.main(base + ["--mod-jar", str(both), "--ground", "--load-accounts-json", '{"kitRefillSeconds": 30, "buildBox": {"above": 16, "below": 8, "insideGrid": true}}'])
         check("has no buildBox, kitRefillSeconds" in err.getvalue(), "a key the jar's loadAccounts does not have is named, whatever the key")
         equal(config()["loadAccounts"]["buildBox"], {"above": 16, "below": 8, "insideGrid": True}, "and is written all the same")
+        # --cluster-json: one feature off to see what it costs; null leaves a key out; run.json keeps what was written.
+        equal(exits(mesh.main, base + ["--mod-jar", str(old), "--cluster-json", '{"redstone": false, "presenceBlocks": 8, "relay": null}']), None, "--cluster-json is taken")
+        equal(config()["cluster"], {"spawnWhereJoined": True, "presenceBlocks": 8, "redstone": False, "blockMirror": True, "sessionAtHome": True},
+              "the cluster's switches with the object laid over them last")
+        equal(mesh.run_record(run)["cluster"]["redstone"], False, "and run.json says what the servers were given")
+        (tmp / "list.json").write_text("[1]")
+        check("one JSON object" in str(exits(mesh.main, base + ["--mod-jar", str(old), "--cluster-json", str(tmp / "list.json")])), "--cluster-json that is not an object is refused")
         (tmp / "bad-kit.json").write_text(json.dumps({"minecraft:cobblestone": "many"}))
         check("a kit is one object" in str(exits(mesh.main, base + ["--mod-jar", str(both), "--kit", str(tmp / "bad-kit.json")])), "a kit that is not item id to count is refused")
+
+
+def test_hosts():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "run"
+        (tmp / "game.json").write_text(json.dumps({"vms": [{"name": f"g-{i}", "ip": f"192.0.2.{i}", "tailnetIp": f"100.64.0.{i}"} for i in (1, 2)] + [{"name": "g-3"}]}))
+        (tmp / "lg.json").write_text(json.dumps({"vms": [{"name": "lg-1", "ip": "192.0.2.9", "tailnetIp": "100.64.0.9"}]}))
+        with quiet() as (out, _):
+            mesh.main(["hosts", "--run", str(run), "--game-state", str(tmp / "game.json"), "--loadgen-state", str(tmp / "lg.json")])
+        equal((run / "hosts.txt").read_text().split(), ["g-1", "192.0.2.1", "100.64.0.1", "g-2", "192.0.2.2", "100.64.0.2"], "hosts.txt: the game machines that have addresses")
+        check("g-3 has no address yet" in out.getvalue(), "a machine with no address is left out and named")
+        with quiet():
+            mesh.main(["hosts", "--run", str(run), "--game-state", str(tmp / "game.json"), "--loadgen-state", str(tmp / "lg.json"), "--default-on-generator"])
+        equal([line.split()[0] for line in (run / "hosts.txt").read_text().splitlines()], ["lg-1", "g-1", "g-2"], "--default-on-generator: the first generator is the first host")
+        equal(json.loads((run / "allow.json").read_text()), ["192.0.2.1", "192.0.2.2", "192.0.2.9"], "and every machine of the run may reach the ports")
+        with quiet():
+            mesh.main(["plan", "--run", str(run), "--cols", "2", "--rows", "1", "--hosts", str(run / "hosts.txt")])
+        grid = mesh.load(run)
+        equal([(s["id"], s["vm"]) for s in grid["servers"]], [("out", "lg-1"), ("s0000", "g-1"), ("s0001", "g-2")], "the default is planned on the generator, the grid on the game machines")
+        check("needs --loadgen-state" in str(exits(mesh.main, ["hosts", "--run", str(tmp / "other"), "--game-state", str(tmp / "game.json"), "--default-on-generator"])),
+              "--default-on-generator without a generator is refused")
+        # Several load clients on one generator, each on a control port of its own.
+        with quiet():
+            mesh.main(["hosts", "--run", str(run), "--game-state", str(tmp / "game.json"), "--loadgen-state", str(tmp / "lg.json"), "--default-on-generator", "--clients", "2"])
+        equal((run / "generators.txt").read_text().splitlines(), [f"lg-1-c0 192.0.2.9 100.64.0.9:{mesh.CONTROL_PORT}", f"lg-1-c1 192.0.2.9 100.64.0.9:{mesh.CONTROL_PORT + 1}"],
+              "--clients 2: two rows a generator, each with its control port")
+        equal((run / "hosts.txt").read_text().splitlines()[0], "lg-1 192.0.2.9 100.64.0.9", "the default's row is still the machine's")
+        grid["local"] = False
+        gens = mesh.generators(run, grid)
+        equal([(g["id"], g["ssh"], g["port"], g["unit"], g["journal"]) for g in gens],
+              [("lg-1-c0", "100.64.0.9", mesh.CONTROL_PORT, f"ck-mc-load-{mesh.CONTROL_PORT}", f"bots-{mesh.CONTROL_PORT}.journal"),
+               ("lg-1-c1", "100.64.0.9", mesh.CONTROL_PORT + 1, f"ck-mc-load-{mesh.CONTROL_PORT + 1}", f"bots-{mesh.CONTROL_PORT + 1}.journal")],
+              "a client's control port, service and journal come from its row")
+        (run / "generators.txt").write_text("lg-1 192.0.2.9 100.64.0.9\n")
+        equal([(g["port"], g["unit"], g["journal"]) for g in mesh.generators(run, grid)], [(mesh.CONTROL_PORT, "ck-mc-load", "bots.journal")], "a row with no port is as before")
 
 
 def test_bots():
@@ -380,6 +423,14 @@ def test_bots():
                   "ground bots: no altitude; then the places, the rate and the mix, after the adds")
             check(bots.lines.index("activity blocks=3,fluids=1") > max(i for i, line in enumerate(bots.lines) if line.startswith("add ")), "the activity is set once the bots are added")
             check("no --clearance" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--ground", "--clearance", "8"])), "--ground with a clearance is refused")
+            bots.lines.clear()
+            with quiet():
+                mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "9", "--wave-seconds", "0", "--check-seconds", "0", "--ground", "--roam", "--process-box"])
+            adds = [line for line in bots.lines if line.startswith("add ")]
+            equal(([line.split()[8] for line in adds], [line for line in bots.lines if line.startswith("bounds ")]), (["-", "-"], ["bounds 1832 -1032 2167 -889"]),
+                  "--process-box: no box of a bot's own, the grid's box as the load client's bounds")
+            check(bots.lines.index("bounds 1832 -1032 2167 -889") < bots.lines.index(adds[0]), "the bounds are set before the first bot is added")
+            check("goes with --roam" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--process-box"])), "--process-box without --roam is refused")
             bots.turn_away = {"Load7", "Load8"}
             with quiet() as (_, err):
                 mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "7", "--wave-seconds", "0", "--check-seconds", "0"])
@@ -392,6 +443,11 @@ def test_bots():
             with quiet() as (out, _):
                 mesh.main(["botctl", "--run", str(run), "--sum", "stats"])
             check("act_blocks_ok=10" in out.getvalue() and "act_skipped_no_item=1" in out.getvalue() and "play=100" in out.getvalue(), "botctl --sum stats adds the act_ keys up")
+            check("no load client named nobody" in str(exits(mesh.main, ["botctl", "--run", str(run), "--only", "nobody", "stats"])), "botctl --only with a name that is not a client's is refused")
+            bots.lines.clear()
+            with quiet() as (out, _):
+                mesh.main(["botctl", "--run", str(run), "--only", "local", "bounds", "1", "2", "3", "4"])
+            check(bots.lines == ["bounds 1 2 3 4"] and "local" in out.getvalue(), "botctl --only sends the line to the named client")
             old = Bots(old=True)
             mesh.CONTROL_PORT = old.port
             equal(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--wave-seconds", "0", "--check-seconds", "0", "--activity", "blocks=1"]), 1, "a load client without activities is an error, not silence")
@@ -539,6 +595,35 @@ PLAIN_EAST = """console fill 2000 70 -100 2004 70 -100 minecraft:redstone_wire
 console setblock 2005 70 -100 minecraft:redstone_lamp
 console setblock 2002 70 -106 minecraft:water
 """
+
+
+def test_remote_stop():
+    """A remote server is stopped by the console's `stop` first, and by systemd only after a wait."""
+    text = mesh.remote_stop(45)
+    check(text.index("console stop") < text.index("seq 1 45") < text.index("sudo systemctl stop mc-mesh"), "the console's stop, the wait, then systemd's stop")
+    check(f">> {mesh.REMOTE_DIR}/steps.txt" in text, "the stop goes through the step file the server reads")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "run"
+        (tmp / "hosts.txt").write_text("a 192.0.2.1 100.64.0.1\nb 192.0.2.2 100.64.0.2\n")
+        with quiet():
+            mesh.main(["plan", "--run", str(run), "--cols", "1", "--rows", "1", "--hosts", str(tmp / "hosts.txt")])
+        sent, kept = [], mesh.ssh
+
+        def far(server, command, timeout=120, input=None):
+            sent.append((server["id"], command, timeout))
+            return ("still running after 30 s of the console's stop; ended by systemd\n" if server["id"] == "out" else "") + "stopped\n"
+
+        mesh.ssh = far
+        try:
+            with quiet() as (out, _):
+                mesh.main(["down", "--run", str(run), "--wait", "30"])
+        finally:
+            mesh.ssh = kept
+        equal(sorted(name for name, _, _ in sent), ["out", "s0000"], "down reaches every server")
+        check(all("console stop" in command and command.rstrip().endswith("echo stopped") and timeout >= 90 for _, command, timeout in sent),
+              "each is sent the console's stop and waited for")
+        check("down: 2 of 2 stopped" in out.getvalue() and "out: still running after 30 s" in out.getvalue(), "and a server that had to be ended by systemd is named")
 
 
 def test_stage():
@@ -1163,7 +1248,7 @@ def test_ladder_walk():
 
 
 SECTIONS = {
-    "mesh": [test_meter, test_summary, test_show, test_stats, test_payload, test_bots, test_watch, test_down, test_stage],
+    "mesh": [test_meter, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_watch, test_down, test_remote_stop, test_stage],
     "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
     "managed_players": [test_managed_players],
     "ladder": [test_ladder_rows, test_ladder_lock, test_ladder_walk],

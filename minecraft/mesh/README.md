@@ -155,6 +155,25 @@ line before it returns, because the game says "Done" a moment before the mod tak
 activities' `act_<role>_sent`, `_ok`, `_refused` and `act_skipped_no_item` among them (a key ending `_max` keeps the
 most). `CK_MC_CONTROL_PORT` names another control port than 9100, for two local meshes on one machine.
 
+**A small mesh: one game machine a cell.** `hosts --default-on-generator` puts the first generator first in
+`hosts.txt`, so `plan` gives it the default server, which holds no players: a 2 x 2 grid then needs four game
+machines and one generator. `hosts --clients N` writes N load clients a generator into `generators.txt`, each on a
+control port of its own (9100, 9101, ...); `gen-install` builds the load client once a machine and makes a service
+(`ck-mc-load-<port>`) and a journal (`bots-<port>.journal`) for each. With as many clients as the grid has servers,
+`bots` gives each client the bots that join one server, and `botctl --only <client> bounds minX minZ maxX maxZ` moves
+one cell's bots: into the middle of their cell, to a strip along a line. For that the bots must have no box of their
+own: `bots --roam --process-box` adds them with none and sets the grid's box as each client's `bounds`.
+
+**One feature off.** `payload --cluster-json '{"redstone": false}'` (or `{"blockMirror": false}`,
+`{"presenceBlocks": 8}`; a file works too, and `null` leaves a key out) is laid over the config's `cluster` switches
+last, as `--load-accounts-json` is over `loadAccounts`. It is for a step that turns one cross-server feature off to see
+what it costs, not a setting to play on; `run.json` keeps what the servers were given.
+
+**Stopping.** `down`, and the stop inside `up`, send a remote server the console's `stop` through its step file, wait
+for the process to be gone (`down --wait`, 60 s; 90 in `up`) and only then stop the service. A SIGTERM alone ended the
+server with status 143 and nothing in its log about saving. The mod's `clock` and `pistonline` stages stand still
+after their servers restart, however they were stopped: take them down and lay them again (`stage --remove`, `stage`).
+
 **`stage`.** A stage is a persistent build across a line: `clock`, `pistonline`, `waterfall`, `lavafall`,
 `hopperline`, `levers` and `mobpen` in the mod's `tools/mesh-stages` (`--stages` names another folder; `--list`
 names what is there). Each is `<name>.west` and `<name>.east`, in the language of the scenarios, written for the
@@ -403,6 +422,30 @@ and sends the same call again. An API without the bulk mutation (before Applicat
 - **A crowd in the middle of one cell holds to about 100**: a server ran 20 ticks a second with 105 players in an
   80-block square, 12.3 with 118 and 3.4 with 135, and then the whole mesh joined again. Stop the bots before the next run: their
   records all name that server, and the next ramp's first players are all sent there.
+- **On the ground a server holds fewer players than in the air** (2026-11-29, 2 x 2 c3-8 servers, 12-chunk cells, the
+  mod's feature-meter build, home sessions). At 40 a server the whole tick was 8.9 ms flying at y 210, 14.3 to 16.4 ms
+  wandering on the ground and 9.9 ms on the ground with every mob removed: the difference is the mobs that live
+  around players on the ground (about 520 on the four servers and 690 copies of them across the lines, against 130 and
+  130), ticked by the game and walked by every player's move. With blocks, fluids, mob hits and items a fifth each,
+  20 a server held 20 ticks a second, 40 did not (16.1) and 60 fell apart (4.3); flying, 40 held, 60 dipped to 18.2
+  and 80 fell to 8.3. One player alone costs their server about 1.3 ms wherever they stand.
+- **Every server saves at the same second when all were started together**, and through the redstone seam each waits
+  for the others' long tick: a meter line of 19.1 to 19.5 TPS every five minutes at 40 ground players a server. With
+  `cluster.redstone` off the same load reads 19.7.
+- **A lever or a button on dust that crosses a line can stop its server for 3 to 5 s, and dust laid beside it for a
+  minute** (2026-11-29): `Too many chained neighbor updates`, then the watchdog. Until the mod is fixed leave the
+  `redstone` role out of a climb, and give the bots no `minecraft:redstone` in the kit.
+- **A redstone ring across a line (the `clock` and `pistonline` stages) stops for good when the seam slips**, which a
+  save or any tick over 100 ms does. Lay it again; a run that wants it running all the time checks `seamTimed` and
+  `pistonMoves` as it goes.
+- A server ended by the watchdog is started again by systemd and plays its whole step file again: every stage step
+  since the last `up`.
+- Bots that can be hurt die about once a minute each, and not by mobs: they walk by the heightmap, over lava and off
+  cliffs. A run with `--vulnerable` measures dying.
+- A bot that joins a flying payload from a record on the ground can be held there by the server (one was sent 17,294
+  positions at the same spot); a few such bots keep some hundred mobs alive under a flying crowd.
+- On home sessions a bot's plain item drop is refused away from the server it joined (`Shared drop refused: NO_SESSION`):
+  the `items` role's refusals there are the session mode's, not the load's.
 - Start a sampling loop as its own background command. One started inside a command that ends is killed with it.
 - On 2026-11-25 the bots flew above the clouds and could not be hurt (`loadAccounts` in the server's config): those
   runs measured servers with mob spawning on, not players fighting mobs. `payload --ground` and the ladder's steps
