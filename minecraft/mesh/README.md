@@ -94,14 +94,19 @@ servers hold sessions:
 
 | `--session-mode` | In `crowdedkingdoms-server.json` | What a crossing costs CK |
 | --- | --- | --- |
-| `fleet` | `cluster.fleetSession: true`, `sessionAtHome: false` | A carry on the next server's fleet session; no sign-in |
-| `home` (the default) | `cluster.sessionAtHome: true` | One save and one claim; the server a load account joined keeps its session |
+| `fleet` (the default) | `cluster.fleetSession: true`, `sessionAtHome: false` | A carry on the next server's fleet session; no sign-in |
+| `home` | `cluster.sessionAtHome: true` | One save and one claim; the server a load account joined keeps its session |
 | `everywhere` (also `--session-everywhere`) | `cluster.sessionAtHome: false` | A sign-in and a new session on every server that plays the player |
 
 `fleet` needs a jar built with fleet sessions and an org token with the scope `fleet:session` (the names in the
 secrets file are the same). `payload` reads the jar: one whose config has no `cluster.fleetSession` would ignore the
 switch and run as `everywhere`, so it is refused, and so is `fleet` with `--fake` on a jar whose in-memory CK has
-no fleet session. `--force-session-mode` takes it anyway, and `run.json` says it was forced.
+no fleet session. `--force-session-mode` takes it anyway, and `run.json` says it was forced. Fleet is the default
+since 2026-11-30 (fleet sessions are on the mod's `dev`); `home` and `everywhere` are asked for by name, as controls.
+
+`payload` also writes `cluster.locatorBar: "off"`: CK's own mesh runs without the game's bar of where other players
+are, and the mod's switch has no default of its own. `--locator-bar on` turns it on; `--locator-bar rule` writes
+nothing and the world's own game rule stands. A jar without the switch is given a file without it, and that is said.
 
 ```
 # 1 and 2 as above: machines, hosts, plan. Then the payload: fleet sessions, bots on the ground with a kit.
@@ -166,6 +171,50 @@ control port of its own (9100, 9101, ...); `gen-install` builds the load client 
 `bots` gives each client the bots that join one server, and `botctl --only <client> bounds minX minZ maxX maxZ` moves
 one cell's bots: into the middle of their cell, to a strip along a line. For that the bots must have no box of their
 own: `bots --roam --process-box` adds them with none and sets the grid's box as each client's `bounds`.
+
+**A 3 x 3: the first server with four lines.** The middle cell of a 3 x 3 has a neighbour across every side and
+four more at its corners; on a 2 x 2 every server is a corner. `mesh.py layout --run $RUN` prints the plan as a
+table (each server's cell, machine and ports, the server across each line and at each corner, and its place:
+centre, edge or corner), `--json` the same as one object. Nine game machines and three generators:
+
+```
+python3 minecraft/mesh/mesh.py hosts --run $RUN --game-state game.json --loadgen-state loadgen.json \
+        --default-on-generator --clients-in-all 9
+python3 minecraft/mesh/mesh.py plan --run $RUN --name mesh9 --cols 3 --rows 3 --cell 12 --origin-chunk-x -37 \
+        --origin-chunk-z 157 --hosts $RUN/hosts.txt [--keep-machines-of <the 2 x 2's mesh.json>]
+python3 minecraft/mesh/mesh.py layout --run $RUN
+python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --around s0101        # a ring on each of its four lines
+python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --check               # does every one still run?
+```
+
+- `--clients-in-all 9` puts nine load clients over the generators in runs (three a machine, one row of the grid a
+  machine), named `-c0` to `-c8` in the grid's order, so client k holds the k-th server's bots.
+- `--keep-machines-of` is for a grid grown from a smaller one: a server the earlier plan had keeps its machine, which
+  holds its world and its block cache, and must have the same chunks; the new servers take the machines left.
+- `stage --north A --south B` lays a stage across a line that runs east-west, turned: x and z change places and so do
+  the directions its blocks face (the stage in a mirror along the diagonal, which dust, torches, repeaters, pistons
+  and lamps do not mind). A block state it does not know how to turn (a rail's shape, a sign's rotation) is listed.
+  `--around ID` lays the stage on every line of one server. Turned stages have not been laid on a running server
+  yet (2026-11-30): the stage's own waits say whether the ring runs when it is laid.
+- `stage --check` lays nothing and asks each pair whether the stage still runs, by the states its own steps wait for
+  (a clock's lamp lit and dark, a piston's block over the line and back), each within `--check-seconds`. It exits 1
+  when one stands still: read it at the start and the end of every hold.
+- `bots --per-minute N` makes the pause between waves long enough that no more than N join in a minute over all the
+  generators together (a player nobody has been is made at their first join, and an organization makes so many a
+  minute). `bots --hazards off` and the ladder's `--hazards` (or a step's `"hazards"`) pick the load client's walk:
+  `off` is the walk of the rungs before 2026-11-30, for a step that is compared with one of them.
+
+`watch` and the ladder read the centre apart: `watch` prints one line by place (the centre, the edges, the corners:
+lowest pace, mean tick, thread work, longest p95, players), and a ladder's `ladder.md` has a second table with the
+same and `ladder.json` every server's own row. Every meter line under 19.5 ticks a second is put down to what it
+names: a cache write (`feat7 cacheOnMaxUs` of a tick's length or more), an edit read (`editApplyMaxUs`, or a whole
+read in the line), a save (the second the server said it saves in falls in the line; a neighbour's too), a let-go at
+the seam (`feat6 seamLetGos`), a seam wait; a line that names none is unattributed. The stored-edit reads the logs
+name are counted (`Loaded N block edits in area a<x>,<z> (whole|since the last read): ...`, and the line of the jars
+before it), the fleet session's gauges (`here`, `uncarried`, `idle`, `up`) are read as what is there now with the
+most they were at a reading (`left` is a count), and a server that crashed, stopped or started inside a hold fails
+the step. `ladder.py --judge lines` judges the pace on every meter line, not only on the readings; `--max-stuck N`
+fails a step in which more than N bots were held where they stood.
 
 **One feature off.** `payload --cluster-json '{"redstone": false}'` (or `{"blockMirror": false}`,
 `{"presenceBlocks": 8}`; a file works too, and `null` leaves a key out) is laid over the config's `cluster` switches
