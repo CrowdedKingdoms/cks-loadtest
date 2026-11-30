@@ -10,6 +10,8 @@ namespace {
 struct Tables {
   std::vector<uint16_t> flags;
   std::vector<int16_t> block;
+  // By kBlocks index.
+  std::vector<uint8_t> hazard;
   std::unordered_map<std::string_view, int> blocks;
   std::unordered_map<std::string_view, int> items;
   std::unordered_map<std::string_view, int> entities;
@@ -55,6 +57,7 @@ struct Tables {
     ids.entityItem = find(entities, "item");
     ids.entityPlayer = find(entities, "player");
     ids.entityArmorStand = find(entities, "armor_stand");
+    ids.entityMannequin = find(entities, "mannequin");
     ids.button.assign(static_cast<size_t>(kBlockCount), false);
     ids.container.assign(static_cast<size_t>(kBlockCount), false);
     for (int b = 0; b < kBlockCount; b++) {
@@ -62,6 +65,20 @@ struct Tables {
       if (name.size() > 7 && name.substr(name.size() - 7) == "_button") ids.button[static_cast<size_t>(b)] = true;
       if (name == "chest" || name == "barrel") ids.container[static_cast<size_t>(b)] = true;
     }
+    hazard.assign(static_cast<size_t>(kBlockCount), 0);
+    auto harm = [&](std::string_view name, Haz kind) {
+      int b = find(blocks, name);
+      if (b >= 0) hazard[static_cast<size_t>(b)] = static_cast<uint8_t>(kind);
+    };
+    harm("lava", Haz::Lava);
+    harm("fire", Haz::Fire);
+    harm("soul_fire", Haz::Fire);
+    harm("campfire", Haz::Fire);
+    harm("soul_campfire", Haz::Fire);
+    harm("magma_block", Haz::Magma);
+    harm("cactus", Haz::Cactus);
+    harm("sweet_berry_bush", Haz::Berry);
+    harm("powder_snow", Haz::PowderSnow);
     ids.componentSkip.assign(static_cast<size_t>(kComponentCount), -1);
     auto skip = [&](std::string_view name, int8_t how) {
       int id = find(components, name);
@@ -94,6 +111,13 @@ uint16_t stateFlags(uint32_t state) {
 int blockOfState(uint32_t state) {
   const Tables& t = tables();
   return state < t.block.size() ? t.block[state] : -1;
+}
+
+Haz hazardOfState(uint32_t state) {
+  const Tables& t = tables();
+  if (state >= t.block.size()) return Haz::None;
+  int16_t b = t.block[state];
+  return b < 0 ? Haz::None : static_cast<Haz>(t.hazard[static_cast<size_t>(b)]);
 }
 
 namespace {
@@ -135,7 +159,7 @@ bool itemPlacesCube(int item) {
 bool entityIsMob(int type) {
   if (type < 0 || type >= kEntityCount) return false;
   const Ids& i = ids();
-  return gen::kEntities[type].living && type != i.entityPlayer && type != i.entityArmorStand;
+  return gen::kEntities[type].living && type != i.entityPlayer && type != i.entityArmorStand && type != i.entityMannequin;
 }
 
 }  // namespace ckmc

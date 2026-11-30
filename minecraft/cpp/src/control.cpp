@@ -189,7 +189,8 @@ std::string ControlHandler::execute(const std::string& line, bool& quit) {
         return "ok";
       }
       double bps = parseNumber(tok[1]);
-      if (bps < 0.05 || bps > 100.0) throw std::runtime_error("speed is 0.05 to 100 blocks per second");
+      // 0: the wander bots stand where they are and send what a player standing still sends.
+      if (bps != 0.0 && (bps < 0.05 || bps > 100.0)) throw std::runtime_error("speed is 0, or 0.05 to 100 blocks per second");
       fleet_.setSpeed(true, bps);
       return "ok";
     }
@@ -232,6 +233,18 @@ std::string ControlHandler::execute(const std::string& line, bool& quit) {
       size_t count = points.size();
       fleet_.setActivityPoints(role, std::move(points));
       return "ok points=" + std::to_string(count);
+    }
+    if (cmd == "connect-retries") {
+      if (tok.size() != 2) throw std::runtime_error("connect-retries needs a count, 0 to 10");
+      long most = parseWhole(tok[1]);
+      if (most < 0 || most > kRejoinMaxAttempts) throw std::runtime_error("connect-retries is 0 to 10");
+      fleet_.setConnectRetries(static_cast<int>(most));
+      return "ok";
+    }
+    if (cmd == "hazards") {
+      if (tok.size() != 2 || (tok[1] != "on" && tok[1] != "off")) throw std::runtime_error("hazards needs on or off");
+      fleet_.setHazards(tok[1] == "on");
+      return "ok";
     }
     if (cmd == "grid") {
       if (tok.size() == 2 && tok[1] == "off") {
