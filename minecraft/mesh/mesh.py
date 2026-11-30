@@ -924,6 +924,10 @@ SAVE_SLOT = re.compile(r"saves the world (\d+) s into every (\d+) s")
 EDIT_READ = re.compile(r"Loaded (\d+) block edits in area a(-?\d+),(-?\d+) \((whole|since the last read)\): (\d+) new to this server, (\d+) put in, "
                        r"(\d+) waiting for their chunks, (\d+) sent to the servers that run them")
 EDIT_READ_OLD = re.compile(r"Loaded (\d+) block edits around cell (\S+)")
+# The seam's own line for one neighbour, written every ten seconds or so: whether this server's ticks wait for that
+# neighbour now (held=1: the two are in step; 0: it was let go), the ticks it must keep up for to be taken back
+# (need), and the slips counted since the server started.
+SEAM_PEER = re.compile(r"redstone seam: (\S+) tick=\d+ .*?\bslips=(\d+) .*?\bheld=(\d+) kept=\d+ need=(\d+)")
 # A server that ended by itself, and one that finished starting.
 CRASHED = re.compile(r"Exception in server tick loop|This crash report has been saved to|A single server tick took|Encountered an unexpected exception")
 STOPPING = re.compile(r"\]: Stopping server")
@@ -1048,6 +1052,20 @@ def slow_lines(lines, slot=None, near=None, under=SLOW_TPS):
     return out
 
 
+def seam_peers(text):
+    """{neighbour: {lines, held, needMost, slips}} from the seam's per-neighbour lines of a piece of log: how many
+    there were, in how many this server's ticks waited for that neighbour (the pair in step), the most ticks it
+    was asked to keep up for, and the slips counted since the server started as the last line has them."""
+    out = {}
+    for peer, slips, held, need in SEAM_PEER.findall(text or ""):
+        into = out.setdefault(peer, {"lines": 0, "held": 0, "needMost": 0, "slips": 0})
+        into["lines"] += 1
+        into["held"] += int(held)
+        into["needMost"] = max(into["needMost"], int(need))
+        into["slips"] = int(slips)
+    return out
+
+
 def edit_reads(text):
     """The reads of stored edits a piece of log names: how many, how many of them whole, and the rows, the news, what
     was put in, what waits for its chunks and what went to the servers that run it, added up. The line of jars before
@@ -1124,6 +1142,9 @@ def server_row(server, text, lines=None, meter=None, context=None):
         ended = {"crashed": len(CRASHED.findall(text)), "stopping": len(STOPPING.findall(text)), "started": len(STARTED.findall(text))}
         if any(ended.values()):
             interval["ended"] = ended
+        peers = seam_peers(text)
+        if peers:
+            interval["seam"] = peers
     load_avg = re.search(r"LOAD (\S+)", text)
     seam = [float(v) for v in re.findall(r"redstone seam: \S+ tick=.* tps=(\S+)", text)[-8:]]
     groups = meter.get("text", {})

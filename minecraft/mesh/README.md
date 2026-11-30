@@ -213,7 +213,9 @@ the seam (`feat6 seamLetGos`), a seam wait; a line that names none is unattribut
 name are counted (`Loaded N block edits in area a<x>,<z> (whole|since the last read): ...`, and the line of the jars
 before it), the fleet session's gauges (`here`, `uncarried`, `idle`, `up`) are read as what is there now with the
 most they were at a reading (`left` is a count), and a server that crashed, stopped or started inside a hold fails
-the step. `ladder.py --judge lines` judges the pace on every meter line, not only on the readings; `--max-stuck N`
+the step. The seam is read pair by pair from its own per-neighbour lines: the share of a pair's ten-second samples in
+which the first server's ticks waited for the second (`held=1`, the two in step), each way, with the median, the pair
+least in step and the centre's own in the second table. `ladder.py --judge lines` judges the pace on every meter line, not only on the readings; `--max-stuck N`
 fails a step in which more than N bots were held where they stood.
 
 **One feature off.** `payload --cluster-json '{"redstone": false}'` (or `{"blockMirror": false}`,

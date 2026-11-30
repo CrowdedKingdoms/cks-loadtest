@@ -334,10 +334,16 @@ def by_server(row, samples, lines):
     """Adds to a step's row what each server did in it and the places apart (the centre, the edges, the corners):
     its mean tick and thread work, its lowest and longest meter line, how many of its lines were under the pace and
     what each was put down to; the stored-edit reads the logs name; and any server that stopped or started."""
-    per, slow, reads, ended = {}, [], {}, {}
+    per, slow, reads, ended, pairs = {}, [], {}, {}, {}
     for one in samples[1:]:
         for r in one["servers"]:
             interval = r.get("interval") or {}
+            for peer, seen in (interval.get("seam") or {}).items():
+                into = pairs.setdefault(f"{r['id']}>{peer}", {"lines": 0, "held": 0, "needMost": 0, "first": seen["slips"], "last": seen["slips"]})
+                into["lines"] += seen["lines"]
+                into["held"] += seen["held"]
+                into["needMost"] = max(into["needMost"], seen["needMost"])
+                into["last"] = seen["slips"]
             if interval.get("ended"):
                 into = ended.setdefault(r["id"], {"crashed": 0, "stopping": 0, "started": 0})
                 for key in into:
@@ -391,6 +397,21 @@ def by_server(row, samples, lines):
                            "lowestTps": some[low]["lowestTps"], "lowestTpsServer": low, "p95Worst": max(one["p95Worst"] for one in some.values()),
                            "linesUnder": sum(one["linesUnder"] for one in some.values()), "playersMost": sum(one["playersMost"] for one in some.values())}
     row["places"] = by_place
+    if pairs:
+        # The seam, pair by pair and each way: the share of its ten-second samples in which this server's ticks
+        # waited for that neighbour (the two in step), from the seam's own per-neighbour lines.
+        shares = {name: {"samples": one["lines"], "inStepPct": round(100.0 * one["held"] / one["lines"], 1), "needMost": one["needMost"],
+                         "slips": delta(one["first"], one["last"])} for name, one in pairs.items() if one["lines"]}
+        grid = {name: one for name, one in shares.items() if all(side in servers and servers[side]["place"] != "default" for side in name.split(">"))}
+        if grid:
+            least = min(grid, key=lambda name: grid[name]["inStepPct"])
+            row["seam"] = {"pairs": shares, "gridPairs": len(grid), "medianPct": meshlib.median([one["inStepPct"] for one in grid.values()]),
+                           "leastPct": grid[least]["inStepPct"], "leastPair": least}
+            centre = [sid for sid, one in servers.items() if one["place"] == "centre"]
+            if centre:
+                row["seam"]["centre"] = {name: one["inStepPct"] for name, one in sorted(grid.items()) if name.split(">")[0] in centre or name.split(">")[1] in centre}
+        else:
+            row["seam"] = {"pairs": shares}
     if reads:
         row["editReads"] = reads
     if ended:
@@ -531,18 +552,24 @@ def markdown(ladder):
         out += ["", "## By place, and the lines under the pace", "",
                 "| Step | " + " | ".join(f"{place.capitalize()}{'' if place == 'centre' else 's' if not place.endswith('e') else 's'}: tick / busy, lowest line, lines under"
                                          for place in order)
-                + f" | Meter lines under {ladder['lines']['minTps']:g} TPS, by what each is put down to | Stored-edit reads in the logs | Fleet: here, uncarried, idle (most at a reading) |",
-                "| --- | " + " | ".join("---" for _ in order) + " | --- | --- | --- |"]
+                + f" | Meter lines under {ladder['lines']['minTps']:g} TPS, by what each is put down to | Seam: pairs in step, median and least | Stored-edit reads in the logs "
+                "| Fleet: here, uncarried, idle (most at a reading) |",
+                "| --- | " + " | ".join("---" for _ in order) + " | --- | --- | --- | --- |"]
         for row in placed:
             reads = row.get("editReads")
             reads = "" if not reads else f"{reads['reads']} ({reads.get('whole', 0)} whole), {reads['rows']:,} rows" + (f", {reads['new']:,} new" if "new" in reads else "")
             fleet = row.get("fleet") or {}
             gauges = ", ".join(f"{fleet[key]['now']:,} ({fleet[key].get('most', fleet[key]['now']):,})" for key in ("here", "uncarried", "idle") if key in fleet)
+            seam = row.get("seam") or {}
+            seam = "" if "medianPct" not in seam else (f"{seam['medianPct']:.0f}%, {seam['leastPct']:.0f}% ({seam['leastPair']})"
+                                                       + (f"; the centre's {min(seam['centre'].values()):.0f} to {max(seam['centre'].values()):.0f}%" if seam.get("centre") else ""))
             out.append(f"| {row['step']} | " + " | ".join(place_cell((row.get("places") or {}).get(place)) for place in order)
-                       + f" | {slow_cell(row.get('slow'))} | {reads} | {gauges} |")
+                       + f" | {slow_cell(row.get('slow'))} | {seam} | {reads} | {gauges} |")
         out += ["", "A server's place is by its lines: the centre has a neighbour on every side, an edge on three, a corner on two. A line under the pace is put down to "
                 "what the line itself names (a cache write or an edit read of a tick's length, a let-go at the seam, a seam wait) and to a save whose second falls in "
-                "it (this server's or a neighbour's); a line may name several, and one that names none is unattributed. Every server's own row is in ladder.json."]
+                "it (this server's or a neighbour's); a line may name several, and one that names none is unattributed. A pair in step is one whose first server's ticks "
+                "waited for the second in a ten-second sample of the seam's own (each pair is counted both ways; every pair's share is in ladder.json's `seam`). Every "
+                "server's own row is in ladder.json."]
     if notes:
         out += [""] + notes
     out += ["", "Players in play, crossings and joined again are the load clients' counts. Sign-ins are the servers' to CK during the step. The fleet session's numbers are what the "

@@ -80,6 +80,13 @@ FEAT7 = {"cacheWrites": 1, "cacheRecords": 40, "cacheBytes": 900, "cacheOffUs": 
          "editApplyMaxUs": 0, "editQueueNow": 0, "editWaitingNow": 0}
 
 
+def seam_line(peer, held, need=80, slips=0, at="16:15:21"):
+    """The seam's line for one neighbour, as a server of 2026-11-30 wrote it."""
+    return (f"[{at}] [Server thread/INFO]: Crowded Kingdoms redstone seam: {peer} tick=130490 sent=58819 applied=32186 frameKB=1789 waits=331 waitAvgMs=1.42 waitMaxMs=46.9 "
+            f"slips={slips} frees=1 conflicts=0 divergences=48 snapshotsSent=84 snapshotsTaken=80 tps=20.0 held={held} kept=731 need={need} budgetMs=3.0 slackMs=-0.5 waitMs=471 "
+            "movedMs=598.5 hiccups=18 skipped=90749 taken=10")
+
+
 def late(seam=None, cache=None, kept=None, **feats):
     """The seven feature groups of one line: FEAT, a feat4, then feat5, feat6 and feat7 with some keys set otherwise."""
     return feat(**feats) + [{"moves": 9}, dict(FEAT5, **(kept or {})), dict(FEAT6, **(seam or {})), dict(FEAT7, **(cache or {}))]
@@ -333,6 +340,9 @@ def test_slow_lines():
           ("centre", ["let-go"], 1, {"crashed": 1, "stopping": 0, "started": 1}), "a server's row: its place, its slow lines, its reads, and that it ended and started")
     first = mesh.server_row({"id": "s0101"}, new + meter(), context={"counted": False})
     check("editReads" not in first["interval"] and "ended" not in first["interval"], "the end of a log read for the first time is not counted as this reading's")
+    equal(mesh.seam_peers("\n".join([seam_line("s0100", 1, slips=40), seam_line("s0100", 0, need=160, slips=41), seam_line("out", 1), "something else"])),
+          {"s0100": {"lines": 2, "held": 1, "needMost": 160, "slips": 41}, "out": {"lines": 1, "held": 1, "needMost": 80, "slips": 0}},
+          "the seam's own lines, a neighbour each: in how many it was waited for, the most it was asked to keep up for, the slips so far")
 
 
 def test_layout():
@@ -1443,7 +1453,7 @@ def test_ladder_places():
     samples = [reading(f"2026-11-30T14:0{n}:55Z",
                        {"c": lines(n, {"tps": 19.3, "p95": 30, "at": "14:02:08", "feat": late()} if n == 2 else
                                    {"tps": 19.4, "p95": 31, "at": "14:03:40", "feat": late(cache={"cacheOnMaxUs": 163000}, seam={"seamLetGos": 1})} if n == 3 else None),
-                        "e": lines(n) + ("\n[14:03:01] [Server thread/INFO]: Loaded 311000 block edits in area a-2,21 (whole): 120 new to this server, 100 put in, 0 waiting for their chunks, "
+                        "e": lines(n) + "\n" + seam_line("c", 1, slips=10 + n) + "\n" + seam_line("k", 0 if n == 3 else 1, need=640 if n == 3 else 80) + ("\n[14:03:01] [Server thread/INFO]: Loaded 311000 block edits in area a-2,21 (whole): 120 new to this server, 100 put in, 0 waiting for their chunks, "
                                          "20 sent to the servers that run them" if n == 3 else ""),
                         "k": lines(n)}, bots(n), place) for n in range(1, 5)]
     row = ladder.summarize_step({"name": "soak"}, samples)
@@ -1459,6 +1469,9 @@ def test_ladder_places():
     equal(row["editReads"], {"reads": 1, "whole": 1, "rows": 311000, "new": 120, "putIn": 100, "waiting": 0, "sent": 20}, "the stored-edit reads the logs name in the hold")
     equal((row["fleet"]["uncarried"], row["fleet"]["here"]), ({"now": 0, "most": 2}, {"now": 120, "most": 120}), "a gauge: what it is at the end, and the most it was at any reading")
     equal(row["fleet"]["left"]["sum"], 9, "left is a count: what the step added")
+    equal((row["seam"]["pairs"]["e>c"], row["seam"]["pairs"]["e>k"]), ({"samples": 3, "inStepPct": 100.0, "needMost": 80, "slips": 2}, {"samples": 3, "inStepPct": 66.7, "needMost": 640, "slips": 0}),
+          "the seam pair by pair: the share of its samples in step, the most a neighbour was asked to keep up for, the slips the step added")
+    equal((row["seam"]["leastPair"], row["seam"]["leastPct"], row["seam"]["medianPct"], row["seam"]["centre"]), ("e>k", 66.7, 100.0, {"e>c": 100.0}), "the pair least in step, and the centre's own")
     equal((row["stuckMost"], row["botCounters"]), (0, {"connect_retries": 0, "haz_avoided_lava": 90, "haz_retreats": 3, "stuck_total": 6}), "the load client's own counters: what the step added")
     judged = ladder.summarize_step({"name": "soak"}, samples, {"judge": "lines"})
     equal((judged["pass"]["all"], judged["pass"]["tps"]), (False, False), "--judge lines: a meter line under the pace fails the step")
@@ -1477,7 +1490,7 @@ def test_ladder_places():
           f"the second table's head:\n{text}")
     check("| soak | 11.2 / 13.3 ms, 19.3, 2 | 10.0 / 12.1 ms, 20.0, 0 | 10.0 / 12.1 ms, 20.0, 0 | 2: " in text and "save 1" in text and "cache write 1" in text and "let-go 1" in text,
           f"a step's places and its slow lines by cause:\n{text}")
-    check("| 1 (1 whole), 311,000 rows, 120 new | 120 (120), 0 (2), 0 (0) |" in text, f"its reads and the fleet session's gauges:\n{text}")
+    check("| 100%, 67% (e>k); the centre's 100 to 100% | 1 (1 whole), 311,000 rows, 120 new | 120 (120), 0 (2), 0 (0) |" in text, f"its seam, its reads and the fleet session's gauges:\n{text}")
     args = type("A", (), {"fly_y": None, "share": 0.2, "rate": 12.0, "flow": None, "hazards": "on"})()
     equal(ladder.step_lines({"name": "a", "altitude": "off", "roles": []}, args, {}, {})[0], ["altitude off", "hazards on", "activity off"], "--hazards: every step says the walk")
     equal(ladder.step_lines({"name": "a", "altitude": "off", "roles": [], "hazards": "off"}, args, {}, {})[0], ["altitude off", "hazards off", "activity off"],
