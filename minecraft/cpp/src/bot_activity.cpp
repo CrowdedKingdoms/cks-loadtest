@@ -458,6 +458,23 @@ bool Bot::guarded(const BlockPos& pos) const {
   return false;
 }
 
+bool Bot::keptFromRedstone(const BlockPos& pos) const {
+  // A place another role's points guard and no redstone point does: a stage that is not the
+  // redstone role's to work on (a clock, a ring of pistons). Dust beside its wire would rewire it.
+  bool other = false;
+  for (size_t role = 0; role < shared_->points.size(); role++) {
+    for (const BlockPos& p : shared_->points[role]) {
+      if (std::abs(p.x - pos.x) > kPointGuardBlocks || std::abs(p.y - pos.y) > kPointGuardBlocks ||
+          std::abs(p.z - pos.z) > kPointGuardBlocks) {
+        continue;
+      }
+      if (role == static_cast<size_t>(Role::Redstone)) return false;
+      other = true;
+    }
+  }
+  return other;
+}
+
 bool Bot::overMe(int x, int z) const {
   // The column is under the bot's box, or so near that a block set on it would be in it.
   return std::max(std::fabs(x + 0.5 - x_), std::fabs(z + 0.5 - z_)) < 1.31;
@@ -752,6 +769,8 @@ Bot::Try Bot::startRedstone() {
         if (s == kUnknownState || isAir(s)) continue;
         int b = blockOfState(s);
         if (b < 0 || !inBounds(at.x + 0.5, at.z + 0.5)) continue;
+        bool redstonePart = b == known.leverBlock || known.button[static_cast<size_t>(b)] || b == known.wireBlock;
+        if (redstonePart && keptFromRedstone(at)) continue;
         if (b == known.leverBlock || known.button[static_cast<size_t>(b)]) {
           if (eyeDistance(at.x + 0.5, at.y + 0.5, at.z + 0.5) > kReach) continue;
           toggles++;
@@ -777,6 +796,7 @@ Bot::Try Bot::startRedstone() {
       BlockPos below{at.x, at.y - 1, at.z};
       uint16_t under = world_.block(below);
       if (overMe(at.x, at.z) || !inBounds(at.x + 0.5, at.z + 0.5) || !isAir(world_.block(at))) continue;
+      if (keptFromRedstone(at)) continue;
       if (under == kUnknownState || !(stateFlags(under) & gen::kFull)) continue;
       if (eyeDistance(at.x + 0.5, at.y, at.z + 0.5) > kReach) continue;
       dustOn = below;

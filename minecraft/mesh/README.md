@@ -145,7 +145,10 @@ and `items`, a share is the part of the bots given that role, and the shares com
 left to flow) and `--activity-points <role>=x,y,z;x,y,z` (as often as needed; or `--activity-points-file
 <run>/stages/<name>.json`) are sent to every load client once the bots are added, as its `activity`,
 `activity-rate`, `activity-flow` and `activity-points` lines. A role's points are what its bots click (only
-`redstone` bots click), and no bot of any role digs, builds or pours within six blocks of a point of any role. A load client that does not know them answers `err
+`redstone` bots click), and no bot of any role digs, builds or pours within six blocks of a point of any role. A wire,
+lever or button within six blocks of another role's point and of no `redstone` point is not the redstone role's either:
+no dust is laid beside it and it is not thrown, so a stage that only has guard points (a `clock`, a `pistonline` ring)
+keeps running under the redstone role while the lever stages take the dust. A load client that does not know them answers `err
 unknown`; `bots` prints that with the generator's name and exits 1. A bot a server turns away at its first login is
 closed for good (the load client does not try it again): a few seconds after the last wave (`--check-seconds`)
 `bots` names the ones of this call that are closed already, with the reason, so that they can be added again
