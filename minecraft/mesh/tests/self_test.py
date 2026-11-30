@@ -1,0 +1,1282 @@
+#!/usr/bin/env python3
+"""The mesh tools' self-test: no game server, no machine but this one, no network beyond 127.0.0.1.
+
+    python3 minecraft/mesh/tests/self_test.py            every section
+    python3 minecraft/mesh/tests/self_test.py ladder     one of: mesh, scenario, managed_players, ladder
+
+(`mesh.py --self-test`, `scenario.py --self-test`, `managed_players.py --self-test` and `ladder.py --self-test` run
+their own section.) What stands in for the rest: recorded meter lines for the servers' logs, a thread that plays a
+step file the way the mod's script does (reads the lines past its count, logs each), a socket that answers like the
+load client's control port, and an HTTP server that answers like the API's GraphQL.
+"""
+import contextlib
+import http.server
+import io
+import json
+import os
+import re
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+import ladder  # noqa: E402
+import managed_players  # noqa: E402
+import mesh  # noqa: E402
+import scenario  # noqa: E402
+
+# A line a server of the local mesh of 2026-11-25 wrote, as it was.
+RECORDED = ("[14:56:53] [Server thread/INFO]: Crowded Kingdoms meter: tps=20.0 msptAvg=1.9 msptP95=2.8 msptMax=5.7 players=9 links=2 heapMB=663 "
+            "parts[cluster-link=0.10 sessions=0.08 relay=0.05 stand-ins=0.04 border-mirror=0.03 presence=0.03] "
+            "sent[11:626/52 26:46/40 10:400/30 14:400/6 33:29/4] link[out=0 in=0 direct=0 refused=0] "
+            "signin[sent=51 ok=45 told=6 retried=6 gaveUp=0 openFailed=0 waitedMs=7256 afterMs=1200-1200 codes=PLATFORM_BUSY:6]")
+# A jar before the sign-in counters: fewer groups.
+OLD = "[03:10:00] [Server thread/INFO]: Crowded Kingdoms meter: tps=19.8 msptAvg=21.0 msptP95=44.1 msptMax=80.2 players=31 links=8 heapMB=1900 parts[relay=3.10 presence=1.20]"
+
+
+def meter(tps=20.0, p95=10.0, players=30, fleet=None, feat=None, extra=""):
+    """A meter line as the mod writes it: the groups of 2026-11-25, then fleet[...] (the fleet branch) and feat[...],
+    feat2[...], feat3[...] (the feature meter's; `feat` here is a list of up to three dicts, or one dict)."""
+    line = (f"[12:00:00] [Server thread/INFO]: Crowded Kingdoms meter: tps={tps} msptAvg={p95 / 2:.1f} msptP95={p95} msptMax={p95 * 2:.1f} players={players} links=4 heapMB=900 "
+            "parts[game=2.95 relay=0.50 block-mirror=0.20 seam-wait=0.11 seam-work=0.07 mirror-in=0.05 players-in=0.03 crossings=0.01] sent[11:10/2] "
+            "link[out=0 in=0 direct=0 refused=0] signin[sent=10 ok=10 told=0 retried=0 gaveUp=0 openFailed=0 waitedMs=0 afterMs=0-0 codes=-]")
+    if fleet is not None:
+        line += " fleet[" + " ".join(f"{k}={v}" for k, v in fleet.items()) + "]"
+    for name, group in zip(("feat", "feat2", "feat3"), [feat] if isinstance(feat, dict) else feat or []):
+        line += f" {name}[" + " ".join(f"{k}={v}" for k, v in group.items()) + "]"
+    return line + extra
+
+
+# The fleet group as the mod's fleet branch writes it: counts since the server started, `carried` players now.
+FLEET = {"carried": 30, "carries": 100, "carryOk": 99, "carryFailed": 1, "released": 70, "moved": 0, "refreshes": 2, "carryMsP50": 3, "carryMsP99": 20,
+         "tableFull": 0, "notPresent": 0, "recarried": 0, "tokenRefreshes": 4, "hubCalls": 57, "apiCalls": 4, "gqlCalls": 8}
+# The feature meter's three groups (a few of its keys): each number is of one ten-second line. ...Us and ...Ms are
+# times, ...MaxUs the longest single one, ...Now what is there as the line is written.
+FEAT = [{"blockChanges": 40, "mirEdit": 12, "mirBytes": 3000, "mirrorUs": 1500, "fluidOver": 2},
+        {"seamWaits": 5, "seamWaitUs": 800, "seamWaitMaxUs": 400, "seamPeersNow": 2, "mobOut": 1, "itemOut": 0},
+        {"boxPass": 7, "boxMs": 14, "entitiesNow": 120}]
+
+
+def feat(**changed):
+    """FEAT with some keys set otherwise."""
+    return [{key: changed.get(key, value) for key, value in group.items()} for group in FEAT]
+
+
+CHECKS = {"n": 0}
+
+
+def check(condition, what):
+    CHECKS["n"] += 1
+    if not condition:
+        raise AssertionError(what)
+
+
+def equal(got, want, what):
+    CHECKS["n"] += 1
+    if got != want:
+        raise AssertionError(f"{what}: got {got!r}, wanted {want!r}")
+
+
+@contextlib.contextmanager
+def quiet():
+    """What the tools print, kept instead of shown: (stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        yield out, err
+
+
+def exits(function, *args):
+    """The exit code (or message) a SystemExit carried, or None when the call returned."""
+    try:
+        with quiet():
+            function(*args)
+    except SystemExit as e:
+        return e.code if e.code is not None else 0
+    return None
+
+
+# ----- stand-ins -----
+
+class Bots:
+    """Answers like the load client's control port: one reply line a command line. `stats` counts up a little each
+    time it is asked; an `activity` this client does not know is answered `err unknown` when asked to (old)."""
+
+    def __init__(self, old=False, play=100, drop_after=None, turn_away=()):
+        self.lines, self.old, self.play, self.asked, self.drop_after = [], old, play, 0, drop_after
+        self.turn_away, self.closed = set(turn_away), ["Load1:stopped"]
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                for raw in self.rfile:
+                    line = raw.decode().strip()
+                    if not line:
+                        continue
+                    self.wfile.write((outer.answer(line) + "\n").encode())
+                    self.wfile.flush()
+
+        class Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def answer(self, line):
+        with self.lock:
+            self.lines.append(line)
+            if line == "stats":
+                self.asked += 1
+                n = self.asked
+                play = self.play if self.drop_after is None or n <= self.drop_after else self.play - 5
+                return (f"ok total={self.play} connecting={self.play - play} login=0 config=0 play={play} placed={play} closed=0 transfers=0 rejoins={0 if play == self.play else 5} "
+                        f"deaths=0 respawns=0 crossings={n * 50} tick_ms_max={3 + n % 2} act_blocks_sent={n * 12} act_blocks_ok={n * 10} act_blocks_refused={n * 2} "
+                        f"act_skipped_no_item={n}")
+            if self.old and line.split()[0].startswith("activity"):
+                return "err unknown"
+            if line == "list closed":
+                return "ok " + ",".join(self.closed) if self.closed else "ok"
+            if line.startswith("add ") and line.split()[1] in self.turn_away:
+                self.closed.append(line.split()[1] + ":connection closed")
+            return "ok"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ScriptServer:
+    """Plays a step file the way the mod's server script does: remembers how many lines it has read, reads the ones
+    past that count into its list of steps to play, drops the ones not yet played when it reads `abort`, and logs
+    each step as it plays it. A step named boom fails, bogus is not known, ?never is a wait that runs out. With
+    from_top it has just started and reads the file from its first line; with delay it reads for the first time
+    that many seconds from now (a server busy with something else)."""
+
+    def __init__(self, folder, from_top=False, delay=0.0):
+        self.folder = Path(folder)
+        self.steps, self.log = self.folder / "steps.txt", self.folder / "server.log"
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.steps.touch()
+        self.log.touch()
+        self.count = 0 if from_top else self.steps.read_bytes().count(b"\n")
+        self.played, self.stop, self.delay = [], False, delay
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+
+    def say(self, text):
+        with open(self.log, "a") as file:
+            file.write(f"[12:00:00] [Server thread/INFO]: {text}\n")
+
+    def loop(self):
+        time.sleep(self.delay)
+        while not self.stop:
+            lines = self.steps.read_text().split("\n")[:-1]
+            queue = []
+            for line in lines[self.count:]:
+                line = line.strip()
+                if line == "abort":
+                    self.say(f"Server script: aborted, {len(queue)} steps dropped")
+                    queue = []
+                elif line:
+                    queue.append(line)
+            self.count = len(lines)
+            for line in queue:
+                self.played.append(line)
+                if line.startswith("?never"):
+                    self.say(f"Server script: {line} not met after 60 s")
+                elif line.startswith("bogus"):
+                    self.say(f"Server script: unknown step {line}")
+                else:
+                    self.say(f"Server script: {line}")
+                    if line.startswith("boom"):
+                        self.say(f"Server script: {line} failed")
+            time.sleep(0.05)
+
+    def close(self):
+        self.stop = True
+        self.thread.join(2)
+
+
+def local_mesh(tmp, cols=2, rows=1, logs=None, origin_x=113, origin_z=-66):
+    """A local mesh's run folder as `plan` writes it, with a log and a step file for each server."""
+    run = Path(tmp) / "run"
+    with quiet():
+        mesh.main(["plan", "--run", str(run), "--cols", str(cols), "--rows", str(rows), "--cell", "12", "--origin-chunk-x", str(origin_x),
+                   "--origin-chunk-z", str(origin_z), "--local-port", "25598"])
+    grid = mesh.load(run)
+    for server in grid["servers"]:
+        folder = run / "local" / server["id"]
+        folder.mkdir(parents=True)
+        (folder / "steps.txt").write_text("")
+        (folder / "server.log").write_text((logs or {}).get(server["id"], meter()) + "\n")
+    (run / "settings.json").write_text(json.dumps({"fake": True, "botPrefix": "Load", "bots": 100, "flyAtY": 210, "ground": False}))
+    return run, grid
+
+
+def fake_jar(path, fleet_config=False, fake_fleet=False, load_fields=("names", "flyAtY")):
+    """A zip with the class names and words jar_support looks for; nothing in it runs."""
+    base = "com/crowdedkingdoms/minecraft/server/"
+    with zipfile.ZipFile(path, "w") as jar:
+        jar.writestr(base + "config/ServerConfig$Cluster.class", b"\xca\xfe sessionAtHome " + (b"fleetSession" if fleet_config else b""))
+        jar.writestr(base + "config/ServerConfig$LoadAccounts.class", b"\xca\xfe " + " ".join(load_fields).encode())
+        jar.writestr(base + "ck/FakeTransport.class", b"\xca\xfe sessions " + (b"openFleetSession" if fake_fleet else b""))
+    return path
+
+
+# ----- mesh.py -----
+
+def test_meter():
+    row = mesh.parse_meter(RECORDED)
+    equal((row["tps"], row["avg"], row["p95"], row["max"], row["players"], row["links"], row["heap"]), (20.0, 1.9, 2.8, 5.7, 9, 2, 663), "the head of a recorded line")
+    equal(row["groups"]["parts"]["cluster-link"], 0.10, "a part's time")
+    equal(row["groups"]["link"], {"out": 0, "in": 0, "direct": 0, "refused": 0}, "the link group")
+    equal(row["groups"]["signin"]["sent"], 51, "sign-ins sent")
+    check("afterMs" not in row["groups"]["signin"] and "codes" not in row["groups"]["signin"], "a range and a list are not numbers")
+    check(row["text"]["signin"].endswith("codes=PLATFORM_BUSY:6"), "the group's text is kept as it was")
+    equal(mesh.sign_ins([mesh.server_row({"id": "a"}, RECORDED)]),
+          "sent=51 ok=45 told=6 retried=6 gaveUp=0 openFailed=0 waitedMs=7256 afterMs=1200-1200 codes=PLATFORM_BUSY:6", "the sign-in sum of 2026-11-25")
+    old = mesh.parse_meter(OLD)
+    equal((old["tps"], old["groups"].get("fleet"), sorted(old["groups"])), (19.8, None, ["parts"]), "an old jar's line has only what it has")
+    new = mesh.parse_meter(meter(fleet=FLEET, feat=FEAT, extra=" later[a=1 b=2.5 c=x-y]"))
+    equal(new["groups"]["fleet"], FLEET, "fleet[...]")
+    equal((new["groups"]["feat"], new["groups"]["feat2"], new["groups"]["feat3"]), tuple(FEAT), "feat[...], feat2[...], feat3[...]")
+    equal(new["groups"]["later"], {"a": 1, "b": 2.5}, "a group nobody has named yet")
+    check(mesh.parse_meter("Crowded Kingdoms meter: nothing") is None, "not a meter line")
+    row = mesh.server_row({"id": "s0000"}, "\n".join([meter(tps=18.0), "Can't keep up!", meter(tps=19.9, fleet=FLEET)]))
+    equal((row["tps"], row["behind"], row["groups"]["fleet"]["carries"], row["parts"][:9]), (19.9, 1, 100, "game=2.95"), "the last line wins, the columns stay")
+    equal([mesh.kind("fleet", key) for key in ("carried", "carries", "carryMsP99", "apiCalls")], ["now", "count", "most", "count"], "the fleet group's keys: since the server started")
+    equal([mesh.kind("feat2", key) for key in ("seamWaits", "seamWaitUs", "seamWaitMaxUs", "seamPeersNow")], ["tally", "tally", "most", "now"], "the feature meter's: of one line each")
+    equal(mesh.kind("signin", "sent"), "count", "sign-ins count since the server started")
+    lines = mesh.meter_lines("\n".join([meter(tps=20.0, p95=10, feat=feat(seamWaits=5, seamWaitMaxUs=400, entitiesNow=120)), "something else",
+                                         meter(tps=19.2, p95=61, feat=feat(seamWaits=7, seamWaitMaxUs=900, entitiesNow=130)),
+                                         meter(tps=20.0, p95=12, feat=feat(seamWaits=1, seamWaitMaxUs=100, entitiesNow=125))]))
+    together = mesh.fold(lines)
+    equal((together["lines"], together["tpsMin"], together["p95Max"]), (3, 19.2, 61.0), "three lines together: the lowest pace and the longest p95 of any")
+    equal((together["groups"]["feat2"]["seamWaits"], together["groups"]["feat2"]["seamWaitUs"], together["groups"]["feat2"]["seamWaitMaxUs"],
+           together["groups"]["feat3"]["entitiesNow"], together["groups"]["feat"]["mirBytes"]), (13, 2400, 900, 125, 9000),
+          "a count and a time are added up, a longest is the longest, a now is the last")
+    check("fleet" not in mesh.fold(mesh.meter_lines(meter(fleet=FLEET)))["groups"], "a group that counts since the server started is not added up over lines")
+
+
+def test_summary():
+    rows = [mesh.server_row({"id": "a"}, meter(tps=20.0, p95=10, fleet=dict(FLEET, carryMsP99=20), feat=feat(seamWaits=5))),
+            mesh.server_row({"id": "b"}, "\n".join([meter(tps=19.9, p95=20, fleet=FLEET, feat=feat(seamWaits=50, seamWaitMaxUs=7000)),
+                                                    meter(tps=19.4, p95=55, fleet=dict(FLEET, carryMsP99=85, carryFailed=4), feat=feat(seamWaits=40))])),
+            mesh.server_row({"id": "c"}, meter(tps=20.0, p95=12, fleet=dict(FLEET, carryMsP99=30))),
+            mesh.server_row({"id": "d"}, "")]
+    s = mesh.summarize(rows)
+    equal((s["servers"], s["reporting"], s["players"], s["tpsMin"], s["tpsMinServer"], s["under19_5"], s["over50"]), (4, 3, 90, 19.4, "b", 1, 1), "the old sums")
+    equal(s["fleet"]["carried"]["now"], 90, "carried, added up: it is players now")
+    equal((s["fleet"]["carryFailed"]["sum"], s["fleet"]["carryFailed"]["worstServer"]), (6, "b"), "carryFailed and where")
+    equal((s["fleet"]["carryMsP99"]["median"], s["fleet"]["carryMsP99"]["worst"], s["fleet"]["carryMsP99"]["worstServer"]), (30, 85, "b"), "a percentile: median and worst over servers")
+    equal((s["feat"]["seamWaits"]["sum"], s["feat"]["seamWaits"]["worst"], s["feat"]["seamWaits"]["worstServer"]), (95, 90, "b"), "a feature's count: every line of every server, and the worst server")
+    equal((s["feat"]["seamWaitMaxUs"]["worst"], s["feat"]["seamWaitMaxUs"]["worstServer"], s["feat"]["entitiesNow"]["now"]), (7000, "b", 240), "a longest, and what is there now")
+    check("feat2" not in s and "boxPass" in s["feat"] and "mirEdit" in s["feat"], "feat, feat2 and feat3 are one list of keys")
+    equal((s["meterLines"], s["tpsMinAnyLine"], s["p95WorstAnyLine"]), (2, 19.4, 55.0), "every line since the reading before")
+    check("carried=90 carries=300" in mesh.totals_line(s["fleet"]) and "carryMsP99 median 30 worst 85 (b)" in mesh.totals_line(s["fleet"]), "the fleet line of the summary")
+    line = mesh.features_line(s["feat"])
+    check("seamWaits=95(b:90)" in line and "mirrorUs=4.5ms(b:3)" in line and "seamWaitMaxUs=7000(b)" in line and "entitiesNow=240" in line and "itemOut" not in line,
+          f"the features line: what moved, times in ms, a longest with its server: {line}")
+    check(line.index("mirBytes") < line.index("seamWaits"), "the largest first")
+    equal(mesh.summarize([mesh.server_row({"id": "a"}, OLD)]).get("fleet"), None, "no fleet line for a jar without one")
+
+
+def test_show():
+    equal([mesh.show(v) for v in (1234567, 20.0, 19.45, 0.1, 3)], ["1234567", "20", "19.45", "0.1", "3"], "numbers are written in full")
+    equal([mesh.show(v, True) for v in (1234567, 2500.5)], ["1,234,567", "2,500.5"], "and with thousands in a table")
+    big = mesh.sum_stats(["ok crossings=1234567 play=3000", "ok crossings=7654321 play=12"])
+    equal("crossings=" + mesh.show(big["crossings"]), "crossings=8888888", "a sum in the millions is not rounded")
+
+
+def test_stats():
+    replies = ["ok total=10 play=9 tick_ms_max=4 act_blocks_sent=12 act_blocks_ok=10 act_blocks_refused=2 act_skipped_no_item=1 crossings=7",
+               "ok total=10 play=10 tick_ms_max=9 act_blocks_sent=8 act_blocks_ok=8 act_blocks_refused=0 act_skipped_no_item=0 act_new_thing=3 crossings=5", "no reply"]
+    equal(mesh.sum_stats(replies), {"total": 20, "play": 19, "tick_ms_max": 9, "act_blocks_sent": 20, "act_blocks_ok": 18, "act_blocks_refused": 2,
+                                    "act_skipped_no_item": 1, "crossings": 12, "act_new_thing": 3}, "every numeric key is added up, _max keeps the most")
+
+
+def test_payload():
+    with tempfile.TemporaryDirectory() as tmp:
+        run, _ = local_mesh(tmp)
+        tmp = Path(tmp)
+        (tmp / "api.jar").write_bytes(b"api")
+        (tmp / "launch.jar").write_bytes(b"launch")
+        old = fake_jar(tmp / "old.jar")
+        fleet = fake_jar(tmp / "fleet.jar", fleet_config=True, load_fields=("names", "flyAtY", "ground", "invulnerable", "kit"))
+        both = fake_jar(tmp / "both.jar", fleet_config=True, fake_fleet=True, load_fields=("names", "flyAtY", "ground", "invulnerable", "kit"))
+        (tmp / "kit.json").write_text(json.dumps({"minecraft:cobblestone": 64, "minecraft:water_bucket": 1}))
+        base = ["payload", "--run", str(run), "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"), "--bots", "5", "--fake"]
+
+        def config():
+            return json.loads((run / "payload" / "config" / "crowdedkingdoms-server.json").read_text())
+
+        equal(exits(mesh.main, base + ["--mod-jar", str(old)]), None, "the default payload")
+        equal(config()["cluster"], {"spawnWhereJoined": True, "presenceBlocks": 32, "redstone": True, "blockMirror": True, "relay": True, "sessionAtHome": True},
+              "home is the default, and writes what it wrote before fleet sessions")
+        equal(config()["loadAccounts"], {"names": "Load[0-9]+", "flyAtY": 210}, "load accounts as before")
+        equal(mesh.run_record(run)["sessionMode"], "home", "run.json names the mode")
+        equal(exits(mesh.main, base + ["--mod-jar", str(old), "--session-everywhere"]), None, "--session-everywhere still works")
+        equal((config()["cluster"]["sessionAtHome"], "fleetSession" in config()["cluster"], mesh.run_record(run)["sessionMode"]), (False, False, "everywhere"), "everywhere")
+        equal(exits(mesh.main, base + ["--mod-jar", str(old), "--session-mode", "everywhere"]), None, "--session-mode everywhere")
+        check(isinstance(exits(mesh.main, base + ["--mod-jar", str(old), "--session-everywhere", "--session-mode", "fleet"]), str), "the alias and another mode are refused")
+        check("no cluster.fleetSession" in str(exits(mesh.main, base + ["--mod-jar", str(old), "--session-mode", "fleet"])), "fleet on a jar without the switch is refused")
+        check("in-memory CK" in str(exits(mesh.main, base + ["--mod-jar", str(fleet), "--session-mode", "fleet"])), "fleet with --fake is refused when the fake has no fleet")
+        equal(exits(mesh.main, base + ["--mod-jar", str(fleet), "--session-mode", "fleet", "--force-session-mode"]), None, "and taken when forced")
+        equal(mesh.run_record(run)["modJar"]["forced"], True, "run.json says it was forced")
+        equal(exits(mesh.main, base + ["--mod-jar", str(both), "--session-mode", "fleet", "--label", "fleet 2x1", "--ground", "--vulnerable", "--kit", str(tmp / "kit.json"),
+                                       "--load-accounts-json", '{"topUpSeconds": 30, "invulnerable": null}']), None, "fleet with --fake on a jar whose fake has fleet sessions")
+        equal((config()["cluster"]["fleetSession"], config()["cluster"]["sessionAtHome"]), (True, False), "fleet: fleetSession on, sessionAtHome off")
+        equal(config()["loadAccounts"], {"names": "Load[0-9]+", "ground": True, "kit": {"minecraft:cobblestone": 64, "minecraft:water_bucket": 1}, "topUpSeconds": 30},
+              "ground has no flyAtY; the kit; the passthrough is laid over last and null leaves a key out")
+        record = mesh.run_record(run)
+        equal((record["label"], record["sessionMode"], record["modJar"]["sha256"], record["modJar"]["fakeFleetSession"]),
+              ("fleet 2x1", "fleet", mesh.sha256_file(both), True), "run.json: the label, the mode, the jar's sha256")
+        check("CROWDY" not in json.dumps({k: v for k, v in record.items()}) and "secret" not in json.dumps(record).lower(), "no secret in run.json")
+        equal(len((run / "runs.jsonl").read_text().splitlines()), 5, "every payload made is a line of runs.jsonl")
+        check("loadAccountsClass" not in json.dumps(record), "what was read of the jar's classes is not written into run.json")
+        settings = json.loads((run / "settings.json").read_text())
+        equal((settings["sessionMode"], settings["ground"], settings["flyAtY"]), ("fleet", True, 0), "settings.json")
+        with quiet() as (_, err):
+            mesh.main(base + ["--mod-jar", str(old), "--ground"])
+        check("has no ground" in err.getvalue(), "a jar whose loadAccounts has no `ground` is said so")
+        (tmp / "big-kit.json").write_text(json.dumps({f"minecraft:item_{i}": 1 for i in range(10)}))
+        check("at most nine" in str(exits(mesh.main, base + ["--mod-jar", str(both), "--kit", str(tmp / "big-kit.json")])), "a kit of ten items is refused: the hotbar has nine slots")
+        with quiet() as (_, err):
+            mesh.main(base + ["--mod-jar", str(both), "--ground", "--load-accounts-json", '{"kitRefillSeconds": 30, "buildBox": {"above": 16, "below": 8, "insideGrid": true}}'])
+        check("has no buildBox, kitRefillSeconds" in err.getvalue(), "a key the jar's loadAccounts does not have is named, whatever the key")
+        equal(config()["loadAccounts"]["buildBox"], {"above": 16, "below": 8, "insideGrid": True}, "and is written all the same")
+        # --cluster-json: one feature off to see what it costs; null leaves a key out; run.json keeps what was written.
+        equal(exits(mesh.main, base + ["--mod-jar", str(old), "--cluster-json", '{"redstone": false, "presenceBlocks": 8, "relay": null}']), None, "--cluster-json is taken")
+        equal(config()["cluster"], {"spawnWhereJoined": True, "presenceBlocks": 8, "redstone": False, "blockMirror": True, "sessionAtHome": True},
+              "the cluster's switches with the object laid over them last")
+        equal(mesh.run_record(run)["cluster"]["redstone"], False, "and run.json says what the servers were given")
+        (tmp / "list.json").write_text("[1]")
+        check("one JSON object" in str(exits(mesh.main, base + ["--mod-jar", str(old), "--cluster-json", str(tmp / "list.json")])), "--cluster-json that is not an object is refused")
+        (tmp / "bad-kit.json").write_text(json.dumps({"minecraft:cobblestone": "many"}))
+        check("a kit is one object" in str(exits(mesh.main, base + ["--mod-jar", str(both), "--kit", str(tmp / "bad-kit.json")])), "a kit that is not item id to count is refused")
+
+
+def test_hosts():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "run"
+        (tmp / "game.json").write_text(json.dumps({"vms": [{"name": f"g-{i}", "ip": f"192.0.2.{i}", "tailnetIp": f"100.64.0.{i}"} for i in (1, 2)] + [{"name": "g-3"}]}))
+        (tmp / "lg.json").write_text(json.dumps({"vms": [{"name": "lg-1", "ip": "192.0.2.9", "tailnetIp": "100.64.0.9"}]}))
+        with quiet() as (out, _):
+            mesh.main(["hosts", "--run", str(run), "--game-state", str(tmp / "game.json"), "--loadgen-state", str(tmp / "lg.json")])
+        equal((run / "hosts.txt").read_text().split(), ["g-1", "192.0.2.1", "100.64.0.1", "g-2", "192.0.2.2", "100.64.0.2"], "hosts.txt: the game machines that have addresses")
+        check("g-3 has no address yet" in out.getvalue(), "a machine with no address is left out and named")
+        with quiet():
+            mesh.main(["hosts", "--run", str(run), "--game-state", str(tmp / "game.json"), "--loadgen-state", str(tmp / "lg.json"), "--default-on-generator"])
+        equal([line.split()[0] for line in (run / "hosts.txt").read_text().splitlines()], ["lg-1", "g-1", "g-2"], "--default-on-generator: the first generator is the first host")
+        equal(json.loads((run / "allow.json").read_text()), ["192.0.2.1", "192.0.2.2", "192.0.2.9"], "and every machine of the run may reach the ports")
+        with quiet():
+            mesh.main(["plan", "--run", str(run), "--cols", "2", "--rows", "1", "--hosts", str(run / "hosts.txt")])
+        grid = mesh.load(run)
+        equal([(s["id"], s["vm"]) for s in grid["servers"]], [("out", "lg-1"), ("s0000", "g-1"), ("s0001", "g-2")], "the default is planned on the generator, the grid on the game machines")
+        check("needs --loadgen-state" in str(exits(mesh.main, ["hosts", "--run", str(tmp / "other"), "--game-state", str(tmp / "game.json"), "--default-on-generator"])),
+              "--default-on-generator without a generator is refused")
+        # Several load clients on one generator, each on a control port of its own.
+        with quiet():
+            mesh.main(["hosts", "--run", str(run), "--game-state", str(tmp / "game.json"), "--loadgen-state", str(tmp / "lg.json"), "--default-on-generator", "--clients", "2"])
+        equal((run / "generators.txt").read_text().splitlines(), [f"lg-1-c0 192.0.2.9 100.64.0.9:{mesh.CONTROL_PORT}", f"lg-1-c1 192.0.2.9 100.64.0.9:{mesh.CONTROL_PORT + 1}"],
+              "--clients 2: two rows a generator, each with its control port")
+        equal((run / "hosts.txt").read_text().splitlines()[0], "lg-1 192.0.2.9 100.64.0.9", "the default's row is still the machine's")
+        grid["local"] = False
+        gens = mesh.generators(run, grid)
+        equal([(g["id"], g["ssh"], g["port"], g["unit"], g["journal"]) for g in gens],
+              [("lg-1-c0", "100.64.0.9", mesh.CONTROL_PORT, f"ck-mc-load-{mesh.CONTROL_PORT}", f"bots-{mesh.CONTROL_PORT}.journal"),
+               ("lg-1-c1", "100.64.0.9", mesh.CONTROL_PORT + 1, f"ck-mc-load-{mesh.CONTROL_PORT + 1}", f"bots-{mesh.CONTROL_PORT + 1}.journal")],
+              "a client's control port, service and journal come from its row")
+        (run / "generators.txt").write_text("lg-1 192.0.2.9 100.64.0.9\n")
+        equal([(g["port"], g["unit"], g["journal"]) for g in mesh.generators(run, grid)], [(mesh.CONTROL_PORT, "ck-mc-load", "bots.journal")], "a row with no port is as before")
+
+
+def test_bots():
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp)
+        bots = Bots()
+        mesh.CONTROL_PORT, kept = bots.port, mesh.CONTROL_PORT
+        try:
+            with quiet() as (out, _):
+                mesh.main(["bots", "--run", str(run), "--count", "4", "--wave", "4", "--wave-seconds", "0", "--roam", "--check-seconds", "0"])
+            check("altitude 210" in bots.lines and "altitude 210" in out.getvalue(), "flying bots are told the payload's height")
+            adds = [line for line in bots.lines if line.startswith("add ")]
+            equal((len(adds), adds[0].split()[4:7]), (4, ["wander", "4.0", "0"]), "four wander bots, clearance 0")
+            bots.lines.clear()
+            with quiet():
+                mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "5", "--wave-seconds", "0", "--check-seconds", "0", "--ground", "--activity", "blocks=3,fluids=1", "--activity-rate", "6",
+                           "--activity-points", "redstone=2001,70,-900;2003,70,-900"])
+            order = [line for line in bots.lines if not line.startswith("add ") and line != "list closed"]
+            equal(order, ["grid 1808 -1056 192 2 1", "altitude off", "activity-points redstone 2001,70,-900;2003,70,-900", "activity-rate 6", "activity blocks=3,fluids=1"],
+                  "ground bots: no altitude; then the places, the rate and the mix, after the adds")
+            check(bots.lines.index("activity blocks=3,fluids=1") > max(i for i, line in enumerate(bots.lines) if line.startswith("add ")), "the activity is set once the bots are added")
+            check("no --clearance" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--ground", "--clearance", "8"])), "--ground with a clearance is refused")
+            bots.lines.clear()
+            with quiet():
+                mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "9", "--wave-seconds", "0", "--check-seconds", "0", "--ground", "--roam", "--process-box"])
+            adds = [line for line in bots.lines if line.startswith("add ")]
+            equal(([line.split()[8] for line in adds], [line for line in bots.lines if line.startswith("bounds ")]), (["-", "-"], ["bounds 1832 -1032 2167 -889"]),
+                  "--process-box: no box of a bot's own, the grid's box as the load client's bounds")
+            check(bots.lines.index("bounds 1832 -1032 2167 -889") < bots.lines.index(adds[0]), "the bounds are set before the first bot is added")
+            check("goes with --roam" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--process-box"])), "--process-box without --roam is refused")
+            bots.turn_away = {"Load7", "Load8"}
+            with quiet() as (_, err):
+                mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "7", "--wave-seconds", "0", "--check-seconds", "0"])
+            check("2 of the 3 are closed already and will not be tried again (connection closed: 2): Load7, Load8" in err.getvalue(),
+                  f"bots a server turned away at login are named: {err.getvalue()}")
+            bots.turn_away = set()
+            with quiet() as (_, err):
+                mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "7", "--wave-seconds", "0", "--check-seconds", "0"])
+            check("closed already" not in err.getvalue(), "an earlier closing of the same name is not counted again")
+            with quiet() as (out, _):
+                mesh.main(["botctl", "--run", str(run), "--sum", "stats"])
+            check("act_blocks_ok=10" in out.getvalue() and "act_skipped_no_item=1" in out.getvalue() and "play=100" in out.getvalue(), "botctl --sum stats adds the act_ keys up")
+            check("no load client named nobody" in str(exits(mesh.main, ["botctl", "--run", str(run), "--only", "nobody", "stats"])), "botctl --only with a name that is not a client's is refused")
+            bots.lines.clear()
+            with quiet() as (out, _):
+                mesh.main(["botctl", "--run", str(run), "--only", "local", "bounds", "1", "2", "3", "4"])
+            check(bots.lines == ["bounds 1 2 3 4"] and "local" in out.getvalue(), "botctl --only sends the line to the named client")
+            old = Bots(old=True)
+            mesh.CONTROL_PORT = old.port
+            equal(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--wave-seconds", "0", "--check-seconds", "0", "--activity", "blocks=1"]), 1, "a load client without activities is an error, not silence")
+            old.close()
+        finally:
+            mesh.CONTROL_PORT = kept
+            bots.close()
+
+
+def test_watch():
+    with tempfile.TemporaryDirectory() as tmp:
+        logs = {"out": meter(players=0, fleet=dict(FLEET, carried=0)),
+                "s0000": "\n".join([meter(tps=19.0, p95=70, feat=feat(seamWaits=1000)), meter(tps=19.9, p95=20, fleet=FLEET, feat=feat(seamWaits=5))]),
+                "s0001": OLD}
+        run, grid = local_mesh(tmp, logs=logs)
+        (run / "run.json").write_text(json.dumps({"label": "a label"}))
+        bots = Bots()
+        mesh.CONTROL_PORT, kept = bots.port, mesh.CONTROL_PORT
+        try:
+            out_file = Path(tmp) / "deep" / "watch.jsonl"
+            versions = Path(tmp) / "versions.sh"
+            versions.write_text("#!/bin/sh\necho 'ck-api host-1 v2.94.0 since Sun 2026-11-29 16:49:10 UTC state active load 0.42'\n")
+            versions.chmod(0o755)
+            with quiet() as (out, _):
+                mesh.main(["watch", "--run", str(run), "--all", "--out", str(out_file), "--with-bots", "--every", "0.05", "--samples", "2", "--versions-cmd", str(versions)])
+            text = out.getvalue()
+            check("id         tps    avg    p95     max plyrs links  heap  load late  parts" in text, "the columns are the ones there were")
+            check("-- 3 of 3 servers reporting; players 61;" in text, "the sums line")
+            check("-- fleet sessions since the servers started: carried=30 carries=200" in text, "the fleet line")
+            check("-- features, in the last 1 meter line(s) a server, sum(server with the most): mirBytes=3000(s0000:3000)" in text and "seamWaits=5(s0000:5)" in text,
+                  f"the features line: the first reading counts a log's last line only\n{text}")
+            check("-- bots: total=100" in text and "act_blocks_ok=" in text, "the bots line")
+            lines = [json.loads(line) for line in out_file.read_text().splitlines()]
+            equal(len(lines), 2, "--out: one object a sample")
+            one = lines[0]
+            equal((one["label"], len(one["servers"]), one["bots"]["play"], one["bots"]["generators"]), ("a label", 3, 100, 1), "a sample: label, servers, bots")
+            equal(one["servers"][1]["groups"]["fleet"]["carryMsP99"], 20, "a sample has every server's groups")
+            equal(one["summary"]["fleet"]["carries"]["sum"], 200, "and the sums")
+            equal((one["versions"]["lines"], one["versions"]["changed"], "versions" in lines[1]),
+                  (["ck-api host-1 v2.94.0 since Sun 2026-11-29 16:49:10"], False, False), "the platform's versions, in the sample they were read with")
+            check(time.strptime(one["t"], "%Y-%m-%dT%H:%M:%SZ"), "and the time")
+            with quiet() as (out, _):
+                mesh.main(["watch", "--run", str(run), "--json"])
+            rows = json.loads(out.getvalue())
+            equal((rows[1]["id"], rows[1]["tps"], rows[1]["groups"]["feat2"]["seamWaits"], rows[1]["interval"]["lines"], rows[2]["signin"], rows[2]["groups"]),
+                  ("s0000", 19.9, 5, 1, "", {"parts": {"relay": 3.1, "presence": 1.2}}), "--json: the rows there were, groups, and the interval")
+            # A sampler reads on from where it stopped: every meter line since, not only the last.
+            sampler = mesh.Sampler(run, grid)
+            first = sampler.sample()
+            log = run / "local" / "s0000" / "server.log"
+            with open(log, "a") as file:
+                file.write("\n".join([meter(tps=18.5, p95=64, fleet=dict(FLEET, carries=130), feat=feat(seamWaits=7, seamWaitMaxUs=900)),
+                                      meter(tps=20.0, p95=11, fleet=dict(FLEET, carries=150), feat=feat(seamWaits=3, seamWaitMaxUs=100))]) + "\n")
+            second = sampler.sample()
+            row = second["servers"][1]
+            equal((first["servers"][1]["interval"]["lines"], row["interval"]["lines"], row["tps"], row["groups"]["fleet"]["carries"]), (1, 2, 20.0, 150), "two lines came; the columns are the last one's")
+            equal((row["interval"]["tpsMin"], row["interval"]["p95Max"], row["interval"]["groups"]["feat2"]["seamWaits"], row["interval"]["groups"]["feat2"]["seamWaitMaxUs"]),
+                  (18.5, 64.0, 10, 900), "the dip between the readings is seen, the counts of both lines are added up")
+            equal((second["summary"]["tpsMin"], second["summary"]["tpsMinAnyLine"], second["summary"]["feat"]["seamWaits"]["sum"]), (19.8, 18.5, 10), "and the sums say so")
+            third = sampler.sample()
+            equal((third["servers"][1]["tps"], third["servers"][1]["interval"]["lines"], third["summary"].get("feat", {}).get("seamWaits", {}).get("sum", 0)), (20.0, 0, 0),
+                  "no new line: the last one stands, and nothing is counted twice")
+            sampler.heard["s0000"] -= mesh.SILENT_AFTER + 1
+            equal(sampler.sample()["servers"][1]["tps"], None, "a server with no meter line for too long is not reporting")
+            log.write_text(meter(tps=20.0, p95=9) + "\n")
+            equal(sampler.sample()["servers"][1]["tps"], 20.0, "a log that started again (a fresh server) is read from its end")
+        finally:
+            mesh.CONTROL_PORT = kept
+            bots.close()
+
+
+def test_down():
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp)
+        # Two "servers": one goes when told, one takes no notice of being told.
+        polite = subprocess.Popen(["sleep", "60"])
+        deaf = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"])
+        time.sleep(0.5)
+        (run / "local" / "s0000" / "pid").write_text(str(polite.pid))
+        (run / "local" / "s0001" / "pid").write_text(str(deaf.pid))
+        (run / "local" / "out" / "pid").write_text("not a pid")
+        try:
+            threading.Thread(target=polite.wait, daemon=True).start()
+            threading.Thread(target=deaf.wait, daemon=True).start()
+            check("still running: s0000" in str(exits(mesh.main, ["up", "--run", str(run)])), "up does not start a server beside one that is running")
+            with quiet() as (out, _):
+                code = exits(mesh.main, ["down", "--run", str(run), "--wait", "2"])
+            equal(code, 1, "a server that did not stop is an error")
+            check(not (run / "local" / "s0000" / "pid").exists() and not mesh.pid_alive(polite.pid), "the one that stopped: gone, its pid file with it")
+            check((run / "local" / "s0001" / "pid").exists() and mesh.pid_alive(deaf.pid), "the one still running keeps its pid file")
+            check(not (run / "local" / "out" / "pid").exists(), "a pid file that names nothing is cleared")
+            equal(exits(mesh.main, ["down", "--run", str(run), "--wait", "1", "--kill"]), None, "--kill ends it")
+            check(not (run / "local" / "s0001" / "pid").exists() and not mesh.pid_alive(deaf.pid), "and then its pid file goes")
+        finally:
+            for process in (polite, deaf):
+                if process.poll() is None:
+                    process.kill()
+
+
+# A stage in the shape of the mod's tools/mesh-stages: what it says of itself first, then its steps, written for the
+# line at x = 2000 and the box every stage there uses (z -224 to -209).
+STAGE_WEST = """# stage: levers
+# box: 1984,60,-224 2015,80,-209
+# points: 1996,70,-222;2003,70,-220
+# A lever west of the line, dust over it to a lamp; a lever east of it the other way.
+console forceload add 1984 -224 2015 -209
+?seam
+console fill 1984 69 -224 1999 69 -209 minecraft:smooth_stone
+console fill 1984 70 -224 1999 80 -209 minecraft:air
+wait 2
+console fill 1997 70 -222 1999 70 -222 minecraft:redstone_wire
+console setblock 1996 70 -222 minecraft:lever[face=floor,facing=east,powered=false]
+console setblock 1996 70 -220 minecraft:redstone_lamp
+console summon minecraft:cow 1996.5 70 -218.5 {Tags:["ckstage_levers"]}
+console kill @e[type=minecraft:item,x=2000,y=70,z=-216,distance=..24]
+?near minecraft:cow 1998 -216 1
+?state 2003 70 -222 minecraft:redstone_lamp
+note done
+"""
+STAGE_EAST = """# stage: levers
+# box: 1984,60,-224 2015,80,-209
+# points: 1996,70,-222;2003,70,-220
+console forceload add 1984 -224 2015 -209
+console fill 2000 69 -224 2015 69 -209 minecraft:smooth_stone
+console fill 2000 70 -222 2002 70 -222 minecraft:redstone_wire
+console setblock 2003 70 -222 minecraft:redstone_lamp
+console setblock 2003 70 -220 minecraft:lever[face=floor,facing=east,powered=false]
+note done
+"""
+STAGE_REMOVE_WEST = """# stage: levers (removal)
+# box: 1984,60,-224 2015,80,-209
+console fill 1984 70 -224 1999 80 -209 minecraft:air
+console kill @e[type=minecraft:item,x=2000,y=70,z=-216,distance=..24]
+console forceload remove 1984 -224 2015 -209
+note done
+"""
+# A stage that says nothing of itself: its room and its levers are read from its steps.
+PLAIN_WEST = """console forceload add 1984 -112 2015 -97
+console fill 1984 69 -112 1999 69 -97 minecraft:smooth_stone
+console setblock 1996 70 -100 minecraft:lever[face=floor,facing=east,powered=false]
+console fill 1997 70 -100 1999 70 -100 minecraft:redstone_wire
+console setblock 1990 70 -104 minecraft:stone_button[face=floor]
+"""
+PLAIN_EAST = """console fill 2000 70 -100 2004 70 -100 minecraft:redstone_wire
+console setblock 2005 70 -100 minecraft:redstone_lamp
+console setblock 2002 70 -106 minecraft:water
+"""
+
+
+def test_remote_stop():
+    """A remote server is stopped by the console's `stop` first, and by systemd only after a wait."""
+    text = mesh.remote_stop(45)
+    check(text.index("console stop") < text.index("seq 1 45") < text.index("sudo systemctl stop mc-mesh"), "the console's stop, the wait, then systemd's stop")
+    check(f">> {mesh.REMOTE_DIR}/steps.txt" in text, "the stop goes through the step file the server reads")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "run"
+        (tmp / "hosts.txt").write_text("a 192.0.2.1 100.64.0.1\nb 192.0.2.2 100.64.0.2\n")
+        with quiet():
+            mesh.main(["plan", "--run", str(run), "--cols", "1", "--rows", "1", "--hosts", str(tmp / "hosts.txt")])
+        sent, kept = [], mesh.ssh
+
+        def far(server, command, timeout=120, input=None):
+            sent.append((server["id"], command, timeout))
+            return ("still running after 30 s of the console's stop; ended by systemd\n" if server["id"] == "out" else "") + "stopped\n"
+
+        mesh.ssh = far
+        try:
+            with quiet() as (out, _):
+                mesh.main(["down", "--run", str(run), "--wait", "30"])
+        finally:
+            mesh.ssh = kept
+        equal(sorted(name for name, _, _ in sent), ["out", "s0000"], "down reaches every server")
+        check(all("console stop" in command and command.rstrip().endswith("echo stopped") and timeout >= 90 for _, command, timeout in sent),
+              "each is sent the console's stop and waited for")
+        check("down: 2 of 2 stopped" in out.getvalue() and "out: still running after 30 s" in out.getvalue(), "and a server that had to be ended by systemd is named")
+
+
+def test_stage():
+    equal(scenario.shift("console fill 1984 69 -112 1999 69 -97 minecraft:stone", 192, 32, []), "console fill 2176 69 -80 2191 69 -65 minecraft:stone", "x y z twice")
+    equal(scenario.shift("tp Tester1 1992.5 -199", -384, 16, []), "tp Tester1 1608.5 -183", "x z with a fraction")
+    equal(scenario.shift("console kill @e[type=minecraft:item,x=2000,y=70,z=-104,distance=..20]", 192, 16, []), "console kill @e[type=minecraft:item,x=2192,y=70,z=-88,distance=..20]", "x= and z= in a selector")
+    equal(scenario.shift('console summon minecraft:cow 1996.5 70 -218.5 {Tags:["ckstage_mobpen"],PersistenceRequired:1b}', 192, -448, []),
+          'console summon minecraft:cow 2188.5 70 -666.5 {Tags:["ckstage_mobpen"],PersistenceRequired:1b}', "a summon with fractions and a tag after it")
+    equal(scenario.shift("?near minecraft:cow 1998 -216 1", 192, -448, []), "?near minecraft:cow 2190 -664 1", "x z after a word")
+    equal(scenario.shift("console forceload remove 1984 -224 2015 -209", 192, -448, []), "console forceload remove 2176 -672 2207 -657", "x z twice")
+    equal(scenario.shift_z("console setblock 1996 70 -184 minecraft:lever", 100, []), "console setblock 1996 70 -84 minecraft:lever", "shift_z moves only z")
+    unknown = []
+    scenario.shift("frobnicate 2000 70 5", 16, 16, unknown)
+    equal(unknown, ["frobnicate 2000 70 5"], "a step it cannot read is left and listed")
+    with tempfile.TemporaryDirectory() as tmp:
+        # Four columns and three rows: lines at x 2000, 2192 and 2384; rows of z -1056, -864 and -672.
+        run, grid = local_mesh(tmp, cols=4, rows=3)
+        stages = Path(tmp) / "stages"
+        stages.mkdir()
+        for name, text in (("levers.west", STAGE_WEST), ("levers.east", STAGE_EAST), ("levers.remove.west", STAGE_REMOVE_WEST),
+                           ("levers.remove.east", STAGE_REMOVE_WEST.replace("1984 70 -224 1999", "2000 70 -224 2015")),
+                           ("clock.west", STAGE_WEST.replace("stage: levers", "stage: clock").replace("# points: 1996,70,-222;2003,70,-220", "# points:")),
+                           ("clock.east", STAGE_EAST.replace("# points: 1996,70,-222;2003,70,-220", "# points:")),
+                           ("plain.west", PLAIN_WEST), ("plain.east", PLAIN_EAST)):
+            (stages / name).write_text(text)
+        equal(mesh.stage_header(stages / "levers.west"), {"box": [1984, 60, -224, 2015, 80, -209], "points": ["1996,70,-222", "2003,70,-220"]}, "what a stage says of itself")
+        equal(mesh.stage_header(stages / "clock.west")["points"], [], "a stage with nothing to use says so")
+        equal(mesh.stage_header(stages / "plain.west"), {"box": None, "points": None}, "and one that says nothing")
+        pairs = mesh.line_pairs(grid)
+        equal((len(pairs), pairs[0][0]["id"], pairs[0][1]["id"]), (9, "s0000", "s0001"), "every west|east pair")
+        equal(len({pair[0]["row"] for pair in mesh.spread_pairs(grid, 3)}), 3, "three pairs are in three rows")
+        equal(len({s["id"] for pair in mesh.spread_pairs(grid, 6) for s in pair}), 12, "six pairs share no server")
+        equal(len(mesh.spread_pairs(grid, 50)), 9, "no more pairs than there are")
+        with quiet() as (out, _):
+            mesh.main(["stage", "--run", str(run), "--stages", str(stages), "--list"])
+        check(out.getvalue().strip().endswith("clock, levers, plain"), f"--list names the stages, not their removals: {out.getvalue()}")
+        base = ["stage", "--run", str(run), "--stages", str(stages)]
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "levers", "--west", "s0101", "--east", "s0102", "--no-wait"])
+        text = out.getvalue()
+        # s0101|s0102: the line is at chunk 137, x 2192 (+192); the row is z -864..-673, its middle -768; the box's middle is -216: -544, to z -768..-753.
+        west = (run / "local" / "s0101" / "steps.txt").read_text().splitlines()
+        east = (run / "local" / "s0102" / "steps.txt").read_text().splitlines()
+        check("s0101|s0102: line at x 2192 (moved +192 x, -544 z)" in text, f"where the stage goes: {text[:200]}")
+        equal(west[0], "console forceload add 2176 -768 2207 -753", "the forceload, moved")
+        equal(west[6], "console setblock 2188 70 -766 minecraft:lever[face=floor,facing=east,powered=false]", "the lever, moved")
+        equal(west[8], 'console summon minecraft:cow 2188.5 70 -762.5 {Tags:["ckstage_levers"]}', "the summon, moved")
+        equal(west[9], "console kill @e[type=minecraft:item,x=2192,y=70,z=-760,distance=..24]", "the selector, moved")
+        check(not any(line == "note done" for line in west) and west[-1].startswith("note staged levers s"), "the stage's own last note is left out; one note says it is laid")
+        equal(east[4], "console setblock 2195 70 -764 minecraft:lever[face=floor,facing=east,powered=false]", "east's half")
+        check("s0101|s0102: activity-points redstone 2188,70,-766;2195,70,-764" in text, "the stage's own points, moved, as activity-points takes them")
+        record = json.loads((run / "stages" / "levers.json").read_text())
+        equal((record["points"], record["pairs"][0]["lineX"], record["pairs"][0]["dz"], record["pairs"][0]["z"]),
+              ({"redstone": ["2188,70,-766", "2195,70,-764"]}, 2192, -544, [-768, -753]), "the record")
+        equal(mesh.points_of(["mobs=1,2,3"], [str(run / "stages" / "levers.json")], guards=False), {"redstone": ["2188,70,-766", "2195,70,-764"], "mobs": ["1,2,3"]},
+              "the record's places, for bots and the ladder")
+        equal(record["pairs"][0]["guard"], ["2180,70,-764", "2180,70,-756", "2188,70,-764", "2188,70,-756", "2196,70,-764", "2196,70,-756", "2204,70,-764", "2204,70,-756"],
+              "and guard points over its floor, eight blocks apart, at the height it is built at")
+        equal(mesh.points_of([], [str(run / "stages" / "levers.json")])["blocks"], record["pairs"][0]["guard"], "which go to the load client under a role that clicks nothing")
+        kept = mesh.LINE_ROOM
+        mesh.LINE_ROOM = 60
+        with quiet() as (_, err):
+            crowded = mesh.points_of([], [str(run / "stages" / "levers.json")])
+        mesh.LINE_ROOM = kept
+        check(len(crowded["blocks"]) == 4 and len(crowded["fluids"]) == 4 and "redstone" in crowded and len(crowded["redstone"]) == 2,
+              f"more guard points than one control line takes go on under the next role: {crowded}")
+        equal(mesh.guard_points([1984, 60, -224, 2015, 80, -209]), ["1988,70,-220", "1988,70,-212", "1996,70,-220", "1996,70,-212", "2004,70,-220", "2004,70,-212", "2012,70,-220", "2012,70,-212"],
+              "the mod's stage box: eight guard points")
+        # A second and a third stage on the same pair go beside the first, a chunk apart, never on top of it.
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "clock", "--west", "s0101", "--east", "s0102", "--no-wait"])
+        check("(moved +192 x, -528 z)" in out.getvalue() and ": activity-points " not in out.getvalue() and "8 guard points" in out.getvalue(),
+              f"the next stage on the pair: one chunk on; it has no points to click, and its floor is guarded: {out.getvalue()[:300]}")
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "plain", "--west", "s0101", "--east", "s0102", "--no-wait", "--points", "fluids=^minecraft:(water|lava)$"])
+        text = out.getvalue()
+        check("(moved +192 x, -672 z)" in text, f"a stage that says nothing of itself is placed by the places its steps name: {text[:160]}")
+        check("activity-points redstone 2188,70,-772;2182,70,-776" in text and "activity-points fluids 2194,70,-778" in text, "its levers and buttons from its steps; another role by --points")
+        zs = sorted(json.loads(path.read_text())["pairs"][0]["z"] for path in (run / "stages").glob("*.json"))
+        check(all(a[1] < b[0] for a, b in zip(zs, zs[1:])), f"no two stages of the pair overlap: {zs}")
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "levers", "--pairs", "3", "--no-wait"])
+        equal(len(json.loads((run / "stages" / "levers.json").read_text())["pairs"]), 4, "the record keeps every pair")
+        before = len((run / "local" / "s0101" / "steps.txt").read_text().splitlines())
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "levers", "--west", "s0101", "--east", "s0102", "--remove", "--no-wait"])
+        removal = (run / "local" / "s0101" / "steps.txt").read_text().splitlines()[before:]
+        equal(removal[:3], ["console fill 2176 70 -768 2191 80 -753 minecraft:air", "console kill @e[type=minecraft:item,x=2192,y=70,z=-760,distance=..24]",
+                            "console forceload remove 2176 -768 2207 -753"], "--remove: the stage's own removal steps, at the place it was laid")
+        check(removal[-1].startswith("note unstaged levers "), "and a note that says it is gone")
+        equal(len(json.loads((run / "stages" / "levers.json").read_text())["pairs"]), 3, "a removed pair leaves the record")
+        before = len((run / "local" / "s0101" / "steps.txt").read_text().splitlines())
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "plain", "--west", "s0101", "--east", "s0102", "--remove", "--no-wait"])
+        removal = (run / "local" / "s0101" / "steps.txt").read_text().splitlines()[before:]
+        equal(removal[:-1], ["console forceload add 2176 -784 2207 -769", "console setblock 2182 70 -776 minecraft:air", "console fill 2189 70 -772 2191 70 -772 minecraft:air",
+                             "console setblock 2188 70 -772 minecraft:air", "wait 3", "console forceload remove 2176 -784 2207 -769"],
+              "a stage with no removal of its own: what is not floor is set to air, last built first, and the floor stays")
+        check("not neighbours" in str(exits(mesh.main, base + ["--stage", "levers", "--west", "s0101", "--east", "s0103", "--dry-run"])), "two servers that share no line are refused")
+        # With servers that play their step files, the stage is seen laid; a step that fails makes it an error.
+        servers = [ScriptServer(run / "local" / name) for name in ("s0201", "s0202")]
+        try:
+            equal(exits(mesh.main, base + ["--stage", "clock", "--west", "s0201", "--east", "s0202", "--seconds", "10"]), None, "laid, and seen laid")
+            (stages / "bad.west").write_text("boom 2000 70 -100\n")
+            (stages / "bad.east").write_text("console setblock 2001 70 -100 minecraft:stone\n")
+            equal(exits(mesh.main, base + ["--stage", "bad", "--west", "s0201", "--east", "s0202", "--seconds", "10"]), 1, "a stage step that failed is an error")
+        finally:
+            for server in servers:
+                server.close()
+
+
+# ----- scenario.py -----
+
+def scenario_files(tmp, west, east, name="t"):
+    tests = Path(tmp) / "tests"
+    tests.mkdir(exist_ok=True)
+    (tests / f"{name}.west").write_text(west)
+    (tests / f"{name}.east").write_text(east)
+    return tests
+
+
+def play(run, tests, *more, name="t"):
+    with quiet() as (out, _):
+        code = scenario.main(["--run", str(run), "--tests", str(tests), "--scenario", name, "--west", "s0000", "--east", "s0001", "--no-home", "--timeout", "20", *more])
+    return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+
+def test_scenario_units():
+    equal(scenario.classify("[x] Server script: ?arrived Tester1 not met after 60 s"), ("miss", "[x] Server script: ?arrived Tester1 not met after 60 s"), "a wait that ran out")
+    equal(scenario.classify("[x] Server script: tp Tester1 0 0 failed")[0], "failed", "a step that failed")
+    equal(scenario.classify("[x] Server script: unknown step frobnicate 1")[0], "failed", "a step the server does not know")
+    equal(scenario.classify("[x] Server script: console forceload add 1 2 3 4: its chunks not loaded after 60 s")[0], "failed", "a forceload that did not load")
+    equal(scenario.classify("[x] Server script: console say failed to see"), None, "a step that only speaks of failing")
+    check(scenario.logged_in("Tester1").search("[12:00:01] [Server thread/INFO]: Tester1[/127.0.0.1:62480] logged in with entity id 4865 at (2.5, 94.0, -4.5)"), "the game's login line")
+    check(not scenario.logged_in("Tester1").search("[12:00:01] [Server thread/INFO]: Tester11[/127.0.0.1:62480] logged in with entity id 1 at (0, 0, 0)"), "another player's login is not this one's")
+    steps = {"west": ["console forceload add 1 2 3 4", "note client 25599", "?on Tester1", "tp Tester1 2012 0", "note done"], "east": ["?arrived Tester1", "note done"]}
+    now, held, waiting = scenario.hold_from_client(steps, "Tester1")
+    equal((now, held, waiting), ({"west": steps["west"][:2], "east": []}, {"west": steps["west"][2:], "east": steps["east"]}, {"Tester1"}), "held from the first note client on, on both sides")
+    equal(scenario.hold_from_client({"west": ["note client 25600 Sd2 vanilla"], "east": ["a"]}, "Tester1")[2], {"Sd2"}, "the client's player, when the note names one")
+    equal(scenario.hold_from_client({"west": ["a"], "east": ["b"]}, "Tester1")[1], {"west": [], "east": []}, "nothing is held without a client")
+
+
+def test_isolate():
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp)
+        reach = scenario.Reach(run, grid)
+        west, east = grid["servers"][1], grid["servers"][2]
+        # An earlier run left steps the server has not read yet, and no newline at the end.
+        (run / "local" / "s0000" / "steps.txt").write_text("console worldborder set 100\n?arrived Tester1\ntp Tester1 2012 0")
+        servers = [ScriptServer(run / "local" / "s0000", from_top=True, delay=0.5), ScriptServer(run / "local" / "s0001")]
+        try:
+            equal(scenario.isolate_steps(reach, [west, east], seconds=5), None, "both are cleared")
+            equal((run / "local" / "s0000" / "steps.txt").read_text(), "\n" * 4, "the file is as many empty lines as it had: the count the server remembers")
+            equal((servers[0].count, servers[0].played), (4, []), "which is the server's count, and it played none of the earlier run's steps")
+            check("Server script: aborted, 3 steps dropped" in (run / "local" / "s0000" / "server.log").read_text(), "they were dropped by the abort")
+            equal((run / "local" / "s0001" / "steps.txt").read_text(), "\n\n", "an empty file too")
+            reach.append(west, "console say after\n")
+            time.sleep(0.3)
+            equal(servers[0].played, ["console say after"], "what is added afterwards is read")
+            # A server that starts again reads the file from the top: only empty lines, and what came after.
+            again = ScriptServer(run / "local" / "s0000", from_top=True)
+            time.sleep(0.3)
+            equal(again.played, ["console say after"], "a restart replays nothing of the earlier run")
+            again.close()
+        finally:
+            for server in servers:
+                server.close()
+        check("did not answer `abort`" in scenario.isolate_steps(reach, [west], seconds=1), "a server that does not read its step file is said so")
+
+
+def test_remote_commands():
+    """The commands a remote mesh is sent over Tailscale SSH, run here by bash instead of there. On Linux only: they
+    are written for the servers' Ubuntu (stat -c, wc, yes, head, tail, grep)."""
+    if not sys.platform.startswith("linux"):
+        print("     (the far side's commands are not run off Linux)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        def here(server, command, timeout=60, input=None, binary=False):
+            result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=timeout, input=input.encode() if isinstance(input, str) else input)
+            if result.returncode != 0:
+                raise RuntimeError(f"{server['id']}: {result.stderr.decode(errors='replace')[-300:]}")
+            return result.stdout if binary else result.stdout.decode(errors="replace")
+
+        kept = scenario.REMOTE_DIR, scenario.ssh
+        scenario.REMOTE_DIR, scenario.ssh = tmp, here
+        try:
+            server = {"id": "far", "ssh": "not-used"}
+            Path(tmp, "steps.txt").write_text("console say old one\n?arrived Tester1")
+            Path(tmp, "server.log").write_bytes(b"[12:00:00] an earlier line\n\xff\xfe not utf-8\n")
+            reach = scenario.Reach(tmp, {"local": False})
+            size = reach.log_size(server)
+            equal(size, Path(tmp, "server.log").stat().st_size, "the log's size")
+            played = ScriptServer(tmp, from_top=True, delay=0.5)
+            try:
+                equal(scenario.isolate_steps(reach, [server], seconds=10), None, "cleared over the far side's commands")
+                equal(Path(tmp, "steps.txt").read_text(), "\n" * 3, "as many empty lines as it had")
+                equal(played.played, [], "and nothing of the earlier run played")
+                reach.append(server, "console say now\nnote done\n")
+                equal(reach.step_lines(server), 5, "lines counted there")
+                check("note done" in (scenario.follow(reach, server, size, "note done|not met after", 10) or ""), "a line found past an offset")
+                data = reach.log_from(server, size)
+                check(isinstance(data, bytes) and b"Server script: console say now" in data and b"an earlier line" not in data, "the log from an offset, as bytes")
+                equal(reach.log_from(server, 0, 10), b"[12:00:00]", "and no more of it than asked")
+                Path(tmp, "steps.txt").write_text("a\nb\n")
+                equal(reach.blank_steps(server, 3), False, "a file that changed is not blanked")
+                equal(Path(tmp, "steps.txt").read_text(), "a\nb\n", "and is left as it was")
+            finally:
+                played.close()
+        finally:
+            scenario.REMOTE_DIR, scenario.ssh = kept
+    # `watch`'s reading of a remote server's log: from where the reading before ended, to the size it had then.
+    with tempfile.TemporaryDirectory() as tmp:
+        def here(server, command, timeout=120, input=None):
+            result = subprocess.run(["bash", "-c", command], capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, input=input)
+            if result.returncode != 0:
+                raise RuntimeError(f"{server['id']}: {result.stderr[-300:]}")
+            return result.stdout
+
+        kept = mesh.REMOTE_DIR, mesh.ssh
+        mesh.REMOTE_DIR, mesh.ssh = tmp, here
+        try:
+            log = Path(tmp, "server.log")
+            log.write_bytes(b"\xff not utf-8\n" + ("\n".join([meter(tps=19.0, feat=feat(seamWaits=1000)), meter(tps=20.0, players=7, feat=feat(seamWaits=5))]) + "\n").encode())
+            sampler = mesh.Sampler(tmp, {"local": False, "servers": [{"id": "far", "ssh": "not-used"}]})
+            row = sampler.rows()[0]
+            equal((row["tps"], row["players"], row["interval"]["lines"], row["interval"]["groups"]["feat2"]["seamWaits"], sampler.at["far"]),
+                  (20.0, 7, 1, 5, log.stat().st_size), "the first reading: the log's end, its last line counted, and where it ended kept")
+            check(re.fullmatch(r"\d+\.\d+", row["load"]), f"the machine's load: {row['load']!r}")
+            with open(log, "a") as file:
+                file.write("\n".join([meter(tps=18.0, p95=70, feat=feat(seamWaits=7)), "Can't keep up! Is the server overloaded?", meter(tps=20.0, feat=feat(seamWaits=3))]) + "\n")
+            row = sampler.rows()[0]
+            equal((row["interval"]["lines"], row["interval"]["tpsMin"], row["interval"]["groups"]["feat2"]["seamWaits"], row["behind"]), (2, 18.0, 10, 1),
+                  "the next reading: only what was written since, every line of it")
+            equal(sampler.rows()[0]["interval"]["lines"], 0, "nothing new, nothing read twice")
+            log.write_text(meter(tps=20.0, players=1) + "\n")
+            row = sampler.rows()[0]
+            equal((row["players"], row["interval"]["lines"]), (1, 1), "a log shorter than where the last reading ended has started again")
+            log.unlink()
+            equal(sampler.rows()[0]["interval"]["lines"], 0, "a log that is not there reads as nothing, not as an error")
+        finally:
+            mesh.REMOTE_DIR, mesh.ssh = kept
+
+
+def scripted_pair(tmp, west_steps="", delay=0.0):
+    """A local mesh of two servers that play their step files; west's file may hold what an earlier run left."""
+    run, grid = local_mesh(tmp)
+    (run / "local" / "s0000" / "steps.txt").write_text(west_steps)
+    servers = [ScriptServer(run / "local" / "s0000", from_top=True, delay=delay), ScriptServer(run / "local" / "s0001")]
+    return run, servers
+
+
+def test_scenario_runs():
+    plain = ("console say west\nnote done\n", "console say east\nnote done\n")
+    # An earlier run left a wait the server has not read yet. Cleared first, it cannot fire in this run.
+    with tempfile.TemporaryDirectory() as tmp:
+        run, servers = scripted_pair(tmp, "?never an old wait\n", delay=0.6)
+        try:
+            code, record = play(run, scenario_files(tmp, *plain))
+            equal((code, record["result"], record["isolated"]), (0, "pass", True), f"an earlier run's unread wait does not fire: {record}")
+            equal((servers[0].played[:1], [line for line in servers[1].played if not line.startswith("note")]), (["console say west"], ["console say east"]), "only this run's steps played")
+        finally:
+            for server in servers:
+                server.close()
+    # Left as it is (--no-isolate), the same wait is this run's miss: what the flaw was.
+    with tempfile.TemporaryDirectory() as tmp:
+        run, servers = scripted_pair(tmp, "?never an old wait\n", delay=0.6)
+        try:
+            code, record = play(run, scenario_files(tmp, *plain), "--no-isolate")
+            equal((code, record["result"], record["isolated"]), (1, "fail", False), "without isolation it does")
+            check("?never an old wait not met after" in record["misses"][0], "and the miss is the old wait")
+        finally:
+            for server in servers:
+                server.close()
+    with tempfile.TemporaryDirectory() as tmp:
+        run, servers = scripted_pair(tmp)
+        try:
+            tests = scenario_files(tmp, "boom the step\nconsole say west\nnote done\n", "bogus step\nnote done\n")
+            code, record = play(run, tests)
+            equal((code, record["result"], record["stepsThatFailed"], record["strict"]), (0, "pass", 2, False), "without --strict a failed step is a note, as before")
+            code, record = play(run, tests, "--strict")
+            equal((code, record["result"], record["stepsThatFailed"]), (1, "fail", 2), "with --strict it is a fail and exit 1")
+            check(any("boom the step failed" in line for line in record["failedSteps"]) and any("unknown step bogus" in line for line in record["failedSteps"]), "and the result names the steps")
+            equal(json.loads((run / "scenarios" / "t" / "result.json").read_text())["result"], "fail", "result.json says the same")
+
+            code, record = play(run, scenario_files(tmp, "?never met\nnote done\n", "note done\n"))
+            equal((code, record["result"]), (1, "fail"), "a wait that ran out is a fail either way")
+
+            # A scenario that starts a game client: the steps after the note wait for the player's login.
+            client = Path(tmp) / "client.sh"
+            client.write_text("#!/bin/sh\nsleep 1.5\necho \"[12:00:02] [Server thread/INFO]: $1[/127.0.0.1:5] logged in with entity id 7 at (0.0, 70.0, 0.0)\" >> \"$CK_TEST_LOG\"\nsleep 30\n")
+            client.chmod(0o755)
+            os.environ["CK_TEST_LOG"] = str(run / "local" / "s0000" / "server.log")
+            tests = scenario_files(tmp, "console say before\nnote client 25599\nconsole say after-login\nnote done\n", "console say east-after-login\nnote done\n")
+            mark = len((run / "local" / "s0000" / "server.log").read_text())
+            code, record = play(run, tests, "--client-script", str(client), "--strict")
+            equal((code, record["result"], record["heldFor"]), (0, "pass", ["Tester1"]), f"held and released: {record}")
+            log = (run / "local" / "s0000" / "server.log").read_text()[mark:]
+            check(log.index("note client 25599") < log.index("logged in with entity id") < log.index("console say after-login"), "west's later steps were sent after the login")
+            check("console say east-after-login" in (run / "local" / "s0001" / "server.log").read_text(), "and east's, which has no client of its own")
+            mark = len((run / "local" / "s0001" / "server.log").read_text())
+            code, record = play(run, tests, "--client-script", "/usr/bin/true", "--client-seconds", "2")
+            equal((code, record["result"]), (1, "fail"), "a client that never logs in is a fail")
+            check("did not log in within 2 s" in record["misses"][0], "and says so")
+            check("east-after-login" not in (run / "local" / "s0001" / "server.log").read_text()[mark:], "and the held steps were never sent")
+            code, record = play(run, tests)
+            equal((code, record["result"]), (2, "refused"), "a scenario with a client and no --client-script is refused, as before")
+        finally:
+            for server in servers:
+                server.close()
+
+
+# ----- managed_players.py -----
+
+class Api:
+    """Answers like the API's GraphQL for the three documents managed_players.py sends."""
+
+    def __init__(self, players, bulk=True, busy=0, held=()):
+        self.players, self.bulk, self.busy, self.held = dict(players), bulk, busy, set(held)
+        self.calls, self.batches, self.tokens = [], [], set()
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                outer.tokens.add(self.headers.get("authorization"))
+                reply = json.dumps(outer.answer(body["query"], body["variables"])).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.origin = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def answer(self, query, variables):
+        if "managedPlayers(" in query:
+            ids = sorted(self.players)
+            at = int(variables["a"] or 0)
+            page = ids[at:at + 200]
+            return {"data": {"managedPlayers": {"players": [{"externalId": i, "createdAt": self.players[i]} for i in page],
+                                                "nextCursor": str(at + 200) if at + 200 < len(ids) else None}}}
+        if "deleteManagedPlayers(" in query:
+            self.calls.append("bulk")
+            if not self.bulk:
+                return {"errors": [{"message": 'Cannot query field "deleteManagedPlayers" on type "Mutation". Did you mean "deleteManagedPlayer"?',
+                                    "extensions": {"code": "GRAPHQL_VALIDATION_FAILED"}}]}
+            if self.busy:
+                self.busy -= 1
+                return {"errors": [{"message": "The service is busy. Please try again in a moment.", "extensions": {"code": "PLATFORM_BUSY", "retryAfterMs": 1250}}]}
+            ids = variables["i"]["externalIds"]
+            self.batches.append(len(ids))
+            if not 1 <= len(ids) <= 100:
+                return {"errors": [{"message": "1 to 100 ids", "extensions": {"code": "BAD_USER_INPUT"}}]}
+            out = []
+            for i in dict.fromkeys(ids):
+                outcome = "LEGAL_HOLD" if i in self.held else "DELETED" if self.players.pop(i, None) else "NOT_FOUND"
+                out.append({"externalId": i, "outcome": outcome})
+            return {"data": {"deleteManagedPlayers": {"deleted": sum(o["outcome"] == "DELETED" for o in out), "notFound": sum(o["outcome"] == "NOT_FOUND" for o in out),
+                                                      "held": sum(o["outcome"] == "LEGAL_HOLD" for o in out), "players": out}}}
+        if "deleteManagedPlayer(" in query:
+            self.calls.append("single")
+            return {"data": {"deleteManagedPlayer": self.players.pop(variables["e"], None) is not None}}
+        return {"errors": [{"message": "unknown document"}]}
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def test_managed_players():
+    made = {f"load-{i:04d}": "2026-11-29T12:00:00.000Z" for i in range(230)}
+    kept = {f"keep-{i}": "2026-11-20T00:00:00.000Z" for i in range(5)}
+    with tempfile.TemporaryDirectory() as tmp:
+        api = Api({**made, **kept}, busy=2, held={"load-0007"})
+        env = Path(tmp) / "mesh.env"
+        env.write_text(f"CROWDY_API_ORIGIN={api.origin}\nCROWDY_ORG_TOKEN=not-a-real-token\n")
+        window = ["--secrets-env", str(env), "--org", "84056495811584", "--since", "2026-11-29T00:00:00Z", "--until", "2026-11-29T23:00:00Z"]
+        try:
+            with quiet() as (out, _):
+                equal(managed_players.main(["count", *window]), 0, "count")
+            check("230 of the organization's 235 managed players" in out.getvalue(), "count keeps the window's players")
+            with quiet() as (out, _):
+                equal(managed_players.main(["delete", *window]), 2, "delete without --yes deletes nothing")
+            equal(len(api.players), 235, "nothing was deleted")
+            waits = []
+            ids = sorted(made)
+            state = managed_players.delete_bulk(api.origin, "not-a-real-token", "84056495811584", ids + ids[:1], batch=100, rate=0, sleep=waits.append, say=lambda text: None)
+            equal(waits, [1.25, 1.25], "PLATFORM_BUSY: the wait the API named, twice, and the same call again")
+            equal(api.batches, [100, 100, 31], "100 ids a call")
+            equal((state["DELETED"], state["NOT_FOUND"], state["LEGAL_HOLD"], state["failed"], state["calls"], state["waits"]), (229, 1, 1, 0, 3, 2),
+                  "each id's answer is counted: deleted, already gone (sent twice), held")
+            equal(sorted(api.players), sorted(list(kept) + ["load-0007"]), "the window's players are gone but the held one; the others are untouched")
+            equal(api.tokens, {"Bearer not-a-real-token"}, "the org token is the bearer")
+            with quiet() as (out, _):
+                equal(managed_players.main(["delete", *window, "--yes", "--rate", "0"]), 0, "delete --yes through main")
+            check("held 1" in out.getvalue() and "legal hold" in out.getvalue(), "a held player is said")
+            check("not-a-real-token" not in out.getvalue(), "the token is not printed")
+        finally:
+            api.close()
+        # An API from before the bulk mutation: one player a call, as before.
+        api = Api(made, bulk=False)
+        env.write_text(f"CROWDY_API_ORIGIN={api.origin}\nCROWDY_ORG_TOKEN=not-a-real-token\n")
+        try:
+            with quiet() as (out, _):
+                equal(managed_players.main(["delete", *window, "--yes", "--single-rate", "5000"]), 0, "the fallback")
+            check("has no deleteManagedPlayers" in out.getvalue() and "deleted 230" in out.getvalue(), "falls back to one a call when the field is missing")
+            equal((api.calls.count("bulk"), api.calls.count("single"), len(api.players)), (1, 230, 0), "one bulk try, then one call a player")
+        finally:
+            api.close()
+        # An error that is not "busy" and not "no such field" is a failure, not a reason to fall back.
+        api = Api(made)
+        api.answer = lambda query, variables: {"errors": [{"message": "Forbidden", "extensions": {"code": "FORBIDDEN"}}]}
+        try:
+            state = managed_players.delete_bulk(api.origin, "t", "1", ["a", "b"], say=lambda text: None)
+            equal((state["failed"], state["DELETED"]), (2, 0), "a refused call fails its ids")
+        finally:
+            api.close()
+    equal(managed_players.wait_named({"retryAfterMs": 90000}), 30.0, "a wait is at most 30 s")
+    equal(managed_players.wait_named({}), 1.5, "and 1.5 s when none is named")
+
+
+# ----- ladder.py -----
+
+def reading(t, rows, bots):
+    servers = [mesh.server_row({"id": name}, text) for name, text in rows.items()]
+    return {"t": t, "servers": servers, "summary": mesh.summarize(servers), "bots": bots}
+
+
+def test_ladder_rows():
+    def bots(n, play=1000, rejoins=0):
+        return {"total": 1000, "closed": 0, "play": play, "crossings": 100 * n, "rejoins": rejoins, "deaths": 0, "tick_ms_max": 4, "generators": 2,
+                "act_blocks_sent": 60 * n, "act_blocks_ok": 50 * n, "act_blocks_refused": 10 * n, "act_skipped_no_item": n}
+
+    def fleet(n, **more):
+        return {**FLEET, "carries": 100 * n, "carryOk": 100 * n, "carryFailed": 0, "carryMsP99": 20 + n, **more}
+
+    def three(n, tps, p95, group, dip=None, **feats):
+        """What a server wrote between two readings: three meter lines, the middle one slower when asked."""
+        return "\n".join(meter(tps=dip if dip and i == 1 else tps, p95=p95, players=500, fleet=group, feat=feat(**feats)) for i in range(3))
+
+    good = [reading(f"2026-11-29T12:0{n}:00Z",
+                    {"a": three(n, 20.0, 20 + n, fleet(n), dip=18.0 if n == 3 else None, seamWaits=10, seamWaitMaxUs=100 * n, entitiesNow=120),
+                     "b": three(n, 19.6, 30, fleet(n, carried=40), seamWaits=40, seamWaitMaxUs=50, entitiesNow=130)}, bots(n)) for n in range(1, 5)]
+    row = ladder.summarize_step({"name": "blocks", "what": "blocks"}, good)
+    equal(row["pass"], {"tps": True, "p95": True, "disconnected": True, "all": True, "why": []}, "a step that holds passes")
+    equal((row["lowestTps"], row["lowestTpsServer"], row["p95MedianLow"], row["p95MedianHigh"], row["p95Worst"], row["samplesOverP95"]), (19.6, "b", 30, 30, 30, 0), "ticks, at the readings")
+    equal((row["meterLines"], row["lowestTpsAnyLine"], row["p95WorstAnyLine"]), (18, 18.0, 30.0), "and in every meter line between them: a dip no reading landed on")
+    equal((row["playersInPlay"], row["crossings"], row["rejoins"], row["bots"], row["disconnectedMostPct"]), ({"least": 1000, "most": 1000}, 300, 0, 1000, 0.0), "the bots")
+    equal(row["actions"], {"blocks": {"sent": 180, "ok": 150, "refused": 30}, "_other": {"act_skipped_no_item": 3}}, "the actions the step added")
+    equal(row["fleet"]["carries"], {"sum": 600, "worst": 300, "worstServer": "a"}, "a count since the server started: what the step added, over servers")
+    equal(row["fleet"]["carried"], {"now": 70}, "carried is what is carried now")
+    equal(row["fleet"]["carryMsP99"], {"median": 24, "worst": 24, "worstServer": "b"}, "a percentile: the median at the end, the worst of any reading")
+    equal(row["feat"]["seamWaits"], {"sum": 450, "worst": 360, "worstServer": "b"}, "a feature's count: the meter lines after the first reading, added up")
+    equal(row["feat"]["seamWaitUs"]["sum"], 800 * 3 * 3 * 2, "a time the same")
+    equal(row["feat"]["seamWaitMaxUs"], {"median": 400, "worst": 400, "worstServer": "a"}, "a longest: each server's longest of any line of the step (a 400, b 50)")
+    equal(row["feat"]["entitiesNow"], {"now": 250}, "what is there now: the last reading")
+    check("feat2" not in row and "boxPass" in row["feat"], "the three feature groups are one list")
+    equal(row["signin"]["sent"]["sum"], 0, "sign-ins the step added")
+    # A server that started again counts from 0: its count is not subtracted from the one before.
+    restarted = good[:2] + [reading("2026-11-29T12:03:00Z", {"a": meter(fleet=fleet(3)), "b": meter(fleet=fleet(1, carries=7))}, bots(3))]
+    equal(ladder.summarize_step({"name": "x"}, restarted)["fleet"]["carries"]["sum"], 200 + 7, "a restart is not a negative number")
+    slow = good + [reading("2026-11-29T12:05:00Z", {"a": meter(tps=19.4, p95=50.0, players=500), "b": meter(tps=20.0, p95=12, players=480)}, bots(5, play=985, rejoins=15))]
+    row = ladder.summarize_step({"name": "all"}, slow)
+    equal((row["pass"]["tps"], row["pass"]["p95"], row["pass"]["disconnected"], row["pass"]["all"]), (False, False, False, False), "each line fails by its own number")
+    equal((row["samplesUnderTps"], row["samplesOverP95"], row["disconnectedMostPct"], row["rejoins"]), (1, 1, 1.5, 15), "and is counted: 50.0 ms is not under 50; 1.5% is not under 1%")
+    silent = good + [reading("2026-11-29T12:05:00Z", {"a": meter(), "b": ""}, bots(5))]
+    check("gave no meter line" in " ".join(ladder.summarize_step({"name": "x"}, silent)["pass"]["why"]), "a server that says nothing is not a pass")
+    no_bots = [dict(one, bots=None) for one in good]
+    equal(ladder.summarize_step({"name": "x"}, no_bots)["pass"]["disconnected"], False, "no bot readings, no pass")
+    equal(ladder.summarize_step({"name": "x"}, [])["pass"]["all"], False, "no readings, no pass")
+    failed = ladder.with_scenario(ladder.summarize_step({"name": "fluids"}, good), {"scenario": "blocks", "result": "fail", "failedSteps": ["west: tp failed"]})
+    equal((failed["pass"]["all"], failed["pass"]["scenario"]), (False, False), "a scenario that failed fails the step")
+    rolled = ladder.summarize_step({"name": "redstone"}, good)
+    rolled.update(rolled=True, versions={"same": False})
+    rolled["pass"]["all"] = False
+    first = ladder.summarize_step({"name": "blocks"}, good)
+    first["versions"] = {"same": True}
+    text = ladder.markdown({"name": "n", "run": {"label": "l", "sessionMode": "fleet", "modJar": {"sha256": "abc"}}, "lines": ladder.LINES, "mesh": {"cols": 2, "rows": 2, "servers": 5},
+                            "versions": None, "steps": [first, failed, rolled, {"step": "mobs", "samples": 0}]})
+    check("| blocks | 12:01:00 to 12:04:00 (2026-11-29) | 1,000 | 300 | 0 | 19.6 (b) | 30.0 to 30.0 ms, 30.0 (b) | 0 of 4 | 0 |" in text, f"the table's row:\n{text}")
+    check("carried 70 now; carries 600 (most on a)" in text and "blocks 150 ok, 30 refused of 180" in text, "its fleet and actions cells")
+    check("entitiesNow 250 now; mirBytes 54,000 (most on a); mirrorUs 27 ms (most on a); seamWaitUs 14 ms (most on a)" in text and "seamWaitMaxUs 400 (worst 400 on a)" in text, "its features cell: what moved, times in ms, a longest")
+    check("| mobs | | | | | | | | | | | | not run |" in text and "sessions: fleet; mod jar sha256 `abc`" in text, "a step not run yet, and what was measured")
+    check("| **rolled: run again** |" in text and "**changed during redstone**" in text, "a step the platform was rolled under is marked, and the page says which")
+    check("- blocks: between the readings, in the 18 meter lines read, a server was as low as 18.0 TPS" in text, "a dip between the readings is said under the table")
+
+
+def test_ladder_lock():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "ladder.lock"
+        first = ladder.Lock(path, "a")
+        equal(first.acquire(), None, "the first ladder takes the lock")
+        other = ladder.Lock(path, "b").acquire()
+        equal((other["pid"], other["ladder"]), (os.getpid(), "a"), "a second is told who holds it")
+        first.release()
+        check(not path.exists(), "released")
+        # Left by a process of this machine that is gone: taken over.
+        gone = 2 ** 22 + 12345
+        while ladder.pid_alive(gone):
+            gone += 1
+        path.write_text(json.dumps({"pid": gone, "host": socket.gethostname(), "ladder": "old"}))
+        with quiet():
+            equal(ladder.Lock(path, "c").acquire(), None, "a lock whose process is gone is taken over")
+        path.write_text(json.dumps({"pid": gone, "host": "another-machine", "ladder": "theirs"}))
+        check(ladder.Lock(path, "d").acquire() is not None, "another machine's lock is left alone")
+        path.write_text("not json")
+        check(ladder.Lock(path, "e").acquire() is not None, "a lock that cannot be read is left alone")
+
+
+def test_ladder_walk():
+    with tempfile.TemporaryDirectory() as tmp:
+        logs = {"out": meter(players=0), "s0000": meter(tps=20.0, p95=14, players=50, fleet=FLEET, feat=FEAT), "s0001": meter(tps=19.8, p95=22, players=50, fleet=FLEET, feat=FEAT)}
+        run, grid = local_mesh(tmp, logs=logs)
+        (run / "run.json").write_text(json.dumps({"label": "self test", "sessionMode": "fleet", "modJar": {"sha256": "f" * 64}, "loadAccounts": {"ground": True}}))
+        (run / "stages").mkdir()
+        (run / "stages" / "clock.json").write_text(json.dumps({"points": {"redstone": ["2001,70,-900"]}, "pairs": [{"guard": ["2004,70,-900"]}]}))
+        bots = Bots()
+        mesh.CONTROL_PORT, kept = bots.port, mesh.CONTROL_PORT
+        base = ["--run", str(run), "--hold", "0.01", "--every", "0.2", "--settle", "0"]
+        folder = run / "ladder" / "self-test"
+        try:
+            with quiet() as (out, _):
+                equal(ladder.main(base + ["--dry-run"]), 0, "--dry-run")
+            text = out.getvalue()
+            check("redstone (to run; hold 0.01 min after 0 s): altitude off | activity-points redstone 2001,70,-900 | activity-points blocks 2004,70,-900 | activity-rate 12 | activity redstone=0.2" in text,
+                  f"what a step would send: the points to click, the stage's floor to keep off, the rate, a fifth of the bots on the role:\n{text}")
+            check("flying (to run; hold 0.01 min after 0 s): altitude 210 | activity off\n" in text, "a step with no role sends no places and no rate")
+            check("| activity blocks=0.2,fluids=0.2,redstone=0.2,mobs=0.2,items=0.2" in text, "the last step: every role at once, the steps before it added together")
+            with quiet() as (out, _):
+                ladder.main(base + ["--dry-run", "--share", "0.5", "--rate", "30", "--flow", "0"])
+            check("activity-rate 30 | activity-flow 0 | activity blocks=0.5\n" in out.getvalue() and "activity blocks=0.2,fluids=0.2,redstone=0.2,mobs=0.2,items=0.2" in out.getvalue(),
+                  "--share, --rate and --flow; five roles never get more than a fifth each")
+            steps_file = Path(tmp) / "steps.json"
+            steps_file.write_text(json.dumps([{"name": "mine", "altitude": "off", "activity": "blocks=0.9,items=0.1", "rate": 3, "lines": ["speed 6"]}]))
+            with quiet() as (out, _):
+                ladder.main(base + ["--dry-run", "--steps-file", str(steps_file)])
+            check("activity-rate 3 | activity blocks=0.9,items=0.1 | speed 6" in out.getvalue(), "--steps-file: a step's own activity, rate and more lines")
+            equal(bots.lines, [], "--dry-run sends nothing")
+            with quiet() as (out, err):
+                code = ladder.main(base + ["--steps", "flying,ground,blocks"])
+            equal(code, 0, f"three steps pass: {err.getvalue()} {out.getvalue()[-600:]}")
+            sent = [line for line in bots.lines if line != "stats"]
+            places = ["activity-points redstone 2001,70,-900", "activity-points blocks 2004,70,-900"]
+            equal(sent, ["altitude 210", "activity off", "altitude off", "activity off", "altitude off", *places, "activity-rate 12", "activity blocks=0.2", "activity off"],
+                  "each step's control lines, and activity off at the end")
+            row = json.loads((folder / "steps" / "blocks.json").read_text())
+            equal((row["pass"]["all"], row["run"]["sessionMode"], row["lowestTps"], row["bots"]), (True, "fleet", 19.8, 100), "a step's stored row")
+            check(row["samples"] >= 2 and row["actions"]["blocks"]["ok"] >= 10, "readings, and the actions between the first and the last")
+            samples = [json.loads(line) for line in (folder / "samples" / "blocks.jsonl").read_text().splitlines()]
+            equal((samples[0]["step"], samples[0]["bots"]["play"], len(samples[0]["servers"])), ("blocks", 100, 3), "the readings are a file, as watch --out writes them")
+            table = (folder / "ladder.md").read_text()
+            check("| flying |" in table and "| blocks |" in table and "| redstone | | | | | | | | | | | | not run |" in table, "the table has every step, run or not")
+            report = json.loads((folder / "ladder.json").read_text())
+            equal(([step["step"] for step in report["steps"]], report["run"]["label"]), (["flying", "ground", "blocks", "fluids", "redstone", "mobs", "all"], "self test"), "ladder.json")
+            check(not (run / "ladder.lock").exists(), "the lock is gone when the walk ends")
+            # Again: the steps with results are not run again; the next one is.
+            bots.lines.clear()
+            with quiet() as (out, _):
+                equal(ladder.main(base + ["--steps", "flying,ground,blocks,fluids"]), 0, "resumed")
+            equal([line for line in bots.lines if line != "stats"], ["altitude off", *places, "activity-rate 12", "activity fluids=0.2", "activity off"], "only the step without a result ran")
+            bots.lines.clear()
+            with quiet() as (out, _):
+                equal(ladder.main(base + ["--steps", "flying,ground"]), 0, "nothing left to run")
+            equal(bots.lines, [], "and nothing is sent")
+            with quiet():
+                equal(ladder.main(base + ["--steps", "ground", "--redo", "ground"]), 0, "--redo runs a step again")
+            check(any(path.name.startswith("ground.before-") for path in (folder / "samples").iterdir()), "and keeps the readings it replaces")
+            # Another ladder holds the run folder: this one does not start.
+            (run / "ladder.lock").write_text(json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "ladder": "the other one"}))
+            bots.lines.clear()
+            with quiet() as (_, err):
+                equal(ladder.main(base + ["--steps", "redstone"]), 3, "a second ladder in the run folder does not start")
+            check("another ladder is running" in err.getvalue() and bots.lines == [], "and says why, having sent nothing")
+            (run / "ladder.lock").unlink()
+            # A step that wants places and has none; a load client that does not know activities.
+            with quiet() as (_, err):
+                equal(ladder.main(base + ["--steps", "redstone", "--no-stage-points"]), 2, "no places for the redstone step")
+            check("lay a stage" in err.getvalue(), "and says what to do")
+            old = Bots(old=True)
+            mesh.CONTROL_PORT = old.port
+            with quiet() as (_, err):
+                equal(ladder.main(base + ["--steps", "mobs"]), 2, "a load client without activities: the step is not run")
+            check("did not take" in err.getvalue() and not (folder / "steps" / "mobs.json").exists(), "and has no result")
+            equal(old.lines[-1], "activity off", "the bots are left moving only")
+            old.close()
+            # Bots that drop out during the hold fail the line.
+            dropping = Bots(drop_after=1)
+            mesh.CONTROL_PORT = dropping.port
+            with quiet():
+                equal(ladder.main(base + ["--steps", "mobs", "--name", "drop", "--versions-cmd", "echo api v2.93.0 since Sun 2026-11-29 04:12:39 UTC; echo load $RANDOM"]), 1, "5% out of play")
+            row = json.loads((run / "ladder" / "drop" / "steps" / "mobs.json").read_text())
+            equal((row["pass"]["disconnected"], row["disconnectedMostPct"], row["rejoins"]), (False, 5.0, 5), "the row says how many")
+            equal((row["versions"]["same"], row["versions"]["start"], row.get("rolled")), (True, ["api v2.93.0 v2.93.0 since Sun 2026-11-29 04:12:39"], None),
+                  "the versions were read at the step's start and end and were the same; a load figure beside them does not count")
+            equal(json.loads((run / "ladder" / "drop" / "ladder.json").read_text())["versions"]["same"], True, "and at the walk's two ends")
+            dropping.close()
+            # The platform is rolled under a step: the step is marked, run again once, and is not a result until it holds still.
+            steady = Bots()
+            mesh.CONTROL_PORT = steady.port
+            counter = Path(tmp) / "rolls"
+            rolling = f"n=$(cat {counter} 2>/dev/null || echo 0); echo $((n + 1)) > {counter}; echo api v2.94.$n since Sun 2026-11-29 16:49:10 UTC"
+            with quiet() as (out, _):
+                equal(ladder.main(base + ["--steps", "ground", "--name", "roll", "--versions-cmd", rolling]), 1, "a step measured across a roll does not pass")
+            row = json.loads((run / "ladder" / "roll" / "steps" / "ground.json").read_text())
+            equal((row["rolled"], row["pass"]["versions"], row["versions"]["same"]), (True, False, False), "it is marked rolled")
+            check("running it again (1 of 1)" in out.getvalue() and "rolled: run again" in (run / "ladder" / "roll" / "ladder.md").read_text(), "it was run again at once, and the table says it still needs to be")
+            # walk start + (step start, step end) x 2 tries + walk end
+            equal(int(counter.read_text()), 6, "the versions were read at the walk's and each try's start and end")
+            counter.write_text("0")
+            with quiet() as (out, _):
+                equal(ladder.main(base + ["--steps", "ground", "--name", "roll", "--versions-cmd", "echo api v2.94.0 since Sun 2026-11-29 16:49:10 UTC"]), 0, "started again, a rolled step is run again")
+            check(json.loads((run / "ladder" / "roll" / "steps" / "ground.json").read_text()).get("rolled") is None, "and counts once the platform held still")
+            steady.close()
+        finally:
+            mesh.CONTROL_PORT = kept
+            bots.close()
+
+
+SECTIONS = {
+    "mesh": [test_meter, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_watch, test_down, test_remote_stop, test_stage],
+    "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
+    "managed_players": [test_managed_players],
+    "ladder": [test_ladder_rows, test_ladder_lock, test_ladder_walk],
+}
+
+
+def main(argv=None):
+    wanted = (sys.argv[1:] if argv is None else argv) or list(SECTIONS)
+    failed = 0
+    for section in wanted:
+        if section not in SECTIONS:
+            print(f"self_test: no section {section} (there are: {', '.join(SECTIONS)})")
+            return 2
+        for test in SECTIONS[section]:
+            before = CHECKS["n"]
+            try:
+                test()
+            except AssertionError as e:
+                failed += 1
+                print(f"FAIL {section} {test.__name__}: {e}")
+            except Exception:  # noqa: BLE001 - a test that broke is a failure with its trace, and the rest still run
+                failed += 1
+                print(f"FAIL {section} {test.__name__}:\n{traceback.format_exc()}")
+            else:
+                print(f"ok   {section} {test.__name__} ({CHECKS['n'] - before} checks)")
+    print(f"self_test: {'FAILED' if failed else 'ok'}, {CHECKS['n']} checks")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

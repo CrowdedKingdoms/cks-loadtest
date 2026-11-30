@@ -8,23 +8,37 @@ chunk 125) has such a pair in every row; the pair to use is the one whose chunks
 
     scenario.py --run <mesh run> --tests <mod>/tools/cluster-tests --scenario blocks --west s0204 --east s0205
     scenario.py ... --scenario handoff --west west --east east --client-script <mod>/tools/vanilla-client.sh
-
-What it does: puts the test players the scenario names on the west server (see home), then appends each side's steps to that server's step file (the servers read it as it grows), then follows both
-logs. The steps' notes drive it as they drive the mod's own runner: "note client <port> [user]" starts a game client
-here that joins the west server (port 25599) or the east one (25600), "note expect <user> <seconds> <text>" wants that
-text in the client's log in time, "note done" ends a side. Shots and bursts are skipped (no screen is assumed). A
-scenario that starts or stops a server, or asks for the admin tool, is refused before anything is sent: a mesh under
-load is not restarted for a test. With --pair, a scenario whose .args set identity=fake is refused too.
-
     scenario.py --pair pair.json --tests <mod>/tools/cluster-tests --scenario handoff --west test-mc-p5-4 --east test-mc-p5-5 --names Tester1=A,Tester2=B --no-home --client-script ...
+
+What it does: clears what an earlier run left in the pair's step files (below), puts the test players the scenario
+names on the west server (see home), then appends each side's steps to that server's step file (the servers read it
+as it grows), then follows both logs. The steps' notes drive it as they drive the mod's own runner: "note client
+<port> [user]" starts a game client here that joins the west server (port 25599) or the east one (25600), "note expect
+<user> <seconds> <text>" wants that text in the client's log in time, "note done" ends a side. Shots and bursts are
+skipped (no screen is assumed). A scenario that starts or stops a server, or asks for the admin tool, is refused
+before anything is sent: a mesh under load is not restarted for a test. With --pair, a scenario whose .args set
+identity=fake is refused too.
 
 --pair is one rebuilt pair, not a mesh. The json names dir, log and steps, and each server's id, ssh, host and port.
 The client joins that port. The 25599 in a step only chooses the west side. Do not commit the json: it holds addresses.
-The seam pair is not on Tailscale, so --pair connects with ordinary ssh (CK_SSH_KEY, or the cluster key if that file exists).
-A mesh --run still uses tailscale ssh.
+The seam pair is not on Tailscale, so --pair connects with ordinary ssh (CK_SSH_KEY, or the cluster key if that file
+exists). A mesh --run still uses Tailscale SSH, and a local mesh (mesh.py's, on this machine) is reached through its
+run folder.
+
+Between runs: a server remembers how many lines of its step file it has read and plays whatever comes after, and it
+reads the file from the top when it starts. So before a run each server of the pair is sent `abort` (it drops every
+step it has not played) and, once its log says so, its step file is written again as that many empty lines: nothing
+an earlier run left can play, now or after a restart, and the server's count still fits the file. --no-isolate
+leaves the file as it is.
+
+A scenario that starts a game client ("note client") has its steps held from that note on, on both sides, until the
+server's log says the client's player logged in: a cross, and the other side's wait for it, would otherwise start
+while the game is still opening. --no-hold sends everything at once, as before.
 
 A wait a server's script gave up on ("not met after") is a miss; the scenario passes with none, both sides done.
-Prints one JSON line and exits 0 on a pass.
+With --strict a step that failed ("Server script: ... failed"), a step the server does not know ("unknown step") and
+a forceload whose chunks did not load also make it a fail. Prints one JSON line and exits 0 on a pass, 1 on a fail.
+
 """
 import argparse
 import concurrent.futures
@@ -41,10 +55,13 @@ REMOTE_LOG = "/opt/mc-mesh/server.log"
 REMOTE_STEPS = "/opt/mc-mesh/steps.txt"
 UNSUPPORTED = ("start", "stop", "append", "admin")
 PAIR = False
+# What --strict counts besides a wait that ran out.
+FAILED = re.compile(r"Server script: .* failed$|Server script: unknown step|Server script: .*: its chunks not loaded after")
 
 
-def ssh(server, command, timeout=60, input=None):
-    # Mesh hosts are on Tailscale. The seam pair is not, so --pair uses ordinary ssh to the address the caller put in the json.
+def ssh(server, command, timeout=60, input=None, binary=False):
+    """Tailscale SSH as ubuntu, or ordinary ssh for a seam --pair: the reply's text (its bytes with binary), or raises
+    with what the far side said. Mesh hosts are on Tailscale. The seam pair is not, so --pair uses the address in the json."""
     if PAIR:
         key = os.environ.get("CK_SSH_KEY")
         if not key:
@@ -56,10 +73,87 @@ def ssh(server, command, timeout=60, input=None):
         argv += [f"ubuntu@{server.get('ssh') or server.get('host')}", command]
     else:
         argv = ["tailscale", "ssh", f"ubuntu@{server['ssh']}", command]
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=input)
+    result = subprocess.run(argv, capture_output=True, timeout=timeout, input=input.encode() if isinstance(input, str) else input)
     if result.returncode != 0:
-        raise RuntimeError(f"{server['id']}: {result.stderr.strip()[-300:] or result.stdout.strip()[-300:]}")
-    return result.stdout
+        said = (result.stderr.strip()[-300:] or result.stdout.strip()[-300:]).decode(errors="replace")
+        raise RuntimeError(f"{server['id']}: {said}")
+    return result.stdout if binary else result.stdout.decode(errors="replace")
+
+
+class Reach:
+    """A mesh's servers' logs and step files: files under the run folder for a local mesh, Tailscale SSH otherwise."""
+
+    def __init__(self, run, mesh):
+        self.run = Path(run)
+        self.local = bool(mesh.get("local"))
+
+    def folder(self, server):
+        return self.run / "local" / server["id"]
+
+    def remote_log(self):
+        """The server log a remote mesh reads, or the path a seam --pair named."""
+        return REMOTE_LOG if PAIR else f"{REMOTE_DIR}/server.log"
+
+    def remote_steps(self):
+        """The step file a remote mesh appends, or the path a seam --pair named."""
+        return REMOTE_STEPS if PAIR else f"{REMOTE_DIR}/steps.txt"
+
+    def log_size(self, server):
+        if self.local:
+            path = self.folder(server) / "server.log"
+            return path.stat().st_size if path.exists() else 0
+        return int(ssh(server, f"stat -c %s {self.remote_log()}").strip())
+
+    def log_from(self, server, offset, limit=4_000_000):
+        """The log's bytes from that offset on, at most `limit` of them."""
+        if self.local:
+            path = self.folder(server) / "server.log"
+            if not path.exists():
+                return b""
+            with open(path, "rb") as file:
+                file.seek(offset)
+                return file.read(limit)
+        return ssh(server, f"tail -c +{offset + 1} {self.remote_log()} | head -c {limit}", binary=True)
+
+    def first_match(self, server, offset, pattern):
+        """The first line of the log past that offset that matches (an extended regular expression), or ""."""
+        if self.local:
+            regex = re.compile(pattern)
+            for line in self.log_from(server, offset, 64_000_000).decode(errors="replace").splitlines():
+                if regex.search(line):
+                    return line
+            return ""
+        text = ssh(server, f"tail -c +{offset + 1} {self.remote_log()} | grep -a -E '{pattern}' | head -3")
+        return text.strip().splitlines()[0] if text.strip() else ""
+
+    def append(self, server, text):
+        if self.local:
+            with open(self.folder(server) / "steps.txt", "a") as file:
+                file.write(text)
+            return
+        ssh(server, f"cat >> {self.remote_steps()}", input=text)
+
+    def step_lines(self, server):
+        if self.local:
+            return (self.folder(server) / "steps.txt").read_bytes().count(b"\n")
+        return int(ssh(server, f"wc -l < {self.remote_steps()}").strip())
+
+    def blank_steps(self, server, count):
+        """Writes the step file again as `count` empty lines, if it still has `count` lines. Whether it did."""
+        if self.local:
+            path = self.folder(server) / "steps.txt"
+            if path.read_bytes().count(b"\n") != count:
+                return False
+            scratch = path.with_name("steps.txt.blank")
+            scratch.write_text("\n" * count)
+            os.replace(scratch, path)
+            return True
+        steps = self.remote_steps()
+        slash = steps.rfind("/")
+        parent, name = (steps[:slash], steps[slash + 1:]) if slash >= 0 else (".", steps)
+        done = ssh(server, f"cd {parent} && [ \"$(wc -l < {name})\" = \"{count}\" ] && {{ yes '' | head -n {count} > {name}.blank; "
+                           f"mv {name}.blank {name}; echo blanked; }} || echo changed")
+        return "blanked" in done
 
 
 def steps_of(path, token):
@@ -75,34 +169,63 @@ TRIPLES = {"console fill", "console setblock", "?state", "watch", "useitem", "?c
            "?respawnat", "?position", "console summon", "console setworldspawn", "face", "console clone", "?bees", "?!bees"}
 PAIRS = {"tp", "console forceload", "?land", "?near", "walkto", "?none", "spawn", "toss", "place", "break", "bot", "?home", "?back"}
 NUMBER = re.compile(r"^-?\d+(\.\d+)?$")
+# Every scenario's and stage's x is between these: the line they are written for is at 2000.
+X_FROM, X_TO = 1880, 2300
+REFERENCE_LINE_X = 2000
 
 
-def shift_z(line, dz, unshifted):
-    """A step with every z moved by dz blocks: a scenario's stage played in another row of the mesh. Steps are told
-    apart by their first words (which name x y z, which x z); an x is a number between 1880 and 2300, where every
-    scenario's stage is. A step with such a number that is neither kind is left as it is and listed."""
-    def moved(text):
-        value = float(text) + dz
-        return str(int(value)) if "." not in text else f"{value:.1f}"
+def kind_of(words):
+    return words[0] if words[0] != "console" else " ".join(words[:2])
 
-    line = re.sub(r"\bz=(-?\d+(?:\.\d+)?)", lambda m: "z=" + moved(m.group(1)), line)
-    words = line.split(" ")
-    kind = words[0] if words[0] != "console" else " ".join(words[:2])
+
+def coordinate_groups(words):
+    """Where a step names places: the word spans (first, last) of each x y z or x z, and whether it has an x that is
+    neither. Steps are told apart by their first words (which name x y z, which x z); an x is a number between 1880
+    and 2300, where every scenario's stage is."""
+    kind = kind_of(words)
     step = 3 if kind in TRIPLES else 2 if kind in PAIRS else 0
+    spans = []
     i = 0
     seen = False
     while i < len(words):
-        if NUMBER.match(words[i]) and 1880 <= float(words[i]) <= 2300:
+        if NUMBER.match(words[i]) and X_FROM <= float(words[i]) <= X_TO:
             seen = True
             at = i + step - 1
             if step and at < len(words) and all(NUMBER.match(w) for w in words[i:at + 1]):
-                words[at] = moved(words[at])
+                spans.append((i, at))
                 i = at + 1
                 continue
         i += 1
-    if seen and not step:
+    return spans, seen and not step
+
+
+def shift(line, dx, dz, unshifted):
+    """A step with every x moved by dx blocks and every z by dz: a stage written for the line at x = 2000 played at
+    another line (dx) and in another row of the mesh (dz). A step with an x that is not part of a known x y z or x z
+    is left as it is and listed."""
+    def moved(text, by):
+        value = float(text) + by
+        return str(int(value)) if "." not in text else f"{value:.1f}"
+
+    if dz:
+        line = re.sub(r"\bz=(-?\d+(?:\.\d+)?)", lambda m: "z=" + moved(m.group(1), dz), line)
+    if dx:
+        line = re.sub(r"\bx=(-?\d+(?:\.\d+)?)", lambda m: "x=" + moved(m.group(1), dx), line)
+    words = line.split(" ")
+    spans, loose = coordinate_groups(words)
+    for first, last in spans:
+        if dx:
+            words[first] = moved(words[first], dx)
+        if dz:
+            words[last] = moved(words[last], dz)
+    if loose:
         unshifted.append(line)
     return " ".join(words)
+
+
+def shift_z(line, dz, unshifted):
+    """A step with every z moved by dz blocks: a scenario's stage played in another row of the mesh."""
+    return shift(line, 0, dz, unshifted)
 
 
 # On this pair the line is block x 2000 and the margin is 8. A teleport to 2012 crossed.
@@ -122,7 +245,7 @@ def nudge_cross_x(line, nudged):
         return line
     i = 0
     while i < len(words):
-        if NUMBER.match(words[i]) and 1880 <= float(words[i]) <= 2300:
+        if NUMBER.match(words[i]) and X_FROM <= float(words[i]) <= X_TO:
             at = i + step - 1
             if at < len(words) and all(NUMBER.match(w) for w in words[i:at + 1]):
                 x = float(words[i])
@@ -136,25 +259,54 @@ def nudge_cross_x(line, nudged):
     return " ".join(words)
 
 
-def follow(server, offset, pattern, seconds):
+def follow(reach, server, offset, pattern, seconds):
     """The first line of the server's log past that offset that matches, or None after that long."""
     until = time.time() + seconds
     while time.time() < until:
         try:
-            text = ssh(server, f"tail -c +{offset + 1} {REMOTE_LOG} | grep -a -E '{pattern}' | head -3")
+            line = reach.first_match(server, offset, pattern)
         except (RuntimeError, subprocess.TimeoutExpired):
-            text = ""
-        if text.strip():
-            return text.strip().splitlines()[0]
-        time.sleep(2)
+            line = ""
+        if line:
+            return line
+        time.sleep(1 if reach.local else 2)
     return None
+
+
+def isolate_steps(reach, servers, seconds=30):
+    """Leaves each server with nothing of an earlier run to play: `abort` drops the steps it has read and not played,
+    and once its log says it did, the step file is written again as as many empty lines as it had, which is the
+    count the server remembers. Lines it had not read yet are before the abort and go with it. Returns what went
+    wrong, or None."""
+    def isolate(server):
+        try:
+            offset = reach.log_size(server)
+            # On a line of its own, whatever the file ended with.
+            reach.append(server, "\nabort\n")
+            count = reach.step_lines(server)
+            if follow(reach, server, offset, "Server script: aborted", seconds) is None:
+                return f"{server['id']} did not answer `abort` in {seconds} s (is its script file read? -Dcrowdedkingdoms.server.scriptFile)"
+            if not reach.blank_steps(server, count):
+                return f"{server['id']}'s step file changed while it was being cleared; something else is writing to it"
+        except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
+            return f"{server['id']}: {e}"
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(servers))) as pool:
+        problems = [problem for problem in pool.map(isolate, servers) if problem]
+    return "; ".join(problems) or None
+
+
+def logged_in(user):
+    """The game's own line when a player's login is done, on the server that took it."""
+    return re.compile(rf"(?:^|[\s:]){re.escape(user)}\[[^\]]*\] logged in with entity id")
 
 
 def home_spot(west):
     return (west["minChunkX"] + west["maxChunkX"] + 1) * 8, (west["minChunkZ"] + west["maxChunkZ"] + 1) * 8
 
 
-def home(mesh, sides, names, seconds):
+def home(reach, mesh, sides, names, seconds):
     """Every scenario expects its test players on the west server, where a run of the mod's own two servers puts them
     first. Their records stay in CK between scenarios, wherever the last one left them, and a player who joins is sent
     to the server whose chunks their record names. So: each joins through the west server's forwarder (and lands on
@@ -165,9 +317,9 @@ def home(mesh, sides, names, seconds):
     west = sides["west"]
     spot_x, spot_z = home_spot(west)
     token = time.strftime("%H%M%S")
-    offset = int(ssh(west, f"stat -c %s {REMOTE_LOG}").strip())
-    ssh(west, f"cat >> {REMOTE_STEPS}", input="\n".join([f"client {name} 25599" for name in names] + ["wait 15", f"note joined {token}"]) + "\n")
-    if follow(west, offset, f"note joined {token}", 90) is None:
+    offset = reach.log_size(west)
+    reach.append(west, "\n".join([f"client {name} 25599" for name in names] + ["wait 15", f"note joined {token}"]) + "\n")
+    if follow(reach, west, offset, f"note joined {token}", 90) is None:
         return f"{west['id']} did not start the test players' clients (its script may be busy with an earlier scenario)"
     moves = []
     for i, name in enumerate(names):
@@ -176,7 +328,7 @@ def home(mesh, sides, names, seconds):
 
     def move(server):
         try:
-            ssh(server, f"cat >> {REMOTE_STEPS}", input="\n".join(moves) + "\n")
+            reach.append(server, "\n".join(moves) + "\n")
         except (RuntimeError, subprocess.TimeoutExpired):
             pass
 
@@ -186,8 +338,8 @@ def home(mesh, sides, names, seconds):
     for i, name in enumerate(names):
         steps += [f"client {name} 25599", f"?home {name} {spot_x + 2 * i} {spot_z}", "wait 2", f"quit {name}", f"?gone {name}", f"?released {name}"]
     steps += ["waitlimit 120", f"note homed {token}"]
-    ssh(west, f"cat >> {REMOTE_STEPS}", input="\n".join(steps) + "\n")
-    line = follow(west, offset, f"note homed {token}|not met after", seconds * len(names) + 120)
+    reach.append(west, "\n".join(steps) + "\n")
+    line = follow(reach, west, offset, f"note homed {token}|not met after", seconds * len(names) + 120)
     if line is None:
         return f"{west['id']} did not finish putting {', '.join(names)} home"
     if "not met after" in line:
@@ -195,14 +347,44 @@ def home(mesh, sides, names, seconds):
     return None
 
 
-def main():
-    p = argparse.ArgumentParser()
+def hold_from_client(steps, first_player):
+    """Splits each side's steps at its first "note client": what goes now, what is held until those clients' players
+    have logged in, and who they are. With no such note on either side nothing is held."""
+    cut = {}
+    waiting = set()
+    for side, lines in steps.items():
+        for i, line in enumerate(lines):
+            words = line.split()
+            if len(words) >= 3 and words[0] == "note" and words[1] == "client":
+                cut[side] = i + 1
+                waiting.add(words[3] if len(words) > 3 else first_player)
+                break
+    if not cut:
+        return dict(steps), {side: [] for side in steps}, set()
+    now = {side: lines[:cut.get(side, 0)] for side, lines in steps.items()}
+    held = {side: lines[cut.get(side, 0):] for side, lines in steps.items()}
+    return now, held, waiting
+
+
+def classify(line):
+    """What one log line means for the result: ("miss", text) for a wait that ran out, ("failed", text) for a step
+    that failed, was not known or whose chunks did not load, or None."""
+    if "not met after" in line:
+        return "miss", line[-240:]
+    if FAILED.search(line):
+        return "failed", line[-200:]
+    return None
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--self-test", action="store_true", help="run this folder's self-test for scenario.py and exit")
     p.add_argument("--run", help="a mesh run directory (mesh.json). Not used with --pair")
     p.add_argument("--pair", help="json for one seam pair: dir, log, steps, and servers with id, ssh, host, port")
-    p.add_argument("--tests", required=True, help="the mod's tools/cluster-tests folder")
-    p.add_argument("--scenario", required=True)
-    p.add_argument("--west", required=True, help="the id of the server west of the line")
-    p.add_argument("--east", required=True)
+    p.add_argument("--tests", help="the mod's tools/cluster-tests folder")
+    p.add_argument("--scenario")
+    p.add_argument("--west", help="the id of the server west of the line")
+    p.add_argument("--east")
     p.add_argument("--client-script", help="starts a game client: <script> <name> <port>, with CK_MC_HOST the server's address")
     p.add_argument("--out", help="a folder for the clients' logs and this run's record (default: <run>/scenarios/<scenario>)")
     p.add_argument("--timeout", type=int, default=1500)
@@ -212,27 +394,44 @@ def main():
     p.add_argument("--drop", help="a regular expression: steps that match are left out (and listed in the result)")
     p.add_argument("--no-home", action="store_true", help="do not put the scenario's test players on the west server first")
     p.add_argument("--home-seconds", type=int, default=40)
-    args = p.parse_args()
-    if not args.run and not args.pair:
+    p.add_argument("--strict", action="store_true",
+                   help="a step that failed, a step the server does not know and a forceload whose chunks did not load make the result a fail "
+                        "and the exit 1 (without it only a wait that ran out does, as in the mod's own runner)")
+    p.add_argument("--no-isolate", action="store_true", help="do not clear the pair's step files of an earlier run's steps first")
+    p.add_argument("--no-hold", action="store_true", help="send every step at once; do not hold those after a `note client` until its player logged in")
+    p.add_argument("--client-seconds", type=int, default=240, help="how long a game client may take to log in before the run is a fail")
+    args = p.parse_args(argv)
+    if args.self_test:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "tests"))
+        import self_test
+        return self_test.main(["scenario"])
+    if args.pair and args.run:
+        p.error("name a mesh --run or a seam --pair, not both")
+    if not args.pair and not args.run:
         p.error("name a mesh --run or a seam --pair")
+    for name in ("tests", "scenario", "west", "east"):
+        if not getattr(args, name):
+            p.error(f"--{name} is required")
 
     global REMOTE_DIR, REMOTE_LOG, REMOTE_STEPS, PAIR
     if args.pair:
         PAIR = True
-        pair = json.loads(Path(args.pair).read_text())
-        REMOTE_DIR = pair.get("dir", "/opt/mc")
-        REMOTE_LOG = pair.get("log", f"{REMOTE_DIR}/logs/latest.log")
-        REMOTE_STEPS = pair.get("steps", f"{REMOTE_DIR}/steps.txt")
-        by_id = {s["id"]: s for s in pair["servers"]}
-        mesh = {"servers": pair["servers"]}
+        pair_doc = json.loads(Path(args.pair).read_text())
+        REMOTE_DIR = pair_doc.get("dir", "/opt/mc")
+        REMOTE_LOG = pair_doc.get("log", f"{REMOTE_DIR}/logs/latest.log")
+        REMOTE_STEPS = pair_doc.get("steps", f"{REMOTE_DIR}/steps.txt")
+        mesh = {"servers": pair_doc["servers"]}
         run = Path(args.out).parent if args.out else Path(args.pair).resolve().parent
     else:
+        PAIR = False
         run = Path(args.run)
         mesh = json.loads((run / "mesh.json").read_text())
-        by_id = {s["id"]: s for s in mesh["servers"]}
+    reach = Reach(run, mesh)
+    by_id = {s["id"]: s for s in mesh["servers"]}
     sides = {"west": by_id[args.west], "east": by_id[args.east]}
-    for server in sides.values():
-        server.setdefault("port", 25565 if args.pair else server.get("port"))
+    if args.pair:
+        for server in sides.values():
+            server.setdefault("port", 25565)
     tests = Path(args.tests)
     args_file = tests / f"{args.scenario}.args"
     if args.pair and args_file.exists() and re.search(r"(?m)^identity=fake\b", args_file.read_text()):
@@ -243,7 +442,7 @@ def main():
     token = time.strftime("r%H%M%S")
     steps = {side: steps_of(tests / f"{args.scenario}.{side}", token) for side in sides}
     # A scenario ends by sending its players to 0, 0: the west server's spawn where it was written, the default
-    # server's chunks on a mesh. On a mesh they go to the middle of the west server's chunks instead.
+    # server's chunks on a mesh. Here they go to the middle of the west server's chunks instead.
     # A pair json has id, ssh, host and port. Read chunk bounds only when this run walks players home.
     if not args.pair or (
         not args.no_home
@@ -282,6 +481,7 @@ def main():
         else:
             for side in steps:
                 steps[side] = [re.sub(r"\bTester([0-9]+)\b", rf"{args.names}\1", line) for line in steps[side]]
+    nudged = []
     if args.pair:
         # The step's 25599 or 25600 chooses the side. On this pair the headless client joins that side's own port,
         # and ?client waits for the same port. A "note client" line is left as it is: the runner reads 25600 as east.
@@ -298,14 +498,13 @@ def main():
         # This pair's east chunks start at block x 2000. A cross has to finish at 2012, as handoff's
         # teleport did. 2008 and 2009 are still short of that. The step files stay written for the
         # local cluster; only this pair's copy of a step moves.
-        nudged = []
         for side in steps:
             steps[side] = [nudge_cross_x(line, nudged) for line in steps[side]]
         # A real viewer is started only by "note client". The other named player, on seen and
         # busysignin, joins from this server as the headless client now that a country is set.
         lead = "Tester1"
         if args.names:
-            lead = dict(pair.split("=", 1) for pair in args.names.split(",")).get("Tester1", "Tester1") if "=" in args.names else args.names + "1"
+            lead = dict(item.split("=", 1) for item in args.names.split(",")).get("Tester1", "Tester1") if "=" in args.names else args.names + "1"
         started_names = set()
         for lines in steps.values():
             for line in lines:
@@ -344,8 +543,6 @@ def main():
                 side = fresh[0] if len(fresh) == 1 else present[0]
             port = str(sides[side].get("port") or 25565)
             steps[side] = [f"client {name} {port}"] + steps[side]
-    else:
-        nudged = []
     for side, lines in steps.items():
         for line in lines:
             words = line.split()
@@ -357,26 +554,39 @@ def main():
                 return 2
 
     started = time.time()
+    if not args.no_isolate:
+        problem = isolate_steps(reach, list(sides.values()))
+        if problem:
+            print(json.dumps({"scenario": args.scenario, "result": "not run", "why": problem}))
+            return 2
     names = sorted(set(re.findall(r"\bTester[0-9]+\b", "\n".join(steps["west"] + steps["east"]))))
     if names and not args.no_home and not args.names:
         # A player whose last client is still closing is turned away once ("logged in from another location"), and is
         # then not there to be moved: the second time round they are.
         for _ in range(3):
-            problem = home(mesh, sides, names, args.home_seconds)
+            problem = home(reach, mesh, sides, names, args.home_seconds)
             if not problem:
                 break
         if problem:
             print(json.dumps({"scenario": args.scenario, "result": "not run", "why": problem}))
             return 2
 
-    # Where each log stands now: only what comes after belongs to this run.
-    offset = {side: int(ssh(server, f"stat -c %s {REMOTE_LOG}").strip()) for side, server in sides.items()}
-    for side, server in sides.items():
-        ssh(server, f"cat >> {REMOTE_STEPS}", input="\n".join(steps[side]) + "\n")
-
     first_player = "Tester1"
     if args.names:
         first_player = dict(pair.split("=", 1) for pair in args.names.split(",")).get("Tester1", "Tester1") if "=" in args.names else args.names + "1"
+    if args.no_hold:
+        now, held, waiting = dict(steps), {side: [] for side in steps}, set()
+    else:
+        now, held, waiting = hold_from_client(steps, first_player)
+    awaited = sorted(waiting)
+    login_by = time.time() + args.client_seconds if waiting else None
+
+    # Where each log stands now: only what comes after belongs to this run.
+    offset = {side: reach.log_size(server) for side, server in sides.items()}
+    for side, server in sides.items():
+        if now[side]:
+            reach.append(server, "\n".join(now[side]) + "\n")
+
     noted = []
     done = set()
     misses = []
@@ -401,22 +611,27 @@ def main():
         while time.time() - started < args.timeout and len(done) < len(sides):
             for side, server in sides.items():
                 try:
-                    text = ssh(server, f"tail -c +{offset[side] + 1} {REMOTE_LOG} | head -c 4000000")
+                    data = reach.log_from(server, offset[side])
                 except (RuntimeError, subprocess.TimeoutExpired):
                     continue
-                offset[side] += len(text.encode("utf-8", errors="replace"))
-                text = carried[side] + text
+                offset[side] += len(data)
+                text = carried[side] + data.decode("utf-8", errors="replace")
                 lines = text.split("\n")
                 carried[side] = lines.pop()
                 for line in lines:
                     if "Server script" in line or "not met after" in line:
                         log_all[side].append(line)
-                    # Only a wait that ran out, as in the mod's own runner. A step that "failed" (a tp of a player who is
-                    # not on this server yet) is how some scenarios mark time, and passes there too; those are kept as notes.
-                    if "not met after" in line:
-                        misses.append(f"{side}: {line[-240:]}")
-                    elif re.search(r"Server script: .* failed$", line) or "Server script: unknown step" in line:
-                        noted.append(f"{side}: {line[-200:]}")
+                    for user in list(waiting):
+                        if logged_in(user).search(line):
+                            waiting.discard(user)
+                    # A wait that ran out is a miss, as in the mod's own runner. A step that "failed" (a tp of a player
+                    # who is not on this server yet) is how some scenarios mark time, and passes there too: those are
+                    # kept as notes, and --strict makes them a fail.
+                    what = classify(line)
+                    if what and what[0] == "miss":
+                        misses.append(f"{side}: {what[1]}")
+                    elif what:
+                        noted.append(f"{side}: {what[1]}")
                     found = re.search(r"Server script: note (.*)$", line)
                     if not found:
                         continue
@@ -428,6 +643,15 @@ def main():
                         start_client(words[1], words[2] if len(words) > 2 else first_player)
                     elif words[0] == "expect":
                         expects.append({"user": words[1], "until": time.time() + float(words[2]), "text": " ".join(words[3:])})
+            if login_by is not None and not waiting:
+                # Every client the scenario starts first has its player in the world: the rest of both sides goes now.
+                login_by = None
+                for side, server in sides.items():
+                    if held[side]:
+                        reach.append(server, "\n".join(held[side]) + "\n")
+            elif login_by is not None and time.time() > login_by:
+                login_by = None
+                misses.append(f"client {', '.join(sorted(waiting))} did not log in within {args.client_seconds} s; the steps after `note client` were not sent")
             for expect in list(expects):
                 client = clients.get(expect["user"])
                 heard = client and expect["text"] in client["log"].read_text(errors="replace")
@@ -441,7 +665,7 @@ def main():
                 # later wait's limit. The cleanup at a scenario's end goes with it, so the caller puts back any
                 # cluster-wide rule the scenario changed.
                 break
-            time.sleep(2)
+            time.sleep(1 if reach.local else 2)
     finally:
         for client in clients.values():
             try:
@@ -457,14 +681,17 @@ def main():
         # What is left of it would hold the pair's scripts until every wait had run out.
         for server in sides.values():
             try:
-                ssh(server, f"echo abort >> {REMOTE_STEPS}")
-            except (RuntimeError, subprocess.TimeoutExpired):
+                reach.append(server, "\nabort\n")
+            except (RuntimeError, subprocess.TimeoutExpired, OSError):
                 pass
-    record = {"scenario": args.scenario, "west": args.west, "east": args.east, "result": "pass" if not misses else "fail", "seconds": seconds,
-              "steps": {side: len(lines) for side, lines in steps.items()}, "misses": misses[:20], "dropped": dropped, "shiftZ": args.shift_z, "unshifted": unshifted[:20], "nudgedX": nudged[:20], "stepsThatFailed": len(noted), "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))}
+    failed = bool(misses) or (args.strict and bool(noted))
+    record = {"scenario": args.scenario, "west": args.west, "east": args.east, "result": "fail" if failed else "pass", "seconds": seconds,
+              "steps": {side: len(lines) for side, lines in steps.items()}, "misses": misses[:20], "dropped": dropped, "shiftZ": args.shift_z,
+              "unshifted": unshifted[:20], "nudgedX": nudged[:20], "strict": bool(args.strict), "stepsThatFailed": len(noted), "failedSteps": noted[:20],
+              "isolated": not args.no_isolate, "heldFor": awaited, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))}
     (out / "result.json").write_text(json.dumps(record, indent=1) + "\n")
     print(json.dumps(record))
-    return 0 if not misses else 1
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

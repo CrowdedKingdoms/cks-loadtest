@@ -1,6 +1,6 @@
 # ck-mc-load
 
-One process that flies many offline Minecraft 26.3 clients. It replaces a pile of LoadWalker JVMs for a mesh climb. Each bot is one TCP connection inside this process. The process does not chat, break blocks, or speak CK's UDP protocol.
+One process that plays many offline Minecraft 26.3 clients. It replaces a pile of LoadWalker JVMs for a mesh climb. Each bot is one TCP connection inside this process. A `seam` or `triangle` bot flies. A `wander` bot walks on the ground, and flies when it is rallied or an `altitude` is set. A `stand` bot stands on the ground. A bot that walks keeps off what a player would ("Hazards"), and knows when the server holds it in one place ("Held in one place"). A bot on the ground can be given a role: it digs and builds, pours and takes up water and lava, throws levers and lays redstone dust, hits mobs, or drops and picks up items ("Activities"). The process does not chat, run commands, or speak CK's UDP protocol.
 
 The source is `cks-loadtest/minecraft/cpp`. Linux waits with epoll and an eventfd. macOS waits with kqueue and a pipe.
 
@@ -8,15 +8,15 @@ The source is `cks-loadtest/minecraft/cpp`. Linux waits with epoll and an eventf
 
 1. Opens a TCP connection and logs in as an offline player. The UUID is Java's `UUID.nameUUIDFromBytes("OfflinePlayer:" + name)`. Load1 is `0992312c-c078-3fb3-907d-03a0edcf65ef`.
 2. Waits for the server's position packet. That feet Y is `walkY`.
-3. Flies `clearance` blocks above that Y (default 8), or at the Y an `altitude` command set. `onGround` is clear and the player-abilities flying bit is set. The server needs `allow-flight=true` or it will kick the bot for flying.
+3. Flies `clearance` blocks above that Y (default 8), or at the Y an `altitude` command set. `onGround` is clear and the player-abilities flying bit is set. The server needs `allow-flight=true` or it will kick the bot for flying. A `wander` bot with no rally and no altitude stands on the ground instead: see "Ground".
 4. Sends, every client tick (50 ms, 20 Hz):
-   - one position packet
-   - forward input, and sprint on alternate 3 s
-   - an arm swing every 40 ticks
+   - one position packet (a bot that flies; a bot on the ground sends one when it has moved, and once a second when it has not: "Standing still")
+   - forward input, and sprint on alternate 3 s (a flying bot)
+   - an arm swing every 40 ticks (a flying bot)
    - a client tick end
 5. In survival, asks to respawn when it dies and flies on from the new position.
-6. Logs in again, after a delay, when its connection is lost after it was placed.
-7. Stops for good at `--max-seconds` (default 180), when told to stop, when it could not get into the world the first time, or when it has used ten rejoins in a row.
+6. Logs in again, after a delay, when its connection is lost: before it was ever in the world ("connect retry") and after ("rejoin").
+7. Stops for good at `--max-seconds` (default 180), when told to stop, or when it has used ten connect retries or ten rejoins in a row.
 
 `--max-seconds` counts from the bot's first tick. Time spent connecting or waiting to rejoin is part of it.
 
@@ -34,13 +34,17 @@ A large clearance in one packet is rejected. On the clearance rule the first mov
 | --- | --- |
 | `seam` | Walk east to about x=2013, pause 4 s, walk west to about x=1986, pause 4 s, repeat, 0.21 blocks a tick (4.2 blocks/s). If the server position does not move toward the target for about 10 s, the bot steps 8 blocks off its Z lane and tries again. |
 | `triangle` | Walk the waypoints in `--waypoints` / `LT_MC_WAYPOINTS`, shaped `x,y,z,side;x,y,z,side;...`, 0.21 blocks a tick. The y in a waypoint is not the fly height. `side` is `east`, `west`, or `north` and only labels the pause. |
-| `wander` | Random headings inside a box. See below. |
+| `wander` | Random headings, inside a box when there is one, on the ground. See below. |
+| `stand` | On the ground where the server put it, not walking. See "Standing still". |
 
 ## Wander
 
-A wandering bot picks a heading and keeps it for 8 to 20 s (160 to 400 ticks, drawn each time). Then it turns 30 to 90 degrees, to the left or the right, and holds again. A turn is never under 30 degrees. It is never over 90, so the bot keeps going roughly the way it was. With turns of up to 180 degrees a bot doubles back half the time and stays near where it started.
+A wandering bot picks a heading and keeps it for 8 to 20 s (160 to 400 ticks, drawn each time), then turns and holds again. How it turns depends on whether a box is in force.
 
-Speed is the `bps` of the bot's `add` line (`--bps`, default 2, never under 0.05), in blocks per second. A `speed` command replaces it for every bot.
+- **With a box** (the rally square, the bot's own box or `bounds`): it turns 30 to 90 degrees, to the left or the right. A turn is never under 30 degrees. It is never over 90, so the bot keeps going roughly the way it was. With turns of up to 180 degrees a bot doubles back half the time and stays near where it started. The headings come from the bot's name through splitmix64.
+- **With no box anywhere**: LoadWalker's wander, so the same name walks the headings the Java bot walks. `java.util.Random` seeded with the name's Java `hashCode`, the first heading drawn on the first tick, a turn of 30 to just under 180 degrees either way, a leg of 160 to 399 ticks, and a step of (`-sin(yaw)`, `cos(yaw)`). The bot logs `Load1 heading yaw=...` at each new leg. Nothing keeps it anywhere: on a mesh give it a box.
+
+Speed is the `bps` of the bot's `add` line (`--bps`, default 2), in blocks per second. A `speed` command replaces it for every bot. Under 0.05 it is 0.05, but for 0: at speed 0 a wander bot stands where it is ("Standing still").
 
 The box, the first of these that is set:
 
@@ -50,9 +54,100 @@ The box, the first of these that is set:
 
 With no box the bot wanders without limit.
 
-At the edge: when the next step would leave the box, the heading is mirrored on that edge and the bot keeps its speed. It never stops there and never steps outside. A bot that finds itself outside (the box changed, or the server moved it) flies straight to the nearest spot one block inside, then wanders. Its hold timer does not run while it is outside.
+At the edge: when the next step would leave the box, the heading is mirrored on that edge and the bot keeps its speed. It never stops there and never steps outside. A bot that finds itself outside (the box changed, or the server moved it) goes straight to the nearest spot one block inside, then wanders. Its hold timer does not run while it is outside.
 
 The random numbers come from the bot's name: FNV-1a of the name seeds a splitmix64 generator. The same name draws the same headings, holds and rejoin jitter on every platform and in every run. The path still depends on where the server puts the bot and on when commands arrive.
+
+Every 2 s (40 ticks) a wander bot that is not rallied, and not standing at speed 0, logs `Load1 wander x=... z=... yaw=... y=... standing`. The last word is `standing` or `in the air` (the on-ground flag it last sent) for a bot on the ground, and `flying` for one that flies. At 250 bots that is 125 lines a second in the journal.
+
+## Ground
+
+A `wander` bot that is not rallied, with no `altitude` set and not on its way back from one, stands on the ground, and a `stand` bot always does. It sends its abilities with the flying bit clear, its position with `onGround` set when its feet are on the ground, no input packet and no arm swing. The server still has to allow flight (`allow-flight=true`, or the flight the mod gives a load-test name): the bot's rises and its walk over water are not a player's physics.
+
+- **Where the ground is.** The bot reads the `MOTION_BLOCKING` heightmap of every chunk the server sends (type id 4; 256 columns of 9 bits packed 7 to a long, 37 longs; the value plus the world's lowest Y is the first free Y of the column). It drops a chunk when the server forgets it, and forgets them all on a respawn packet and on a new connection. It stands on the highest column under its four corners, 0.3 blocks each way, the same support the mod's heightmap snap uses. Leaves and water count: a bot walks over treetops and across the surface of a lake.
+- **The blocks around the surface.** Of each chunk the bot also keeps the sections its surface is in: from 4 blocks under the lowest column to 4 over the highest, six sections at the most, as the palette and packed indices the server sent. The 100 bots of the local runs took 0.2 MB each for it. Block updates and section updates change what is kept, and a column's first free Y follows them: a block set on the ground raises it, a block dug lowers it to the next one the heightmap counts. Deeper than that, and higher, the bot knows nothing.
+- **Standing.** A bot at rest says its feet are a millionth of a millimetre (1e-9) into the ground, and says it is on the ground from the tick after it comes to rest. The server takes a player to stand on something only after a downward move that the ground stopped, and it looks before it makes the move. A bot that lands exactly on the surface is never stopped by it; the game then logs `standing on air - force-sending blocks below` for it every 10 s and the mod counts its moves toward a heightmap snap. With this, 100 bots brought 36 such lines in 8 minutes; before, each bot brought one every 10 s.
+- **On water and lava.** When every column under the bot at its height has a fluid on top, the bot does not say it is on the ground: nothing is under its feet.
+- **Falling.** When the ground under it is lower, the bot falls with the game's gravity (each tick the speed grows by 0.08 and is multiplied by 0.98, to at most 3.92 a tick) and lands on the column. A bot new to the world at y 210 is on the ground about 3 s later. The tick after it lands it stands and says it is on the ground before it steps down again: the server adds a fall up until a player says that, and one short drop after another without it is one long fall to the server. On a natural slope 30 bots that could be hurt were hurt 397 times in 3.5 minutes that way, and once with this.
+- **Rising.** When the ground ahead is higher, the bot stops, rises 0.4 blocks a tick where it stands, and steps forward once its feet are level with the column. The server puts back a player whose move ends inside the side of a block, so the bot never moves into a column that is higher than its feet.
+- **No chunk yet.** Before the first chunk, the server's Y is the ground. A bot placed with no chunk in waits for them up to 2 s (40 ticks) before it walks without: the chunks follow the position, and a bot that walked at once walked blind off the edge it was put beside. Over a column whose chunk has not arrived the bot keeps its height.
+- **Put back from a rise.** When the server puts the bot back within 6 ticks of a rise, the bot rises again. That happens after a server falls behind: it then takes a run of the bot's moves in one tick, and the mod's check for a player standing on air, which looks at where the player was before the move, stands a bot that was half way up a step back down. On the local pair a 2.5 s stop of both servers stood 26 of 100 bots down; each rose again at once.
+- **Under a roof.** The heightmap is the top of the world, so a bot the server placed in a cave or under a tree would rise into the block over its head. A second put-back from a rise within 3 s (60 ticks) of the first is taken for that: the bot walks on at the server's Y for 10 s (200 ticks), or until the ground ahead is at or below its feet, and then goes by the heightmap again.
+- **Something the heightmap does not count.** Snow more than one layer deep, a lily pad, a carpet, an azalea, a flower pot and a few more have a collision box and are not in the heightmap (the game's block tag `blocks_motion_in_heightmap`), and a fence or a wall is a block and a half high. Where the bot keeps the block, it takes such a column to be a block higher and does not say it stands there. Where it does not, the game would put it back: a bot put back from a step on level ground rises one block where it stands, walks on at that height for the rest of 12 ticks without saying it is on the ground, and comes down on the far side. No bot met either in the local runs.
+- **The ground went down.** A change the bot was not told of, or one below what it keeps, can leave its heightmap too high. A bot that says it stands a block above the real ground would be put down by the mod's heightmap snap. When the server's position is up to two blocks under the heightmap at that spot, the bot lowers the columns under its corners to it and walks on from there. No bot met this in the local runs either.
+- **A server position** (a teleport, a refused move, a respawn) is the new start: the bot waits 2 ticks and walks on from there.
+- **Held in place.** If the bot is within 2 blocks of where it was 10 s (200 ticks) ago, it logs `Load1 wander unstick`, takes a new heading and hops: up 1.25 blocks and down again over 12 ticks, still walking. Ticks spent rising, standing still for an action, standing in front of something it keeps off, and ticks of a bot that does not walk do not count. A bot the server puts back again and again is found sooner, by the put-backs: "Held in one place".
+- **Walled in.** After three such hops in the same place the bot breaks the block over its head, when a bare hand can do that in 20 s, and one more after each further hop. This happened in the local runs: lava left to flow met water and set as cobblestone over a bot standing in it. The line is `Load65 act escape dig 1928 73 35 ok`, and `stats` counts the digs as `act_escapes`. It took that bot 40 s to the first block. A bot that cannot be hurt is the one this happens to: one that can dies in the lava and respawns.
+- **The server's abilities packet.** The mod sets a load-test name flying when it joins and each time another server takes it over a line. When that packet's flying bit is not the one the bot last sent, the bot sends its own abilities again.
+- **Other dimensions.** The lowest Y is -64, the overworld's, and 0 when the login or respawn packet names `minecraft:the_nether` or `minecraft:the_end`. A dimension of a data pack with another lowest Y would be read as the overworld.
+
+`rally` and `altitude` take a wander bot off the ground: it sends the flying bit again and flies as before. `unrally` and `altitude off` put it back, once it is down at its clearance height.
+
+## Hazards
+
+A bot that walks looks at the ground ahead before each step, in the blocks it keeps ("The blocks around the surface"), and does not take a step a player would not. `hazards off` (`--hazards off`) turns all of it off; it is on unless set.
+
+| It keeps off | What counts | `stats` |
+| --- | --- | --- |
+| Lava | A column that ends in lava, or has lava at the bot's feet or head. | `haz_avoided_lava` |
+| Fire | Fire, soul fire, a campfire. | `haz_avoided_fire` |
+| Magma | A magma block to stand on. | `haz_avoided_magma` |
+| Cactus | A cactus, whatever its height. | `haz_avoided_cactus` |
+| Sweet berries | A sweet berry bush. | `haz_avoided_berry` |
+| Powder snow | Powder snow to stand on. | `haz_avoided_powder_snow` |
+| A drop | Ground more than three blocks under where the bot stands. | `haz_avoided_drop` |
+| Deep water | Water two blocks deep or more with no ground at its surface, or a block over it, within 6 blocks. | `haz_avoided_water` |
+
+- **Onto or beside.** The bot's box is never over a harmful column, and a step never brings it nearer to one that is in the column the step ends in or the eight around it. So it stops a column short. A harmful block counts from three blocks under the bot's feet (a pool at the foot of a bank) to its head.
+- **In it already.** A bot the server put down in lava, or that lava came to, may step any way: every step is the way out. One that stands beside something may walk along it and away from it.
+- **A refused step.** The bot stands that tick and walks another way for 2 s: a quarter turn to one side, then an eighth more each time that way is no good either. Refused on every side, it stands 2 s and looks again. A mob or an item it was walking to is given up.
+- **A drop** is measured from where the bot stands; in a fall, from where the fall began, so that it does not walk on down a flight of ledges in one fall; and after a server position or a hop, from where it is.
+- **Boxed in by drops.** The heightmap walks a bot up anything, a treetop among them, and it would then stand there for good. When for a minute it has not been more than 8 blocks from the first drop it met, and met four or more with never 20 s between two, it takes one of ten blocks or less: that costs a bot that can be hurt up to 7 of its 20 health, not its life. The line is `Load1 boxed in by drops, takes one of 6`. From a top more than ten blocks up it does not come down.
+- **Hurt by the world.** A damage event about the bot itself that names nobody (lava, fire, a cactus, cold), or less health with no damage event at all: with something harmful in the nine columns around it, the bot walks straight away from it for 2 s (`Load1 hurt, steps away`); with nothing it can see, it walks back the way it came, along the places it stood in the last few seconds (`Load1 hurt, steps back`). `stats` counts both as `haz_retreats`. A mob's blow names the mob and does not move the bot. Its own landing from more than three blocks is not stepped back from.
+- **Cost.** One look when the bot's step ends in a new column or a block near it changed: nine columns, five blocks each at the most. Nothing between. A count goes up once each time a bot comes up to something, not once a tick.
+
+What it does not do: find a way round. A bot whose box lies beyond a drop of more than three blocks, or the far side of a lava field, walks along the edge and turns, and may never get there. Bots still walk across water with a shore near, and up any height ("Rising"). Under a roof ("Under a roof") the bot looks for harmful blocks at its own height and knows nothing of drops.
+
+On the local pair (30 Nov 2026): a stone platform of 64 by 64 blocks with a ravine 25 deep, a terrace 6 down, two lava pools, fire, magma, cactus, berries, powder snow and a pond, 60 bots that can be hurt at 4 blocks/s for ten minutes. Deaths by the server's messages:
+
+| | Before (dev 3a19a83) | After |
+| --- | --- | --- |
+| fell from a high place | 1,112 | 0 |
+| tried to swim in lava | 288 | 0 |
+| burned to death | 106 | 0 |
+| was doomed to fall | 96 | 0 |
+| others (flames, cactus, berries, magma) | 5 | 0 |
+| in all | 1,607 | 0 |
+
+Before, one bot died 151 times: it respawned two blocks from the ravine and walked in again every 4 s. After, the bots came up to lava 1,358 times, fire 562, magma 626, a cactus 364, berries 448, powder snow 300 and a drop 2,206, and stepped away from a hurt 8 times. A second run after, with 34 bots new on the platform and 26 walking in over the hills around it, also had no death; 48 times a bot boxed in took a drop of 4 to 10 blocks.
+
+## Held in one place
+
+A server puts a player back when a move ends inside a block. A bot shut in by blocks it cannot see, or that other bots built, was put back at nearly every move for a whole run on the cloud (228,021 positions for one bot in an hour). The bot now knows it, works its way out, and says so.
+
+- **Held.** Twenty server positions within 10 s (200 ticks), none more than 2 blocks from the first. The line is `Load1 stuck at 8 64 8 (20 put-backs in 61 ticks)`. `stuck_total` goes up by one and `stuck_now` counts the bot until it is free. Its role's actions wait.
+- **The ways out, in order.** `Load1 stuck: turn`: four headings a quarter turn apart, the first back the way it came, 1.5 s each. `stuck: jump`: the same four with a hop each. `stuck: dig`: the block over its head, then east, south, west and north the two blocks it would walk through, each when a bare hand breaks it in 20 s (stone is 7.5 s), and 2 s of walking that way after each. `stuck: asks to be moved from 8 64 8`: it stands, sending what a standing player sends, and `list stuck` names it and the block it stands in (`ok Load1:8;64;8`), so that the tooling can teleport it. Ten seconds on, not moved, it logs in again (`Load1 rejoin 1 after: stuck`): a fresh login sends it the world as it is now. Still held after that, it stands, and tries the whole round again every 30 s without another login.
+- **Free.** Three blocks from the spot with no server position for a second: `Load1 free: turn` (or `jump`, `dig`, `rejoin`). A server position three blocks or more from the spot: `free: moved`. A death: `free: respawn`.
+- **For a run.** `stuck_now` is how many bots are held at this moment. A run that measures can wait for 0, or teleport the names of `list stuck`.
+
+On the local pair a bot shut in a hollow box of stone by the console (`fill ... stone hollow` around it) was found held after 20 put-backs in 7 s, turned, hopped, broke the lid and the two blocks of the east wall (7.5 s each by hand) and was free 45 s after it was shut in, with 93 server positions in all.
+
+## Standing still
+
+What the game's own player sends at the end of a tick (26.3, `LocalPlayer.sendPosition` and `Minecraft.tick`), which every bot on the ground now sends:
+
+- the end of the tick, every tick;
+- its position, when it is more than 0.0002 of a block from the last one sent, or 20 ticks have gone by without one;
+- its heading, when it has turned; position and heading in one packet when both;
+- the on-ground flag alone, when only that changed;
+- its input and its sprinting only when they change, which for a player standing still is never.
+
+So a player standing still sends one position a second and twenty tick ends, and a walking one a position a tick, with its heading only when it turns. A bot standing at its work, in front of something it keeps off or waiting to be moved sends the same. After a server position the bot answers it and sends position and heading in full once, as the game does.
+
+`path=stand` is a bot that only stands: it comes down onto the ground where the server put it and stays. `speed 0` (or `bps` 0 on its `add` line) does the same to a `wander` bot, and `speed off` or another speed sets it walking again. A standing bot keeps its role, and acts on what is in its reach. A `stand` bot does not go to a rally and takes no `altitude`; a wander bot at speed 0 leaves the ground for both and hovers where it is.
+
+Bots that fly (`seam`, `triangle`, a rally, an `altitude`) still send a position every tick: they move every tick, but for the 4 s pauses of `seam` and `triangle`.
+
 
 How much of a box a bot sees depends on its speed. Measured with the wander code alone, 5,000 names, a 400 x 400 box, 20,000 ticks (1,000 s), starting 100 blocks from a corner, counting names that entered all four quadrants:
 
@@ -66,13 +161,84 @@ How much of a box a bot sees depends on its speed. Measured with the wander code
 
 At 2 blocks/s a bot flies 2,000 blocks in that time, in legs of 16 to 40 blocks. Raise the speed to cross a large grid.
 
+## Activities
+
+A `wander` bot on the ground can have a role. It keeps its wander path and, at the rate set, does one thing a player does: every action is a packet the game's own client sends, and counts as done only when the server shows its effect. A bot that flies (a rally, an `altitude`) does nothing until it is back on the ground, and what it was doing is dropped. `seam` and `triangle` bots never have a role.
+
+```text
+activity blocks=0.25,fluids=0.05,redstone=0.05,mobs=0.15,items=0.10
+activity-rate 12
+activity-flow 0.1
+activity-points redstone 1996,64,-40;2003,64,-40
+activity off
+```
+
+| Command, flag | Reply | What it does |
+| --- | --- | --- |
+| `activity role=share[,role=share...]`, `--activity` | `ok` | The share of the bots given each role: `blocks`, `fluids`, `redstone`, `mobs`, `items`. The rest are idle and only wander. Each share is 0 to 1 and they add up to 1 at the most. It applies to the bots there are and the ones added later. |
+| `activity off` | `ok` | Every bot is idle again. |
+| `activity-rate N`, `--activity-rate` | `ok` | Actions a bot starts in a minute, 0.1 to 600. 12 unless set. |
+| `activity-flow S`, `--activity-flow` | `ok` | The share of the fluids a bot pours that it leaves to flow, 0 to 1. 0.1 unless set. Not in the first contract: it is the "configurable share" of the fluids role. |
+| `activity-points role x,y,z;x,y,z;...` | `ok points=N` | Block coordinates for a role. `redstone` bots click the ones in their reach. No bot of any role digs, builds or pours within 6 blocks of a point of any role, so a stage named here is not taken apart. `activity-points role off` takes them away. Control socket only. |
+
+**Which bot gets which role.** By its name, the same in every process and every run. A name that ends in a number (`Load17`) is placed by that number: the number times the golden ratio's fraction, 0.618..., keeps its fraction, and the shares are laid end to end from 0 in the order `blocks`, `fluids`, `redstone`, `mobs`, `items`. Bots 1 to N then split by the shares to within 3 bots whatever N is, and so does any other run of numbers, such as the 250 of one generator. A name with no number goes by its hash. The bot logs `Load17 role blocks` when its role changes, and its status line carries `role=`.
+
+**When.** The first action comes a random part of an interval after the role is given. After that a bot starts one every 60 / rate seconds, 30% either way, drawn each time. It acts only from a rest: not while rising, falling, hopping or within two ticks of a server position. While it digs, builds, pours, clicks or lays dust it stands still until that is settled. When nothing is in reach it looks again every half second, and after a whole interval gives the turn up and counts `act_skipped_no_target`. When it has no item for the action it counts `act_skipped_no_item` and waits a whole interval.
+
+**Where.** Only at a block or a mob inside the box in force (the bot's own, or `bounds`) and inside the grid, when there is one. Blocks within 4 blocks of its eyes; mobs within 3.
+
+**Sequence numbers.** Every dig, build, pour and click carries the next sequence number of the connection, from 1. The server acknowledges the highest one it handled each tick (`ClientboundBlockChangedAckPacket`), after it has sent what the block is now. The bot never changes its own copy of the world ahead of the server: it settles an action from the block updates it gets. Once the acknowledgement is in, the effect has 2 s (40 ticks) to show, since a block in another server's chunks is changed there and mirrored back; then the action is `refused`. With no acknowledgement it is refused 5 s after its last packet.
+
+| Role | What the bot does | Counts as `ok` when |
+| --- | --- | --- |
+| `blocks` | Digs and builds in turn. It digs the top block of a column in reach, never one its own box is over or beside: `START_DESTROY_BLOCK`, then `STOP_DESTROY_BLOCK` as many ticks later as a bare hand takes plus one (dirt 15, grass block 18, leaves 6, a log 60). A block with no hardness, and any block in creative mode, is the start alone. Only whole cubes with no block entity that a hand breaks in 6 s (120 ticks); stone, at 150, is left. It builds with the first hotbar stack that places a whole cube: `USE_ITEM_ON` on the middle of the top face of such a column, the air over it empty. With no such stack the build is skipped and the next turn is a dig. | The block dug is no longer there; the block built on shows a block. |
+| `fluids` | With a water or lava bucket in the hotbar: looks at the middle of the top face of a block in reach and at least 2 blocks away, the line of sight all air, and uses the bucket (`USE_ITEM` with that yaw and pitch; the server looks along it). One second (20 ticks) later it looks into the source and uses the empty bucket to take it up. A share of the pours (`activity-flow`) is left; the bot remembers its last 8 and never takes those up. With only an empty bucket it takes up a source in reach that is not one of those: the sea, a river, another bot's. | The block over the one looked at is that fluid; the source taken up is no longer a source. A pour and its taking up are two actions. |
+| `redstone` | One of what is there, chosen evenly: a click on a point the operator named that is in reach (the one this bot used longest ago); a click on a lever or a button among the blocks it keeps; laying dust on a whole block beside redstone wire, with redstone from the hotbar; breaking the dust it laid last. It clicks with an empty hand slot, or one whose item neither places a block nor is a bucket, so nothing is built on what it clicks. | The clicked block's state changed (for a block the bot does not keep: the server acknowledged and sent the block again); the dust is wire; the dust is gone. A button that is still down counts as refused. |
+| `mobs` | When a hit is due and a mob is within 12 blocks it walks to it in place of its wander step. Within 3 blocks it sends `ATTACK` with the entity id and then `PUNCH`, in that order: the swing resets how hard the next hit lands. Mobs are the entity types that have health, but for players, armor stands and mannequins, from the spawn, move, position and remove packets since the bot got the role. | The server sends a damage event for that entity that names this bot as the cause, within a second. |
+| `items` | Takes the next hotbar slot that holds something in hand (`SET_CARRIED_ITEM`) and drops one item (`DROP_ITEM`). It walks to any item entity within 8 blocks that has lain 45 ticks, in place of its wander step. | An item entity appears within 1.6 blocks of the bot inside 1.5 s. Picking up is counted apart, as `act_items_picked`. |
+
+**What a hit is.** When a mob is hurt, a 26.3 server sends everyone who is shown it `ClientboundDamageEventPacket`: the entity, the kind of damage, and who caused it (an entity id plus one, 0 for nobody). It sends `ClientboundHurtAnimationPacket` only to a player who was hurt, about that player, so it never tells of a mob. The bot counts a hit `ok` when the damage event names the mob and the bot itself. A mob hurt in that second by someone else, by a fall or by the sun is not this bot's hit. A mob in the half second after any hit is not hurt again by one no harder, so two bots on one mob cannot both count. The line says what was hit and where: `Load1 act mobs hit entity 1445633 cow dist=2.41 mob=1999,70,-3 me=2001,70,-2 ok`.
+
+**Over a line.** A mob in a neighbour's chunks is shown as a copy, with the same entity id. A hit on a copy is passed to the mob's own server, where the player's ghost strikes it, and the damage event comes back naming the player. On the local pair 96 hits in three minutes went that way (`ghosthit` in the mod's seam meter), 95 took health off the mob, and the bots counted them: one bot had 13 of its 14 hits over the line and counted all 14.
+
+**Mannequins.** The mod shows the players of other servers as mannequins made only of packets. A blow at one calls the arena hub and hurts nobody. The bots used to take them for mobs; they no longer do. A cloud run counted 3 to 6% of its hits (104 of 1,692, 61 of 2,028) while each of its servers showed 104 to 118 such mannequins. That those hits were at mannequins is likely and not shown: the line did not say then what was hit.
+
+**What the mod does with a drop.** On a CrowdyCraft server a plain item a player throws goes to the region's hub and is shown to everyone as a still item entity a step in front of the player; walking over it asks the hub for it. The in-memory CK of a local server has no such hub call and refuses the drop (`Shared drop refused: NotFound no fake for region.drop`), which the bot counts as refused. Locally the role was checked with an item the mod leaves to the game (one with a changed component: `stick[max_stack_size=32]`). On a hub drop the bot counts a pick-up when an item it stands on goes away, since the game's own pick-up packet does not come.
+
+**What a bot keeps.**
+
+- **Inventory.** The 41 slots of the player's inventory, item and count, from the container content, container slot, player inventory and held slot packets. Only the hotbar is used. A stack with changed components is read when they are ones with a simple form (damage, max damage, max stack size, repair cost, unbreakable, glint override); with any other the bot knows that stack and loses the slots after it in the same packet until they are sent again. The stack in the hand after a drop is counted down by the bot: the server does not send it.
+- **Blocks.** See "Ground". The roles look at a few hundred blocks around the bot when a turn comes, nothing between turns.
+- **Entities.** Only for `mobs` (types with health) and `items` (item entities), at most 512, with type and position. A bot of another role reads no entity packet. The role is known from the moment the bot is added, so the entities a server sends with the join are kept. A role given later (`activity` on bots already in the world) starts with none: entities that were there before are not known until they are sent again.
+- **Game mode.** From the login and respawn packets and the game event.
+
+**Ids.** `include/GameIds.hpp` holds the block states (35,723, as runs of flags: in the heightmap, air, replaceable, whole cube, collides, fluid, source, block entity, taller than a block), the blocks (first state, state count, default state, hardness, needs a tool), the items (the block each places), the entity types (has health, size), the data component types and the menus, each in the order the game's registries number them on the wire. It is written by `tools/DumpGameIds.java`, which starts the game's own registries and prints them; the heightmap flag comes from the block tag files in the jar. To write it again for another version:
+
+```bash
+S=<a server folder that has started once>
+java -cp "$S/versions/26.3/server-26.3.jar:$(find $S/libraries -name '*.jar' | tr '\n' ':')" \
+     minecraft/cpp/tools/DumpGameIds.java > minecraft/cpp/include/GameIds.hpp
+```
+
+It needs the Java the game runs on (25). `protocol_test unit` fails when the file is for another protocol than `PacketIds.hpp`. The packet layouts were read from the 26.3 server's handlers and codecs, decompiled from the jar Fabric Loom keeps for the mod.
+
+**Limits.**
+
+- A bot of `blocks` never digs down under itself, and neither digs nor builds on a column its box is over. Over hours the ground still becomes holes and stubs.
+- Lava left to flow sets fire to things and, where it meets water, makes stone. A bot that cannot be hurt can be walled in ("Ground", "Walled in"). `activity-flow 0`, or a kit with no lava bucket, avoids it.
+- A fluids bot whose bucket is empty, with no water or lava near that it did not leave itself, has nothing to do until it walks to some.
+- `redstone` does not place redstone blocks. `items` does not open containers. The off hand and the rest of the inventory are not used: an item that is not in the hotbar is not there for the bot.
+- An item that appears beside an `items` bot within 1.5 s of its drop counts for that drop, whoever dropped it.
+- Digging takes the time of a bare hand whatever is held. With a tool the server is done sooner and the bot waits the rest.
+- A dig is timed for feet on the ground. A `blocks` bot on water does not dig.
+
 ## Altitude
 
-Without an `altitude` command the bot flies at the last server feet Y plus its clearance, as before.
+Without an `altitude` command a `seam`, `triangle` or rallied bot flies at the last server feet Y plus its clearance, as before, and a `wander` bot walks on the ground.
 
 `altitude y` makes every bot fly at feet Y `y`. A bot moves toward that Y by at most 0.4 blocks a tick (8 blocks/s) and then holds it. When the server sends a position, the climb starts again from the server's Y.
 
-`altitude off` goes back to the clearance rule. A bot that is not at its clearance height moves there by at most 0.4 blocks a tick. Once there it follows the clearance rule again, and a new server position is again answered with the whole clearance in one move.
+`altitude off` goes back to the clearance rule. A bot that is not at its clearance height moves there by at most 0.4 blocks a tick. Once there it follows the clearance rule again, and a new server position is again answered with the whole clearance in one move. A `wander` bot then clears its flying bit and falls to the ground from there.
 
 ## Survival
 
@@ -99,7 +265,9 @@ A bot that has been placed at least once logs in again when it loses its connect
 - After ten attempts in a row the bot ends with `Load1 closed: <reason> (10 rejoins used)`.
 - A bot waiting to rejoin has no socket. `stats` counts it as `connecting`.
 
-A bot that was never placed does not rejoin. It ends with `Load1 closed: <reason>`. `stop`, `stop-all`, the maximum runtime, a server that asks for encryption, and a transfer packet that names no usable host also end a bot for good.
+**The first connect.** A bot that has never been in the world and loses its connection (refused, closed at login by a server that is still coming up, a disconnect in login or configuration) connects again the same way: the same waits, up to ten times, to the host and port of its `add` line. The line is `Load1 connect retry N after: <reason>`, and `stats` counts these as `connect_retries`, apart from `rejoins`. After the last it ends with `Load1 closed: <reason> (connect retries used: 10)`. `connect-retries N` (`--connect-retries`, 0 to 10) sets how many; with 0 such a bot ends at once, as every bot used to. A login disconnect's line carries what the server said, up to 120 characters: `login disconnect {"translate":"multiplayer.disconnect.not_whitelisted"}` will not pass by itself, and is tried ten times all the same. On the local pair, 8 bots added one second after a server was started again were all in play 50 s later, after two or three retries each (`connect failed` while nothing listened, then `connection closed` from the server that was not ready).
+
+`stop`, `stop-all`, the maximum runtime, a server that asks for encryption, and a transfer packet that names no usable host end a bot for good.
 
 ## Crossing counter
 
@@ -130,18 +298,32 @@ These are the lines to count.
 | `Load1 connecting to 127.0.0.1:25599` | TCP connect started. Printed again for a followed transfer and for a rejoin. |
 | `Load1 login packet, waiting for a position` | Configuration finished, play started, no position yet. |
 | `Load1 at 1990.5000 74.0000 -55.0000` | The server's position packet. x y z are feet, four decimals. This is the line whose x changes side on a crossing the server confirms with a position packet. |
-| `Load1 phase=play placed=1 x=... y=... z=... walkY=... dir=east ... transfers=N rejoins=N deaths=N crossings=N path=seam` | Still in play. Printed once when the bot is first placed on a connection, then every 30 s (600 ticks). Each bot has its own offset into those 600 ticks, taken from its name, so the bots do not all print in the same tick. `y` is the fly height. The four counts are this bot's own. |
+| `Load1 phase=play placed=1 x=... y=... z=... walkY=... dir=east ... transfers=N rejoins=N deaths=N crossings=N path=seam` | Still in play. Printed once when the bot is first placed on a connection, then every 30 s (600 ticks). Each bot has its own offset into those 600 ticks, taken from its name, so the bots do not all print in the same tick. `y` is the fly height, or the feet of a bot on the ground. The four counts are this bot's own. A `wander` bot's line has `heading=<yaw> ground` or `heading=<yaw> flying`, and `role=<role>`, after `walkY`. |
+| `Load1 heading yaw=168.691513` | A wander bot with no box started a new leg. |
+| `Load1 wander x=... z=... yaw=... y=... standing` | Every 2 s for a wander bot that is not rallied. See "Wander". |
+| `Load1 wander unstick` | A bot on the ground has been within 2 blocks for 10 s. It hops and takes a new heading. |
+| `Load1 keeps off lava at 1870 28` | The bot did not take a step: what was there (`lava`, `fire`, `magma`, `cactus`, `berry`, `powder_snow`, `drop`, `water`) and the column the step ended in. At most one such line per bot in 5 s; `stats` counts every time. |
+| `Load1 hurt, steps away` / `Load1 hurt, steps back` | The world hurt the bot: it walks away from what it sees, or back the way it came. |
+| `Load1 boxed in by drops, takes one of 6` | A minute on a top with drops all round: the bot goes down one of ten blocks or less. |
+| `Load1 stuck at 8 64 8 (20 put-backs in 61 ticks)` | The server keeps putting the bot back at that block. |
+| `Load1 stuck: turn` / `stuck: jump` / `stuck: dig` / `stuck: rejoin` | The way out it is trying now. `rejoin`: it has logged in again and walks. |
+| `Load1 stuck: asks to be moved from 8 64 8` | Nothing worked. It stands, and `list stuck` names it. Written again each time it comes back to standing. |
+| `Load1 free: dig` | No longer held, and how: `turn`, `jump`, `dig`, `rejoin`, `moved` (a server position elsewhere), `respawn`, `ended`. |
+| `Load1 role blocks` | The bot's role changed. |
+| `Load1 act blocks dig 1990 63 -55 ok` | One action settled: the role, what it was (`dig`, `place`, `pour`, `scoop`, `toggle`, `dust`, `undust`, `hit`, `drop`), the block it shows at (for a mob `hit entity N cow dist=2.41 mob=x,y,z me=x,y,z`: its kind, how far from the bot's eyes, and the blocks the mob and the bot stood in; nothing for a drop), and `ok` or `refused`. At 12 actions a minute, 250 bots write 50 of these a second when all have a role. |
+| `Load1 act escape dig 1928 73 35 ok` | A walled-in or held bot broke a block to get out. |
 | `Load1 east pause start` / `Load1 east pause done east_pauses=1` | Reached the east end of `seam` or a triangle point labeled east. Same shape for `west` and `north`. A pause by itself is not a crossing. |
 | `Load1 blocked at x=1990.5000` | Server x has not moved toward the target. The bot is about to change Z lane. |
 | `Load1 transferred to 127.0.0.1:25600` | The server could not keep the connection and named the next one. The bot joins it and keeps playing. |
 | `Load1 reconfigured on the same connection` | The server sent the bot back to configuration. |
 | `Load1 rejoin 1 after: connection closed` | The connection was lost. The bot will log in again after the wait for attempt 1. |
+| `Load1 connect retry 1 after: connect failed` | The same for a bot that has not been in the world yet. |
 | `Load1 died` / `Load1 respawned` | A death, and the position that ended it. |
 | `Load1 respawn packet, waiting for a position` | A `RESPAWN` that was not a death. |
 | `Load1 no position after respawn, flying on` | 3 s passed after a `RESPAWN` with no position. |
 | `Load1 crossed c12->c13` | The bot's grid cell changed on one connection. |
 | `Load1 max runtime (~180s)` | `--max-seconds` ran out. The bot stops. There is no `closed:` line. |
-| `Load1 closed: ...` | The bot ended and will not retry. Reasons include `connect 127.0.0.1`, `connect failed`, `resolve host`, `login disconnect`, `config disconnect`, `connection closed`, `socket error`, `encryption requested`, and any of the rejoin reasons followed by `(10 rejoins used)`. |
+| `Load1 closed: ...` | The bot ended and will not retry. Reasons include `encryption requested`, and what lost the connection last (`connect 127.0.0.1`, `connect failed`, `resolve host`, `login disconnect ...`, `config disconnect`, `connection closed`, `socket error`) followed by `(connect retries used: 10)` or `(10 rejoins used)`. |
 
 A bot ended by `stop` or `stop-all` prints no line. `list closed` shows it as `Load1:stopped`.
 
@@ -188,20 +370,25 @@ Packet ids are already in `include/PacketIds.hpp` for protocol 777 (Minecraft 26
 
 Both have to pass before any bot touches a mesh. Neither needs a Minecraft server. `ctest` runs both.
 
-`protocol_test` prints `protocol_test: ok`. It takes about 15 s. With one argument it runs one section: `unit`, `basics`, `survival`, `rejoin`, `closed` or `mass`.
+`protocol_test` prints `protocol_test: ok`. It takes about two and a half minutes. With one argument it runs one section: `unit`, `basics`, `ground`, `activity`, `hazards`, `survival`, `rejoin`, `closed` or `mass`.
 
 | Section | What it checks |
 | --- | --- |
-| `unit` | Several control lines in one buffer and their replies in order. The `stats` reply. Wander: 64 names stepped 20,000 ticks at 10 blocks/s in a 400 x 400 box never leave it and enter all four quadrants; turns of 30 to 90 degrees; holds of 160 to 400 ticks; a bot outside flies straight in; the same name repeats its path. The altitude ramp. The rejoin schedule. Grid cells with negative coordinates. The respawn packet's bytes. The status line's 600-tick cadence. |
-| `basics` | The offline UUID, framing, one `seam` bot's packets (flying bit, airborne move, forward and sprint input, arm swing), its own log file, and that ten bots in one process stay under one Java walker's 512 MB heap. |
-| `survival` | Against a scripted server: `altitude` climbs 0.4 a tick; a kill of another player is ignored; health 0 brings one respawn request with action 0 and no moves; the respawn position brings player-loaded, the flying abilities and `respawned`; a bot outside its box flies back; a `RESPAWN` with no death waits for a position; with no position the bot flies on after 3 s; the crossing counter and its line. |
+| `unit` | Several control lines in one buffer and their replies in order. The `stats` reply. Wander: 64 names stepped 20,000 ticks at 10 blocks/s in a 400 x 400 box never leave it and enter all four quadrants; turns of 30 to 90 degrees; holds of 160 to 400 ticks; a bot outside flies straight in; the same name repeats its path. LoadWalker's wander for `Load1` against values from Java. The heightmap's packing, a chunk body, the fall and the 0.4 rise. A wander bot given a flat chunk lands on it with the flying bit clear. The game ids: flags of stone, grass, snow, a fence, a water source; what a hand digs in how many ticks; which items place a cube; which entities are mobs. The `activity` spec and the split of 20, 250 and 3,000 bots by it. The bytes of each action's packet. Item stacks, with and without components. The chunk reader: which sections are kept, blocks read back, a column that follows blocks set and dug, a palette that grows from 4 bits to state ids, another dimension, bodies cut short. The altitude ramp. The rejoin schedule. Grid cells with negative coordinates. The respawn packet's bytes. The status line's 600-tick cadence. |
+| `basics` | The offline UUID, framing, one `seam` bot's packets (flying bit, airborne move, forward and sprint input, arm swing), its own log file, and that ten wander bots in one process stand (no flying bit, `onGround` set) and stay under one Java walker's 512 MB heap. |
+| `ground` | Against a scripted server: a wander bot in a pit three blocks deep climbs out and walks on for 13 s inside its box; its feet are never below a column its body is over; it rises at most 0.4 a tick and only while standing still; it never hops when nothing is in its way; it answers the server's flying abilities with its own. A second bot under a roof (heightmap 80, server Y 64, every rise refused) rises a second time and then walks on at the server's Y. A third, put back from a step on level ground, goes over a block higher and does not say it stands meanwhile; stood a block under its heightmap by the server, it stays there. |
+| `activity` | Each role against a scripted server on a flat world with blocks, with the role given after the bot stands. `blocks`: a dig starts with sequence 1 and stops no sooner than 15 ticks later on the same block, the bot standing still; the build is on the middle of a top face with the next sequence; neither is under the bot or outside its box; a dig the server answers with the block as it was counts refused; with no block left the build is skipped and counted; under an `altitude` nothing is done. `fluids`: the bucket is taken in hand, the look meets the middle of a block's top two blocks off at least, the water is taken up 20 ticks later by a look into it, a pour left to flow is never taken up, another's water is. `redstone`: a lever is clicked with an empty hand; a click that changes nothing counts refused; the operator's point is clicked; dust is laid beside a wire and taken up. `mobs`: the cow is hit, not the player, the item, the armor stand or the mannequin that is nearer; `ATTACK` comes before `PUNCH`; a damage event that names the cow and this bot counts ok; a hit with no hurt counts refused, and so does one in whose second the cow is hurt by someone else, by nobody, or another cow by this bot, or a hurt animation comes; a cow that walked off in stepped moves is left alone and one that comes back is hit. `items`: the hand goes to the next full slot, one item is dropped, the bot walks to it and the pick-up is counted; a drop with nothing appearing counts refused. |
+| `hazards` | The look at the ground, with no socket: each harmful block is seen in its column and not in the next; the step beside it is refused from two columns off, straight and across a corner, and so is every step nearer; steps along it, away from it and out of it are taken; lava three blocks down counts and four does not; a drop of six is refused, of three is not, and a walker in the air is not asked; water three deep is waded into near a bank and not 14 blocks from one; a look is kept until a block changes. Then scripted servers. A bot whose cow comes in one write with its join hits it, five bots running (the 400-bot flake). A bot at 4 blocks/s for 12 s in a box with lava, fire, a cactus, magma, berries, powder snow and a pit never has its box over any and never goes down the pit, and with `hazards off` does within 30 s. A damage event that names nobody, and less health with no event, turn the bot back along its path to within half a block of where it was; a mob's blow does not. A bot walled in under a lid is put back at every move into a block: it is found held, turns, hops, digs out through the lid and the east wall and says `free: dig`. A bot put back at every move on open ground goes through the same, asks to be moved, is named by `list stuck`, sends 6 positions or fewer in 4 s of waiting, logs in again, and is freed by a teleport. A bot on a top six blocks up comes down after a minute and not before; on one 16 up it stays. A `stand` bot placed two blocks up comes down and then sends, in 4 s, 3 to 5 positions, 70 to 90 tick ends and nothing else; a wander bot does the same at `speed 0` and walks again after. A bot whose first two connections are closed is in the world on the third, no sooner than 1.4 s and 2.9 s later, with two connect retries and no rejoin counted; with `connect-retries 0` it ends. |
+| `survival` | Against a scripted server: `altitude` climbs 0.4 a tick inside the bot's box; a kill of another player is ignored; health 0 brings one respawn request with action 0 and no moves; the respawn position brings player-loaded, the flying abilities and `respawned`; a bot outside its box flies back; a `RESPAWN` with no death waits for a position; with no position the bot flies on after 3 s; the crossing counter and its line. |
 | `rejoin` | A transfer uses handshake state 3 and keeps a cookie. After the transfer target drops the socket, the bot comes back to the first server no sooner than 1.4 s later, with state 2 and no cookie. A play disconnect is a second rejoin. |
-| `closed` | 300 bots at a closed port all end as closed with a reason, and a capped `list` ends with `...`. |
-| `mass` | 400 bots on two workers are all placed, and the longest tick pass is under 50 ms. `rally` picks the first ten in play. `list` is in add order. |
+| `closed` | 300 bots at a closed port, with no connect retry allowed, all end as closed with a reason, and a capped `list` ends with `...`. |
+| `mass` | 400 bots on two workers, each sent 25 chunks with blocks, an inventory, six cows and six items, every role in use at 600 actions a minute: all placed, every role acts, every one of the mobs bots (about 80) has hit a cow, and the longest tick pass is under 50 ms (3 ms here). Then 400 wander bots with no role, the same limit. `rally` picks the first ten in play. `list` is in add order. |
 
 On Linux the memory line reads `VmRSS` from `/proc/self/status`. On macOS it is the resident size from the Mach task info.
 
-`tests/control_smoke.py [path/to/ck-mc-load]` starts the binary with `--control`, `--threads 2` and `--journal`, opens three control connections, sends 500 `add` lines in one write at a closed local port, and checks every reply, that `stats` on another connection always answers within 100 ms, `list closed`, fifteen commands in one write, the journal, an empty stdout, and that `quit` exits with code 0. It prints `control_smoke: ok`.
+`tests/control_smoke.py [path/to/ck-mc-load]` starts the binary with `--control`, `--threads 2` and `--journal`, opens three control connections, sets one connect retry, sends 500 `add` lines in one write at a closed local port, and checks every reply, that `stats` on another connection always answers within 100 ms, that every bot tried once more before it closed, the names of the `stats` keys, `list closed`, fifteen commands in one write, the journal, an empty stdout, and that `quit` exits with code 0. It prints `control_smoke: ok`.
+
+**The 400-bot test that failed now and then** (`400 active bots: no mobs action in 5 s`). A bot learned its role at its first tick. A server sends the mobs around a player in the same burst as the join, and on loopback that burst is in the bot's socket 1 to 5 ms after the connect, long before a tick that comes every 50 ms: the bot, still without a role, dropped them. Counted in a Linux container with a counter in a copy of the code: of 400 bots, 18 to 44 had a role when their entities came, 5 once with two CPUs, so 2 to 9 of the 80 mobs bots knew of a cow, and the test passed whenever that was not 0. The bots are added twenty every 20 ms against that 50 ms tick, so which of them fall just before a tick is set by how long a sleep overshoots and how fast the machine is. That is how one runner could fail five times running while another passed; what tied it to the commit id was not found. The role is now known when the bot is made, the `hazards` section sends a cow in one write with the join five times running, and `mass` requires every mobs bot to have hit one.
 
 The scripted server in `protocol_test` waits up to 30 s for a bot's packet. On a busy Mac, loopback data has been seen to sit unacknowledged in the sender's queue for more than 5 s while the receiving bot had nothing to read. The test as it was before failed about one run in eight that way, and a probe with plain blocking sockets and none of this code showed stalls of up to 1.6 s. The waits are long so that such a stall delays a run instead of failing it.
 
@@ -219,10 +406,10 @@ The process exits when that bot ends.
 | --- | --- | --- |
 | `--name` | `Load1` | Offline username. |
 | `--host`, `--port` | `127.0.0.1:25565` | Game server. The control socket is not this port. |
-| `--path` | `seam` | `seam`, `triangle`, or `wander`. |
-| `--waypoints` | empty | `triangle`: `x,y,z,side;...`. `wander`: this bot's box, `minX,minZ,maxX,maxZ`. |
-| `--bps` | `2` | Wander speed, blocks per second. |
-| `--clearance` | `8` | Blocks above the last server feet Y. |
+| `--path` | `seam` | `seam`, `triangle`, `wander`, or `stand`. |
+| `--waypoints` | empty | `triangle`: `x,y,z,side;...`. `wander`: this bot's box, `minX,minZ,maxX,maxZ`; with none, and no `bounds`, LoadWalker's headings. |
+| `--bps` | `2` | Wander speed, blocks per second. 0: the bot stands. |
+| `--clearance` | `8` | Blocks above the last server feet Y, for a bot that flies. |
 | `--max-seconds` | `180` | Then the bot stops. |
 | `--log` | off | This bot's own copy of its lines. |
 | `--threads` | `1` | Worker threads. Bots are handed out round-robin. |
@@ -230,8 +417,13 @@ The process exits when that bot ends.
 | `--journal PATH` | off | Every bot's lines go to `PATH` and not to stdout. |
 | `--bounds minX,minZ,maxX,maxZ` | off | The process wander box. |
 | `--grid originX,originZ,cellBlocks,cols,rows` | off | The grid for the crossing counter. `cellBlocks` above 0, `cols` and `rows` 1 to 10000. |
+| `--activity role=share[,...]` | off | Roles for wander bots on the ground. See "Activities". |
+| `--activity-rate N` | `12` | Actions a bot starts in a minute. |
+| `--activity-flow S` | `0.1` | The share of poured fluids left to flow. |
+| `--connect-retries N` | `10` | How many times a bot that has never been in the world connects again, 0 to 10. See "Rejoin". |
+| `--hazards on\|off` | `on` | Whether a walking bot keeps off lava, fire, long drops and the rest. See "Hazards". |
 
-`--journal`, `--bounds` and `--grid` work with one bot and with `--control`. A flag that cannot be read prints the reason to stderr and exits with code 2.
+`--journal`, `--bounds`, `--grid`, `--connect-retries`, `--hazards` and the `--activity` flags work with one bot and with `--control`. A flag that cannot be read prints the reason to stderr and exits with code 2.
 
 At start the process raises its open-file limit to the hard limit. Each bot is one descriptor.
 
@@ -257,6 +449,7 @@ stats
 list closed
 bounds -5120 -5120 5120 5120
 altitude 200
+activity blocks=0.25,mobs=0.15
 speed 6
 rally 0 0 48 100
 unrally
@@ -276,19 +469,25 @@ quit
 | `bounds minX minZ maxX maxZ` | `ok` | The process wander box, for every bot now and later. A bot's own box still wins for that bot. `bounds off` removes it. |
 | `rally x z radius [count]` | `ok rallied=N` | The first `count` bots in play, in add order (all when `count` is left out), fly to (x, z). `N` is how many were picked. |
 | `unrally` | `ok` | Every rallied bot goes back to the box it had. |
-| `speed bps` | `ok` | Wander speed for every bot now and later, 0.05 to 100. `speed off` gives each bot its own `bps` back. |
+| `speed bps` | `ok` | Wander speed for every bot now and later, 0.05 to 100, or 0: the wander bots stand ("Standing still"). `speed off` gives each bot its own `bps` back. |
+| `connect-retries N` | `ok` | How many times a bot that has never been in the world connects again, 0 to 10, for every bot now and later. 10 unless set. |
+| `hazards on` / `hazards off` | `ok` | Whether walking bots keep off what a player would. On unless set. |
 | `altitude y` | `ok` | Every bot now and later flies at feet Y `y`, -2048 to 100000. `altitude off` goes back to the clearance rule. |
 | `grid originX originZ cellBlocks cols rows` | `ok` | Sets the crossing grid. `grid off` removes it. |
 
-A command that cannot be read is answered `err` and a reason: `err unknown`, `err add needs 9 fields`, `err bad number x`, `err bad whole number x`, `err bad port x`, `err unknown phase x`, `err bounds needs min below max`, and so on.
+The four `activity` commands are in "Activities".
 
-`rally`: a picked bot flies straight to the point at its wander speed, whatever its path (4.2 blocks/s for a `seam` or `triangle` bot, unless `speed` is set). Once within `radius` blocks it wanders inside the square of that half-width around the point. A bot picked while it is logging in again goes there once it is placed. A second `rally` moves the bots it picks and leaves the others where they were sent. After `unrally` a `seam` or `triangle` bot takes up its path from where it is, and a wander bot outside its box flies back in.
+A command that cannot be read is answered `err` and a reason: `err unknown`, `err add needs 9 fields`, `err bad number x`, `err bad whole number x`, `err bad port x`, `err unknown phase x`, `err bounds needs min below max`, `err unknown role x`, `err the shares add up to more than 1`, and so on.
+
+`rally`: a picked bot flies (a wander bot leaves the ground) straight to the point at its wander speed, whatever its path (4.2 blocks/s for a `seam` or `triangle` bot, unless `speed` is set). Once within `radius` blocks it wanders inside the square of that half-width around the point. A bot picked while it is logging in again goes there once it is placed. A second `rally` moves the bots it picks and leaves the others where they were sent. After `unrally` a `seam` or `triangle` bot takes up its path from where it is, and a wander bot falls to the ground and, when it is outside its box, walks back in.
 
 ### stats
 
 ```text
-ok total=400 connecting=3 login=2 config=1 play=390 placed=388 closed=4 transfers=17 rejoins=5 deaths=9 respawns=8 crossings=1234 tick_ms_max=6
+ok total=400 connecting=3 login=2 config=1 play=390 placed=388 closed=4 transfers=17 rejoins=5 deaths=9 respawns=8 crossings=1234 tick_ms_max=6 act_blocks_sent=461 act_blocks_ok=457 act_blocks_refused=1 act_fluids_sent=96 ... act_items_refused=184 act_skipped_no_item=305 act_skipped_no_target=392 act_items_picked=36 act_escapes=0 connect_retries=8 stuck_now=0 stuck_total=2 haz_avoided_lava=233 haz_avoided_fire=71 haz_avoided_magma=75 haz_avoided_cactus=43 haz_avoided_berry=42 haz_avoided_powder_snow=59 haz_avoided_drop=8815 haz_avoided_water=136 haz_retreats=22
 ```
+
+One line of `key=number` pairs, every value a whole number. A tool that adds the generators up needs no change for a new key. `stuck_now` and the first seven are counts of bots now; the rest only go up.
 
 The first seven are how many bots are in each phase now.
 
@@ -299,19 +498,31 @@ The first seven are how many bots are in each phase now.
 | `login` | Connected, login not finished. |
 | `config` | In configuration. |
 | `play` | In play. |
-| `placed` | In play, with a position from the server, and flying. Part of `play`. A bot waiting for a position after a death or a `RESPAWN` is in `play` and not in `placed`. |
+| `placed` | In play, with a position from the server, and moving. Part of `play`. A bot waiting for a position after a death or a `RESPAWN` is in `play` and not in `placed`. |
 | `closed` | Ended, will not retry. |
 | `transfers` | Transfer packets followed, since the process started. |
 | `rejoins` | Rejoins scheduled, since the process started. One per `rejoin N after:` line. |
 | `deaths`, `respawns` | Since the process started. |
 | `crossings` | Grid cell changes, since the process started. |
 | `tick_ms_max` | The longest tick pass of any worker since the last `stats` on any connection, in whole milliseconds, rounded. A tick pass is one worker ticking each of its bots once. The tick is 50 ms. |
+| `act_<role>_sent` | Actions of that role started, since the process started. `<role>` is `blocks`, `fluids`, `redstone`, `mobs` or `items`. |
+| `act_<role>_ok` | Those whose effect the server showed. |
+| `act_<role>_refused` | Those it did not: the server sent the block back as it was, nothing appeared, or no answer came in time. An action dropped because the bot died, left the ground or lost its connection is here too. `sent` is `ok` plus `refused` plus the ones under way. |
+| `act_skipped_no_item` | Turns given up because the hotbar had nothing for the action. |
+| `act_skipped_no_target` | Turns given up because nothing was in reach for a whole interval. |
+| `act_items_picked` | Items picked up by bots that have a role. |
+| `act_escapes` | Blocks broken by walled-in and held bots to get out. |
+| `connect_retries` | First connects made again, since the process started. One per `connect retry N after:` line. |
+| `stuck_now` | Bots the server is holding in one place at this moment ("Held in one place"). A run that measures can wait for 0. |
+| `stuck_total` | Times a bot came to be held, since the process started. |
+| `haz_avoided_<kind>` | Times a bot came up to something and did not step on: `lava`, `fire`, `magma`, `cactus`, `berry`, `powder_snow`, `drop`, `water` ("Hazards"). One for each time it comes up to it, not one a tick. |
+| `haz_retreats` | Times a bot the world hurt walked away or back. |
 
 The counts are read from atomics while the workers run. Two fields of one reply can be a tick apart.
 
 ### list
 
-`list connecting`, `list login`, `list config`, `list play`, `list placed`, `list closed`. The reply is `ok` and one space, then the names with commas between them. With no bot in the phase the reply is `ok` alone. `list closed` gives `name:reason`. A comma in a reason is written `;`.
+`list connecting`, `list login`, `list config`, `list play`, `list placed`, `list closed`, `list stuck`. The reply is `ok` and one space, then the names with commas between them. With no bot in the phase the reply is `ok` alone. `list closed` gives `name:reason`. A comma in a reason is written `;`. `list stuck` gives the bots that are held and have asked to be moved, as `name:x;y;z`, the block each stands in.
 
 A reply is at most 64 KB with its newline. A longer list is cut at a whole name and ends with `,...`.
 
@@ -357,6 +568,25 @@ These are measurements, not a guarantee.
 From one local run on 24 Nov 2026, before the changes above and with a build that had no optimization flag: against a login sink that accepts the 26.3 handshake and then only drains the socket, one process capped at 4 cores kept 7,000 bots at a full 20 Hz tick (about 1,750 bots per core, about 124 MB resident). 8,192 bots on that same 4-core cap did not all reach play. The game servers were not in that run. Two real servers fall over long before a 4-core client does.
 
 On the local two-server mesh, each game server held to one core, view distance 6 and simulation distance 4, east owning only chunks x 124–127 and z −4–4: 64 bots on `seam` all crossed, no transfer, both servers still about 19.4 ticks per second. At 80 bots the rate was about 16. At 96 the east server was under 15. That crowd was in one neighborhood, crossing the same line, so each player was in view of the others.
+
+On 29 Nov 2026, 100 bots on the ground against the local pair (two game servers and a default on this Mac, the in-memory CK, view distance 6; the bots on two workers at 4 blocks/s in a box of 335 by 143 blocks across the line). Measured over 90 and 120 s of the process's own CPU time; the Mac was shared with other work, and the second run of each pair ran beside the test suite.
+
+| 100 bots | CPU, of one core | Resident memory |
+| --- | --- | --- |
+| Wander on the ground, no block data (#65) | 23% to 33% | 22 MB |
+| Wander on the ground, block data kept, no roles | 33% and 37% | 42 and 46 MB |
+| Roles on: `blocks=0.25,fluids=0.05,redstone=0.05,mobs=0.15,items=0.10` at 12 a minute, each bot given cobblestone, a water bucket and redstone by the console | 40% and 52% | 44 and 48 MB |
+
+On 30 Nov 2026, the same 100 bots and box with this page's hazards, held-bot watch and standing-still sends, bots that can be hurt, over 120 s each (load average 6.3 and 6.0 on 24 cores):
+
+| 100 bots | CPU, of one core | Resident memory |
+| --- | --- | --- |
+| Wander on the ground, hazards on, no roles | 28.5% | 40.7 MB |
+| Roles on, as above | 31.1% | 41.8 MB |
+
+The look at the ground costs less than what the bots no longer send: a bot that walks straight sends its position without its heading, and one that stands sends one a second. In those 3.5 minutes the bots came up to a drop 8,815 times (half of them were put down on the platform of "Hazards"), to lava 233 times and to water with no way out 136 times.
+
+In the second run with roles the 60 bots that had one started 1,382 actions in a little over 3 minutes. Both servers stayed at 20.0 ticks a second (mspt p95 17 to 23 ms). The redstone bots found nothing to click: no lever was near and no point was named.
 
 From `protocol_test mass` on 24 Nov 2026, with the changes above: 400 wander bots on two workers, 200 each, against the scripted test server on loopback. That server sends nothing after the first position, so a real server's chunks and entities are not in these numbers.
 

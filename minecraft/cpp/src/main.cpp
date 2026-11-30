@@ -23,15 +23,23 @@ void usage() {
   std::cerr
       << "ck-mc-load: many flying Minecraft 26.3 clients in one process\n"
       << "  --control host:port     line protocol: add, stop, stop-all, quit, stats, list,\n"
-      << "                          bounds, rally, unrally, speed, altitude, grid\n"
+      << "                          bounds, rally, unrally, speed, altitude, grid,\n"
+      << "                          activity, activity-rate, activity-flow, activity-points,\n"
+      << "                          connect-retries, hazards\n"
       << "  --threads N             worker threads (default 1)\n"
       << "  --journal PATH          every bot's lines go to PATH, not to stdout\n"
       << "  --bounds minX,minZ,maxX,maxZ   wander turns back at this rectangle\n"
       << "  --grid originX,originZ,cellBlocks,cols,rows   count line crossings on this grid\n"
+      << "  --activity role=share[,role=share...]   roles for wander bots on the ground:\n"
+      << "                          blocks, fluids, redstone, mobs, items; the rest are idle\n"
+      << "  --activity-rate N       actions a bot starts in a minute (default 12)\n"
+      << "  --activity-flow S       share of poured fluids left to flow (default 0.1)\n"
+      << "  --connect-retries N     times a bot that never got in connects again (default 10)\n"
+      << "  --hazards on|off        walking bots keep off lava, fire, long drops (default on)\n"
       << "  --name NAME --host H --port P   one bot, no control socket\n"
-      << "  --path seam|triangle|wander     default seam\n"
+      << "  --path seam|triangle|wander|stand   default seam; stand: on the ground, not walking\n"
       << "  --waypoints x,y,z,side;...      triangle only\n"
-      << "  --bps N                 wander speed, blocks per second (default 2)\n"
+      << "  --bps N                 wander speed, blocks per second (default 2; 0 stands still)\n"
       << "  --clearance N           blocks above the last server feet Y (default 8)\n"
       << "  --max-seconds N         default 180\n"
       << "  --log PATH              also append this bot's lines to PATH\n";
@@ -97,6 +105,11 @@ int main(int argc, char** argv) {
   ckmc::WanderBox bounds;
   ckmc::Grid grid;
   int threads = 1;
+  ckmc::ActivitySpec activity;
+  double activityRate = ckmc::kDefaultActionsPerMinute;
+  double activityFlow = ckmc::kDefaultFlowShare;
+  int connectRetries = ckmc::kRejoinMaxAttempts;
+  bool hazards = true;
   ckmc::BotSpec single;
   std::string control = argValue(args, "--control", "");
   try {
@@ -115,6 +128,25 @@ int main(int argc, char** argv) {
       } catch (const std::exception& e) {
         throw std::runtime_error(std::string("--grid needs originX,originZ,cellBlocks,cols,rows: ") + e.what());
       }
+    }
+    std::string rawActivity = argValue(args, "--activity", "");
+    if (!rawActivity.empty()) activity = ckmc::parseActivity(rawActivity);
+    if (has(args, "--activity-rate")) {
+      activityRate = ckmc::parseNumber(argValue(args, "--activity-rate", ""));
+      if (activityRate < 0.1 || activityRate > 600.0) throw std::runtime_error("--activity-rate is 0.1 to 600 a minute");
+    }
+    if (has(args, "--activity-flow")) {
+      activityFlow = ckmc::parseNumber(argValue(args, "--activity-flow", ""));
+      if (activityFlow < 0.0 || activityFlow > 1.0) throw std::runtime_error("--activity-flow is 0 to 1");
+    }
+    if (has(args, "--connect-retries")) {
+      connectRetries = static_cast<int>(ckmc::parseWhole(argValue(args, "--connect-retries", "")));
+      if (connectRetries < 0 || connectRetries > ckmc::kRejoinMaxAttempts) throw std::runtime_error("--connect-retries is 0 to 10");
+    }
+    if (has(args, "--hazards")) {
+      std::string raw = argValue(args, "--hazards", "");
+      if (raw != "on" && raw != "off") throw std::runtime_error("--hazards is on or off");
+      hazards = raw == "on";
     }
     threads = std::stoi(argValue(args, "--threads", "1"));
     if (control.empty()) single = specFrom(args);
@@ -135,6 +167,11 @@ int main(int argc, char** argv) {
   // These reach every worker before any bot does: each worker reads its inbox in order.
   if (bounds.enabled) fleet.setBounds(bounds);
   if (grid.enabled) fleet.setGrid(grid);
+  fleet.setActivityRate(activityRate);
+  fleet.setActivityFlow(activityFlow);
+  fleet.setConnectRetries(connectRetries);
+  fleet.setHazards(hazards);
+  if (activity.on) fleet.setActivity(activity);
 
   int rc = 0;
   if (control.empty()) {

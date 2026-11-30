@@ -38,6 +38,18 @@ class Fleet {
   // Absolute feet Y for every bot. Off goes back to the clearance above the last server Y.
   void setAltitude(bool on, double y);
   void setGrid(const Grid& grid);
+  // The share of the bots given each role, for the bots there are and the ones to come.
+  void setActivity(const ActivitySpec& spec);
+  // Actions a bot starts in a minute.
+  void setActivityRate(double perMinute);
+  // The share of the fluids poured that are left to flow.
+  void setActivityFlow(double share);
+  // How many times a bot that has never been in the world connects again. 0: it ends.
+  void setConnectRetries(int most);
+  // Whether walking bots keep off lava, fire, long drops and the rest.
+  void setHazards(bool on);
+  // The block coordinates a role is given. An empty list takes them away.
+  void setActivityPoints(Role role, std::vector<BlockPos> points);
   // Sends the first `count` bots in play (in the order they were added; all when count < 0)
   // to the point. Returns how many were picked.
   size_t rally(double x, double z, double radius, long count);

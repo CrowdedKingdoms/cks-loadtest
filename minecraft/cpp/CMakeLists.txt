@@ -19,7 +19,8 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 
 enable_testing()
 
-add_library(ck_mc STATIC src/bot.cpp src/fleet.cpp src/logic.cpp src/journal.cpp src/control.cpp)
+add_library(ck_mc STATIC src/bot.cpp src/bot_activity.cpp src/bot_hazards.cpp src/hazards.cpp src/activity.cpp src/world.cpp src/game.cpp src/fleet.cpp
+            src/logic.cpp src/journal.cpp src/control.cpp)
 target_include_directories(ck_mc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ck_mc PUBLIC OpenSSL::Crypto ZLIB::ZLIB Threads::Threads)
 

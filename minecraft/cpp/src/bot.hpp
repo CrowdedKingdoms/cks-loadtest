@@ -1,12 +1,17 @@
 #pragma once
 
+#include "activity.hpp"
+#include "hazards.hpp"
 #include "logic.hpp"
+#include "world.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -18,7 +23,7 @@ struct BotSpec {
   std::string name;
   std::string host;
   int port = 25565;
-  // seam (east/west shuttle), triangle, or wander.
+  // seam (east/west shuttle), triangle, wander, or stand (on the ground, not walking).
   std::string path = "seam";
   // "x,y,z,side;..." for triangle. The y is not a fly height.
   // "minX,minZ,maxX,maxZ" for wander: this bot's own box.
@@ -28,6 +33,12 @@ struct BotSpec {
   int maxSeconds = 180;
   std::string logPath;
 };
+
+inline constexpr double kDefaultActionsPerMinute = 12.0;
+// restFeet_ when the bot is not standing on the ground.
+inline constexpr double kNotResting = kNoStand;
+inline constexpr double kDefaultFlowShare = 0.1;
+inline constexpr int kPointGuardBlocks = 6;
 
 // Settings every bot of one worker reads. The worker owns the struct and changes it only
 // between ticks, from the commands the control threads hand it.
@@ -43,6 +54,22 @@ struct Shared {
   // `grid`. gridGen changes with it, so a bot forgets the cell it had in the old grid.
   Grid grid;
   uint32_t gridGen = 0;
+  // `activity`: the share of the bots given each role. activityGen changes with it, so a
+  // bot looks its role up again.
+  ActivitySpec activity;
+  uint32_t activityGen = 0;
+  // `activity-rate`: actions a bot starts in a minute.
+  double actionsPerMinute = kDefaultActionsPerMinute;
+  // `activity-flow`: the share of the fluids a bot pours that it leaves to flow.
+  double flowShare = kDefaultFlowShare;
+  // `activity-points`: block coordinates given to a role. A redstone bot works the ones in
+  // its reach, and no bot digs, builds or pours within kPointGuardBlocks of any of them.
+  std::array<std::vector<BlockPos>, kRoles> points;
+  uint32_t pointsGen = 0;
+  // `connect-retries`: how many times a bot that has never been in the world connects again.
+  int connectRetries = kRejoinMaxAttempts;
+  // `hazards`: a walking bot keeps off lava, fire, long drops and the rest.
+  bool hazardsOn = true;
 };
 
 enum class BotPhase : uint8_t { Connecting = 0, Login = 1, Config = 2, Play = 3, Closed = 4 };
@@ -56,6 +83,11 @@ struct BotView {
   std::atomic<bool> placed{false};
   // Written once by the worker, before `phase` becomes Closed. Read it only after that.
   std::string reason;
+  // The bot is held in one place and has asked to be moved; where, in whole blocks.
+  std::atomic<bool> stuck{false};
+  std::atomic<int32_t> stuckX{0};
+  std::atomic<int32_t> stuckY{0};
+  std::atomic<int32_t> stuckZ{0};
 };
 
 // Totals for the life of the process.
@@ -65,6 +97,14 @@ struct Counters {
   std::atomic<uint64_t> deaths{0};
   std::atomic<uint64_t> respawns{0};
   std::atomic<uint64_t> crossings{0};
+  // First connects made again, one per `connect retry N after:` line.
+  std::atomic<uint64_t> connectRetries{0};
+  // Bots held in one place now, and how many times a bot came to be.
+  std::atomic<int64_t> stuckNow{0};
+  std::atomic<uint64_t> stuckTotal{0};
+  // Steps a bot did not take, by what was there (Haz), and steps back after it was hurt.
+  std::array<std::atomic<uint64_t>, kHazKinds> hazAvoided{};
+  std::atomic<uint64_t> hazRetreats{0};
 };
 
 Counters& counters();
@@ -130,6 +170,9 @@ class Bot {
   const Shared* shared_;
   std::shared_ptr<BotView> view_;
   Rng rng_;
+  // LoadWalker's wander: Java Random(name.hashCode()). Used when no box is in force.
+  JavaRandom javaRng_{};
+  JavaWander javaWander_{};
   std::shared_ptr<LogSink> sink_;
 
   Phase phase_ = Phase::Login;
@@ -194,9 +237,118 @@ class Bot {
   double y_ = 0;
   double z_ = 0;
   double surfaceY_ = 0;
+  // Vertical speed while a wander bot is falling onto the heightmap. 0 when standing.
+  double fallVy_ = 0;
+  // True once a chunk has given this bot a place to stand, so a missing column does not
+  // pop it back up to the server Y it spawned at.
+  bool groundSeeking_ = false;
+  // The flying bit last sent. Ground wander sends it clear so the server will not keep
+  // the bot in the air.
+  bool abilitiesFlying_ = false;
+  // The on-ground flag of the last walk pose.
+  bool saidOnGround_ = false;
+  // The last position and heading a walk pose sent, and the ticks since a position went
+  // out: the game sends a position when it has moved and once a second when it has not.
+  bool poseSent_ = false;
+  double sentX_ = 0;
+  double sentY_ = 0;
+  double sentZ_ = 0;
+  float sentYaw_ = 0;
+  int poseReminder_ = 0;
+  // The bot's feet are at the height it stands at: on the ground, or on a fluid's surface.
+  bool atRest_ = false;
+  // The ground height the bot rested on at its last tick, when it did.
+  double restFeet_ = kNotResting;
+  // The chunks the server has sent: each one's MOTION_BLOCKING heightmap, and the blocks
+  // around its surface.
+  World world_;
   // Set while `altitude` is on, and afterwards until the bot is back at the clearance height.
   bool ramping_ = false;
   double serverX_ = 0;
+  // Ticks to wait after a server position before the next wander step. LoadWalker holds 2.
+  int wanderSettle_ = 0;
+  // Recovery hop after the server has kept the bot within a couple of blocks for 10 s.
+  int jumpUnstick_ = 0;
+  // Ticks left of walking at the server's Y, after the server refused a rise.
+  int coverTicks_ = 0;
+  int lastRiseTick_ = -1000000;
+  // The last time the server put the bot back from a rise.
+  int riseRefusedTick_ = -1000000;
+  // Ticks left of walking a block above liftY_ - 1, after the server refused a level step.
+  int liftTicks_ = 0;
+  double liftY_ = 0;
+  // Where the bot itself was when the stall watch began. The server putting it back is
+  // what keeps it near there.
+  double wanderStallX_ = 0;
+  double wanderStallZ_ = 0;
+  bool wanderStallSet_ = false;
+  int wanderStallTicks_ = 0;
+  // Hops in a row that did not get the bot two blocks from where it was held.
+  int heldHops_ = 0;
+
+  // ----- hazards and being held (bot_hazards.cpp) -----
+
+  // The looks at the column the bot is in and the one its step ends in (hazards.hpp).
+  CellLook lookHere_;
+  CellLook lookAhead_;
+  // Counts the block changes the server sent: a look is good for one count.
+  uint32_t blockGen_ = 0;
+  // Steps refused in a row, and the ticks the bot then stands before it tries again.
+  int hazTurns_ = 0;
+  int hazHoldTicks_ = 0;
+  // After a refused step: the heading the bot walks instead (radians, as Wander's), for
+  // how long, and which way it is turning.
+  int avoidTicks_ = 0;
+  double avoidHeading_ = 0;
+  double avoidSign_ = 1;
+  int lastHazLogTick_ = -1000000;
+  // Drops met near one place: where and when the first was, how many since and when the
+  // last, and until which tick the bot, boxed in by them, takes one it would survive.
+  double dropAreaX_ = 0;
+  double dropAreaZ_ = 0;
+  int dropAreaCount_ = 0;
+  int dropAreaTick_ = 0;
+  int dropLastTick_ = 0;
+  int takeDropUntil_ = 0;
+  // It is on its way down such a drop, since this tick.
+  bool takingDrop_ = false;
+  int takingDropTick_ = 0;
+  // Placed with no chunk in yet: the bot stands until this tick, or until the ground under
+  // it is known, before it walks where it cannot see.
+  int groundWaitUntil_ = 0;
+  // The tick of the last damage event about the bot itself, and of its last hard landing.
+  int lastDamageTick_ = -1000000;
+  int lastHardLandTick_ = -1000000;
+  // The height the bot began to fall from. kNotResting: it is not falling.
+  double fallFromY_ = kNotResting;
+  // Where the bot stood, a little while ago: the way back when something hurts it.
+  static constexpr int kTrail = 8;
+  std::array<double, kTrail> trailX_{};
+  std::array<double, kTrail> trailZ_{};
+  int trailAt_ = 0;
+  int trailCount_ = 0;
+  int trailTick_ = 0;
+  float health_ = 20.f;
+  // Ticks left of walking back along the trail, and how far along it the bot is.
+  int retreatTicks_ = 0;
+  double retreatHeading_ = 0;
+  // The server putting the bot back near one spot: the spot, how often, since when.
+  bool heldSet_ = false;
+  double heldX_ = 0;
+  double heldY_ = 0;
+  double heldZ_ = 0;
+  int heldCount_ = 0;
+  int heldSinceTick_ = 0;
+  int lastPutBackTick_ = -1000000;
+  // 0: free. Otherwise the way out being tried: 1 turn, 2 jump, 3 dig, 4 asked to be moved.
+  int stuckStage_ = 0;
+  int stuckStageTick_ = 0;
+  int stuckStep_ = 0;
+  int stuckDigs_ = 0;
+  int stuckWalkUntil_ = 0;
+  double stuckHeading_ = 0;
+  bool stuckRejoined_ = false;
+  int connectRetries_ = 0;
   double progressX_ = 0;
   bool progressSet_ = false;
   float yaw_ = -90.f;
@@ -238,20 +390,198 @@ class Bot {
   void settle();
   void publish();
   void sendFlyPose(bool withInput);
+  // LoadWalker's move: position and yaw, no input and no punch. onGround when the feet are on walk Y.
+  void sendWalkPose(bool onGround);
   void tickMotion();
   void tickWander();
+  // One step of a bot that stands: onto the heightmap, falling with gravity, rising in place.
+  void walkOnGround(double dx, double dz, double step);
   void updateY();
   void noteCell();
   void sayStatus();
   double wanderStep() const;
   const WanderBox& activeBox() const;
   void sendAbilities();
+  // path=wander, not rallied, not climbing to an altitude. Those bots stand on the ground.
+  bool groundStand() const;
+  // The first free Y of the column at (x, z). `loose`: a block the heightmap leaves out
+  // stands there, and the Y is one above it.
+  bool columnFeet(double x, double z, int& feet, bool* loose = nullptr) const;
+  // Every column the bot's corners are over at `feet` has a fluid on top.
+  bool onFluid(double x, double z, double feet) const;
+  // Highest motion-blocking feet under the bot's corners, or false while a corner's chunk
+  // is not in yet. Same reach HeightmapSnap uses (0.3).
+  bool supportFeet(double x, double z, double& feet, bool* loose = nullptr) const;
+  // The server has the bot's feet at y, up to two blocks under the heightmap it was sent:
+  // lowers the columns under the bot to that. False when the heightmap is not above y.
+  bool lowerGround(double x, double y, double z);
   // Ends the bot and logs `closed: why`.
   void fail(const std::string& why);
   // The connection is gone. Schedules a rejoin when the bot has been placed and has attempts left.
   void lost(const std::string& why);
   void parseWaypoints();
   void parseWanderBox();
+
+  // ----- activities (bot_activity.cpp) -----
+
+  enum class ActKind : uint8_t { None, Dig, Place, Pour, Scoop, Toggle, Dust, Undust, Hit, Drop };
+  // The action under way. One at a time.
+  struct Act {
+    ActKind kind = ActKind::None;
+    Role role = Role::Idle;
+    // The block dug, or clicked on.
+    BlockPos pos;
+    // Where the outcome shows: the block placed, the fluid poured, the lever thrown.
+    BlockPos result;
+    // The state of `result` when the action began (kUnknownState: not kept).
+    uint16_t before = kUnknownState;
+    // The server sent the state of `result` after the action's packet went out.
+    bool told = false;
+    // The sequence of the packet whose acknowledgement settles it. 0: none.
+    int seq = 0;
+    int startTick = 0;
+    // Dig: the tick to say the block is broken. -1: nothing more to send.
+    int stopTick = -1;
+    // The tick the acknowledgement came. -1: not yet.
+    int ackTick = -1;
+    int deadline = 0;
+    int32_t entity = -1;
+    // Pour: take it up again after a moment.
+    bool scoopAfter = false;
+    bool lava = false;
+    int face = kFaceUp;
+    // The bot digging its way out from under a lid. Not one of its role's actions.
+    bool escape = false;
+    // Hit: the block the bot stood in when it struck.
+    BlockPos from;
+  };
+  // A tracked entity near the bot: a mob for a `mobs` bot, an item for an `items` bot.
+  struct Ent {
+    int32_t type = 0;
+    // 1/4096 of a block, the unit the server's moves are in.
+    int64_t fx = 0;
+    int64_t fy = 0;
+    int64_t fz = 0;
+    int seenTick = 0;
+  };
+  enum class Try { Started, NoItem, NoTarget, Wait };
+
+  // Their own hand slot, 0 to 8.
+  std::array<Stack, kInventorySlots> inv_{};
+  int held_ = 0;
+  bool creative_ = false;
+  std::unordered_map<int32_t, Ent> ents_;
+  Role role_ = Role::Idle;
+  uint32_t actGen_ = 0xFFFFFFFFu;
+  Act act_;
+  // The tick the next action may start, and the tick a bot waiting for a target gives up.
+  int actNextTick_ = 0;
+  int actGiveUpTick_ = -1;
+  // Block action sequence numbers on this connection: the last sent, the highest acknowledged.
+  int seq_ = 0;
+  int acked_ = 0;
+  // `blocks` alternates digging and placing.
+  bool placeNext_ = false;
+  // `fluids`: the last sources this bot poured and left to flow. It does not take them up.
+  std::array<BlockPos, 8> left_{};
+  size_t leftAt_ = 0;
+  size_t leftCount_ = 0;
+  // `redstone`: the dust this bot laid last, to take up again.
+  bool haveDust_ = false;
+  BlockPos dust_;
+  // The last tick each of the role's points was used.
+  std::vector<int> pointUsed_;
+  uint32_t pointsGen_ = 0xFFFFFFFFu;
+  // Where a `mobs` or `items` bot is walking to, in place of its wander step.
+  bool goalOn_ = false;
+  double goalX_ = 0;
+  double goalZ_ = 0;
+  int goalUntilTick_ = 0;
+  int goalCheckTick_ = 0;
+  // The entity a drop made, to walk back over once it can be picked up.
+  int dropWatchUntil_ = -1;
+
+  void tickActivity();
+  void syncRole();
+  bool actHolds() const;
+  void settleAct();
+  void finishAct(bool ok);
+  void abortAct();
+  void scheduleNext(bool soon);
+  Try tryStart();
+  Try startBlocks();
+  Try startFluids();
+  Try startRedstone();
+  Try startMobs();
+  Try startItems();
+  void beginDig(const BlockPos& pos, Role role, ActKind kind);
+  // Held under a block (lava that set over the bot's head): breaks the block above it.
+  void digOut();
+  void beginUseOn(ActKind kind, Role role, const BlockPos& pos, int face, const BlockPos& result, float cy);
+  void beginPour(const BlockPos& ground, bool lava, bool scoopAfter);
+  void beginScoop(const BlockPos& source, bool lava);
+  int nextSeq() { return ++seq_; }
+  void selectSlot(int slot);
+  int findHotbar(int item) const;
+  int findHotbarCube() const;
+  int findFreeHand() const;
+  bool inBounds(double x, double z) const;
+  bool guarded(const BlockPos& pos) const;
+  bool overMe(int x, int z) const;
+  double eyeDistance(double x, double y, double z) const;
+  bool clearSight(double x, double y, double z) const;
+  void faceTo(double x, double z);
+  void updateGoal();
+  void clearActivityState();
+  // Packets the activities read.
+  void onChunk(const uint8_t* body, size_t len);
+  void onBlockChange(int x, int y, int z, uint32_t state);
+  void onBlockUpdate(const uint8_t* body, size_t len);
+  void onSectionUpdate(const uint8_t* body, size_t len);
+  void onBlockAck(const uint8_t* body, size_t len);
+  void onContainerContent(const uint8_t* body, size_t len);
+  void onContainerSlot(const uint8_t* body, size_t len);
+  void onInventorySlot(const uint8_t* body, size_t len);
+  void onAddEntity(const uint8_t* body, size_t len);
+  void onRemoveEntities(const uint8_t* body, size_t len);
+  void onMoveEntity(const uint8_t* body, size_t len);
+  void onEntitySync(const uint8_t* body, size_t len, bool teleport);
+  void onTakeItem(const uint8_t* body, size_t len);
+  // A damage event names `entity` as hurt and `cause` (an entity id plus one, 0 for none) as who did it.
+  void onHurt(int32_t entity, uint32_t cause);
+  void onSpawnInfo(Reader& in);
+  bool tracksEntities() const { return role_ == Role::Mobs || role_ == Role::Items; }
+
+  // ----- hazards and being held (bot_hazards.cpp) -----
+
+  // The bot does not walk: path=stand, or a wander bot at speed 0.
+  bool standsStill() const;
+  // What a step to (nx, nz) would walk onto or towards, standing at `feet` there. None when
+  // the way is clear or the step leads out of what the bot already stands in.
+  // `restedAt`: the height the bot stands at now, or kNotResting. `cover`: it walks under
+  // a roof at the server's height, where the heightmap says nothing.
+  Haz lookAhead(double nx, double nz, double feet, double restedAt, bool cover);
+  // A step in the direction (dx, dz) was refused: stand, and walk another way for a while.
+  void refuseStep(Haz what, double dx, double dz);
+  // A drop met at the bot's place: counts towards its being boxed in by drops.
+  void noteDrop();
+  // Walk this way (radians) for `ticks`, in place of the wander's own heading.
+  void walkHeading(double radians, int ticks);
+  void adoptHeading(double radians);
+  void noteTrail();
+  // The bot's health went down and nobody hit it: walk back the way it came.
+  void onHurtByWorld();
+  bool retreatStep(double step, double& dx, double& dz);
+  // The server put the bot at (x, y, z) while it was in the world.
+  void notePutBack(double x, double y, double z);
+  // Runs the way out of a held spot. True when this tick's step is the bot standing still.
+  bool tickStuck();
+  void enterStuck();
+  void leaveStuck(const char* how);
+  void stuckStage(int stage);
+  bool digToward(int dxCell, int dzCell);
+  // Starts breaking a block that holds the bot, when a hand can do it in `most` ticks.
+  bool beginEscapeDig(const BlockPos& pos, int face, int most);
 };
 
 }  // namespace ckmc

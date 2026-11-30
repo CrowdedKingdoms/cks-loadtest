@@ -30,6 +30,14 @@ STATS_LIMIT_S = 0.100
 STATS_KEYS = [
     "total", "connecting", "login", "config", "play", "placed", "closed",
     "transfers", "rejoins", "deaths", "respawns", "crossings", "tick_ms_max",
+] + ["act_%s_%s" % (role, what)
+     for role in ("blocks", "fluids", "redstone", "mobs", "items")
+     for what in ("sent", "ok", "refused")] + [
+    "act_skipped_no_item", "act_skipped_no_target", "act_items_picked", "act_escapes",
+    "connect_retries", "stuck_now", "stuck_total",
+] + ["haz_avoided_%s" % kind
+     for kind in ("lava", "fire", "magma", "cactus", "berry", "powder_snow", "drop", "water")] + [
+    "haz_retreats",
 ]
 
 
@@ -167,6 +175,16 @@ def main():
         time.sleep(0.2)
         asked_before_adds = len(latencies)
 
+        # A bot that cannot connect tries once more, 1.5 to 2.5 s later, before it ends.
+        if first.ask("connect-retries 1") != "ok":
+            fail("connect-retries 1 was not taken")
+        for bad in ("connect-retries", "connect-retries 11", "connect-retries -1", "hazards", "hazards maybe"):
+            if not first.ask(bad).startswith("err "):
+                fail("'%s' was taken" % bad)
+        for good in ("hazards off", "hazards on", "speed 0", "speed off"):
+            if first.ask(good) != "ok":
+                fail("'%s' was not taken" % good)
+
         # 500 adds in one write on the first connection.
         payload = "".join(
             "add Smoke%d 127.0.0.1 %d wander 2 8 120 - /dev/null\n" % (i + 1, dead_port) for i in range(BOTS))
@@ -208,9 +226,14 @@ def main():
         stats = parse_stats(second.ask("stats"))
         if stats["total"] != BOTS or stats["closed"] != BOTS:
             fail("after the adds: %s" % stats)
-        for key in ("connecting", "login", "config", "play", "placed", "transfers", "rejoins", "deaths", "respawns"):
+        for key in ("connecting", "login", "config", "play", "placed", "transfers", "rejoins", "deaths", "respawns",
+                    "stuck_now", "stuck_total"):
             if stats[key] != 0:
                 fail("%s should be 0: %s" % (key, stats))
+        if stats["connect_retries"] != BOTS:
+            fail("every bot connects once more: connect_retries is %d" % stats["connect_retries"])
+        if closed_seconds < 1.4:
+            fail("the bots closed %.2f s after the adds: no wait before the second connect" % closed_seconds)
         print("control_smoke: total=%d closed=%d" % (stats["total"], stats["closed"]), flush=True)
 
         # `list closed`: every bot, with a reason, under the 64 KB cap.
