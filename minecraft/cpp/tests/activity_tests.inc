@@ -47,7 +47,7 @@ static void testGameTables() {
             !itemPlacesCube(itemOf("stick")),
         "what does not place a cube");
   check(entityIsMob(entityByName("cow")) && entityIsMob(entityByName("zombie")), "mobs");
-  check(!entityIsMob(k.entityPlayer) && !entityIsMob(k.entityItem) && !entityIsMob(k.entityArmorStand) &&
+  check(!entityIsMob(k.entityPlayer) && !entityIsMob(k.entityItem) && !entityIsMob(k.entityArmorStand) && !entityIsMob(k.entityMannequin) &&
             !entityIsMob(entityByName("arrow")) && !entityIsMob(-1) && !entityIsMob(99999),
         "not mobs");
 }
@@ -369,6 +369,8 @@ struct ActionPeer {
   Peer p;
   int entityId = 900;
   std::vector<Move> moves;
+  // The ends of the bot's ticks seen: it sends one a tick, and a position only when it moved.
+  size_t ticks = 0;
 };
 
 static void sendBlock(Peer& p, const BlockPos& pos, uint32_t state) {
@@ -445,6 +447,18 @@ static void sendEntity(Peer& p, int id, int type, double x, double y, double z) 
   sendPacket(p, pid(CbPlay::ADD_ENTITY), b);
 }
 
+// The game's damage event: who was hurt, the kind of damage, who caused it and what struck
+// (entity ids plus one, 0 for nobody), and no place.
+static void sendDamage(Peer& p, int hurt, int cause) {
+  Buf b;
+  b.wVar(static_cast<uint32_t>(hurt));
+  b.wVar(0);
+  b.wVar(static_cast<uint32_t>(cause + 1));
+  b.wVar(static_cast<uint32_t>(cause + 1));
+  b.wU8(0);
+  sendPacket(p, pid(CbPlay::DAMAGE_EVENT), b);
+}
+
 // One bot on a flat world of nine chunks around (8.5, 64, 8.5), hardly moving, in a box
 // of 12 by 12 blocks. Returns once the bot stands.
 static void joinFlat(Fleet& fleet, int port, int lst, ActionPeer& a, const std::string& name, const ChunkPlan& plan,
@@ -475,7 +489,7 @@ static void joinFlat(Fleet& fleet, int port, int lst, ActionPeer& a, const std::
   bool stands = false;
   collect(a.p, kPatienceMs, [&](int id, Buf& body) {
     Move m;
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT) && readMove(body, m) && !m.airborne) stands = true;
+    if (isMove(id) && readMove(body, m) && !m.airborne) stands = true;
     return stands;
   });
   check(stands, name + ": the bot did not stand");
@@ -487,7 +501,8 @@ static bool nextAction(ActionPeer& a, const std::vector<int>& ids, int ms, Sent&
   bool got = false;
   collect(a.p, ms, [&](int id, Buf& body) {
     Move m;
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT) && readMove(body, m)) a.moves.push_back(m);
+    if (isMove(id) && readMove(body, m)) a.moves.push_back(m);
+    if (id == pid(SbPlay::CLIENT_TICK_END)) a.ticks++;
     if (std::find(ids.begin(), ids.end(), id) == ids.end()) return false;
     out.id = id;
     out.body = body.b;
@@ -567,17 +582,21 @@ static void testBlocksRole() {
   checkNotUnder(a, dug, "blocks: the dig");
   sendAck(a.p, 1);
   size_t movesAtStart = a.moves.size();
+  size_t ticksAtStart = a.ticks;
   check(nextAction(a, {pid(SbPlay::PLAYER_ACTION), pid(SbPlay::USE_ITEM_ON)}, kPatienceMs, s) && s.id == pid(SbPlay::PLAYER_ACTION),
         "blocks: no stop after the start");
   Reader stop(s.body.data(), s.body.size());
   check(stop.var() == static_cast<uint32_t>(kActionStopDestroy), "blocks: the second action is not STOP_DESTROY_BLOCK");
   check(unpackBlockPos(stop.i64()) == dug && stop.u8() == kFaceUp && stop.var() == 2, "blocks: the stop names the same block, sequence 2");
-  // The bot ticks once a move. Dirt is 15 ticks by hand.
-  size_t ticksDigging = a.moves.size() - movesAtStart;
+  // Dirt is 15 ticks by hand.
+  size_t ticksDigging = a.ticks - ticksAtStart;
   check(ticksDigging >= 15, "blocks: the stop came " + std::to_string(ticksDigging) + " ticks after the start, dirt takes 15");
-  for (size_t i = movesAtStart + 1; i < a.moves.size(); i++) {
+  for (size_t i = std::max<size_t>(movesAtStart, 1); i < a.moves.size(); i++) {
     check(std::hypot(a.moves[i].x - a.moves[i - 1].x, a.moves[i].z - a.moves[i - 1].z) < 1e-9, "blocks: the bot walked while it dug");
   }
+  // Standing at its work it says where it is once a second, as the game does: not every tick.
+  check(a.moves.size() - movesAtStart <= 2, "blocks: " + std::to_string(a.moves.size() - movesAtStart) + " positions sent in " +
+                                              std::to_string(ticksDigging) + " ticks of standing");
   sendBlock(a.p, dug, 0);
   sendAck(a.p, 2);
 
@@ -655,7 +674,7 @@ static void testBlocksRole() {
     if (id == pid(SbPlay::USE_ITEM_ON) || id == pid(SbPlay::USE_ITEM)) acted = true;
     if (id == pid(SbPlay::PLAYER_ACTION) && !body.b.empty() && body.b[0] == kActionStartDestroy) acted = true;
     Move m;
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT) && readMove(body, m) && m.y > 70) flew = true;
+    if (isMove(id) && readMove(body, m) && m.y > 70) flew = true;
     return false;
   });
   check(flew, "blocks: the bot did not rise to the altitude");
@@ -710,10 +729,10 @@ static void testFluidsRole() {
   sendAck(a.p, 1);
 
   // It runs a second, then the bot takes it up: the empty bucket, looking into the source.
-  size_t movesAtPour = a.moves.size();
+  size_t ticksAtPour = a.ticks;
   check(nextAction(a, {pid(SbPlay::USE_ITEM), pid(SbPlay::USE_ITEM_ON), pid(SbPlay::PLAYER_ACTION)}, kPatienceMs, s) && s.id == pid(SbPlay::USE_ITEM),
         "fluids: the bot did not take the water up");
-  check(a.moves.size() - movesAtPour >= 19, "fluids: taken up after " + std::to_string(a.moves.size() - movesAtPour) + " ticks, not 20");
+  check(a.ticks - ticksAtPour >= 19, "fluids: taken up after " + std::to_string(a.ticks - ticksAtPour) + " ticks, not 20");
   check(countsNow().ok[2] - before.ok[2] == 1, "fluids: the pour was not counted ok");
   Reader scoop(s.body.data(), s.body.size());
   check(scoop.var() == 0 && scoop.var() == 2, "fluids: sequence 2");
@@ -951,6 +970,8 @@ static void testMobsRole() {
   sendEntity(a.p, 70, k.entityPlayer, 9.0, 64.0, 8.5);
   sendEntity(a.p, 71, k.entityItem, 8.5, 64.0, 9.0);
   sendEntity(a.p, 72, entityByName("armor_stand"), 8.0, 64.0, 8.5);
+  // Another server's player as the mod shows them: a mannequin, nearer than any cow.
+  sendEntity(a.p, 73, entityByName("mannequin"), 8.5, 64.0, 8.0);
   sendEntity(a.p, 77, cow, 10.5, 64.0, 8.5);
   sendEntity(a.p, 78, cow, 40.5, 64.0, 8.5);
 
@@ -958,16 +979,26 @@ static void testMobsRole() {
   check(nextAction(a, {pid(SbPlay::ATTACK), pid(SbPlay::PUNCH)}, kPatienceMs, s) && s.id == pid(SbPlay::ATTACK), "mobs: the swing came before the hit");
   check(s.body == attackBody(77), "mobs: the bot hit something that is not the cow beside it");
   check(nextAction(a, {pid(SbPlay::ATTACK), pid(SbPlay::PUNCH)}, kPatienceMs, s) && s.id == pid(SbPlay::PUNCH) && s.body.empty(), "mobs: no swing after the hit");
-  // The cow is hurt.
-  Buf hurt;
-  hurt.wVar(77);
-  hurt.wF32(0.f);
-  sendPacket(a.p, pid(CbPlay::HURT_ANIMATION), hurt);
+  // The cow is hurt, and the server says this bot did it.
+  sendDamage(a.p, 77, a.entityId);
   waitFor([&] { return countsNow().ok[4] - before.ok[4] == 1; }, kPatienceMs, "mobs: a hurt cow counted ok");
 
   // The next hit lands on nothing the server tells of: refused after a second.
   check(nextAction(a, {pid(SbPlay::ATTACK)}, kPatienceMs, s) && s.body == attackBody(77), "mobs: no second hit");
   waitFor([&] { return countsNow().refused[4] - before.refused[4] == 1; }, kPatienceMs, "mobs: a hit with no hurt counted refused");
+
+  // The one after: the cow is hurt in that second, but not by this bot (another player's
+  // hit, a fall), and something else is hurt by it. Neither is this hit landing.
+  check(nextAction(a, {pid(SbPlay::ATTACK)}, kPatienceMs, s) && s.body == attackBody(77), "mobs: no third hit");
+  sendDamage(a.p, 77, 4242);
+  sendDamage(a.p, 77, -1);
+  sendDamage(a.p, 78, a.entityId);
+  Buf tilt;
+  tilt.wVar(77);
+  tilt.wF32(0.f);
+  sendPacket(a.p, pid(CbPlay::HURT_ANIMATION), tilt);
+  waitFor([&] { return countsNow().refused[4] - before.refused[4] == 2; }, kPatienceMs, "mobs: a cow somebody else hurt counted refused");
+  check(countsNow().ok[4] - before.ok[4] == 1, "mobs: a cow somebody else hurt counted ok");
 
   // The cow walks 30 blocks east, in steps as the server sends them: out of reach, no more hits.
   for (int i = 0; i < 16; i++) {
@@ -1092,7 +1123,7 @@ static void testItemsRole() {
   bool reached = false;
   collect(a.p, kPatienceMs, [&](int id, Buf& body) {
     Move m;
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT) && readMove(body, m) && std::hypot(m.x - goalX, m.z - goalZ) < 1.0) reached = true;
+    if (isMove(id) && readMove(body, m) && std::hypot(m.x - goalX, m.z - goalZ) < 1.0) reached = true;
     return reached;
   });
   check(reached, "items: the bot did not walk over the item it dropped");
@@ -1122,6 +1153,8 @@ static void testFourHundredActive() {
   int lst = listenEphemeral(port);
   std::atomic<bool> serving{true};
   std::atomic<int> joined{0};
+  // Connections on which the bot has hit a mob. Only a mobs bot does.
+  std::atomic<int> hitters{0};
   std::vector<std::thread> peers;
   ChunkPlan plan;
   plan.top = stateOf("dirt");
@@ -1147,7 +1180,7 @@ static void testFourHundredActive() {
       int fd = acceptWithin(lst, 100);
       if (fd < 0) continue;
       int index = static_cast<int>(peers.size());
-      peers.emplace_back([fd, index, &serving, &joined, &chunkFrames, &k, cow] {
+      peers.emplace_back([fd, index, &serving, &joined, &hitters, &chunkFrames, &k, cow] {
         Peer p;
         p.fd = fd;
         JoinOptions o;
@@ -1161,10 +1194,22 @@ static void testFourHundredActive() {
         for (int i = 0; i < 6; i++) sendEntity(p, 5000 + i, cow, 4.5 + i * 2, 64.0, 6.5 + i);
         for (int i = 0; i < 6; i++) sendEntity(p, 6000 + i, k.entityItem, 5.5 + i * 2, 64.0, 10.5 - i);
         joined.fetch_add(1);
+        // Reads what the bot sends, for the one packet that says a mob was hit.
         setRecvTimeout(fd, 200);
-        uint8_t sink[8192];
+        bool hit = false;
         while (serving.load()) {
-          ssize_t n = ::recv(fd, sink, sizeof(sink), 0);
+          std::vector<uint8_t> packet;
+          if (readFrame(fd, p.acc, p.compression, packet)) {
+            Buf body;
+            if (!hit && packetIdOf(packet, body) == pid(SbPlay::ATTACK)) {
+              hit = true;
+              hitters.fetch_add(1);
+            }
+            continue;
+          }
+          // Nothing for 200 ms, or the bot is gone.
+          uint8_t probe;
+          ssize_t n = ::recv(fd, &probe, 1, MSG_PEEK);
           if (n == 0) break;
           if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
         }
@@ -1178,10 +1223,13 @@ static void testFourHundredActive() {
   fleet.start();
   fleet.setBounds(parseBounds({"-20", "-20", "36", "36"}));
   fleet.setActivityRate(600);
-  fleet.setActivity(parseActivity("blocks=0.2,fluids=0.2,redstone=0.2,mobs=0.2,items=0.2"));
+  ActivitySpec roles = parseActivity("blocks=0.2,fluids=0.2,redstone=0.2,mobs=0.2,items=0.2");
+  fleet.setActivity(roles);
+  int mobsBots = 0;
   for (int i = 0; i < kBots; i++) {
     BotSpec spec;
     spec.name = "Act" + std::to_string(i + 1);
+    if (roleFor(spec.name, roles) == Role::Mobs) mobsBots++;
     spec.host = "127.0.0.1";
     spec.port = port;
     spec.path = "wander";
@@ -1204,6 +1252,12 @@ static void testFourHundredActive() {
     check(after.sent[r] > before.sent[r], std::string("400 active bots: no ") + roleName(static_cast<Role>(r)) + " action in 5 s");
     sent += after.sent[r] - before.sent[r];
   }
+  // Every mobs bot was sent six cows with its join, one of them where it stands: every one
+  // of them has hit a cow by now. (This test used to pass when any bot had, which was the
+  // few whose first tick happened to fall inside their join.)
+  check(mobsBots >= 60 && mobsBots <= 100, "400 active bots: " + std::to_string(mobsBots) + " mobs bots of 400 at a share of 0.2");
+  check(hitters.load() == mobsBots,
+        "400 active bots: " + std::to_string(hitters.load()) + " of " + std::to_string(mobsBots) + " mobs bots hit a cow in 5 s");
   std::cout << "protocol_test: 400 bots with every role at 600 actions a minute, 4 s: tick_ms_max=" << stats.tickMsMax << " actions=" << sent
             << " VmRSS_kB=" << rss << "\n";
   check(stats.placed == static_cast<uint64_t>(kBots), "400 active bots: " + formatStats(stats));

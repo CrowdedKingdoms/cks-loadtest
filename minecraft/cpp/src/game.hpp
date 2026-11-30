@@ -34,6 +34,16 @@ inline constexpr int kComponentCount = static_cast<int>(sizeof(gen::kComponents)
 // the right tool drops it. With a tool in the hand the server is done sooner, never later.
 int handDigTicks(uint32_t state);
 
+// What a walking player keeps off. The first six are blocks; a drop and deep water are
+// what the ground ahead is.
+enum class Haz : uint8_t { None = 0, Lava = 1, Fire = 2, Magma = 3, Cactus = 4, Berry = 5, PowderSnow = 6, Drop = 7, Water = 8 };
+inline constexpr int kHazKinds = 9;
+// The names in the `stats` keys, by kind.
+inline constexpr const char* kHazNames[kHazKinds] = {"none", "lava", "fire", "magma", "cactus", "berry", "powder_snow", "drop", "water"};
+// Lava, Fire (fire, soul fire, a campfire), Magma, Cactus, Berry (a sweet berry bush),
+// PowderSnow, or None.
+Haz hazardOfState(uint32_t state);
+
 // The ids the roles use, found by name once.
 struct Ids {
   int air = 0;            // block state
@@ -50,6 +60,7 @@ struct Ids {
   int entityItem = -1;
   int entityPlayer = -1;
   int entityArmorStand = -1;
+  int entityMannequin = -1;
   // By kBlocks index.
   std::vector<bool> button;
   std::vector<bool> container;
@@ -62,7 +73,9 @@ const Ids& ids();
 
 // The item places a plain block: a whole cube with no block entity, the kind a bot builds with.
 bool itemPlacesCube(int item);
-// A living thing a bot may hit: not a player, not an armor stand.
+// A living thing a bot may hit: not a player, not an armor stand, not a mannequin (the
+// mod shows the players of other servers as mannequins made only of packets: a blow at
+// one hurts nobody).
 bool entityIsMob(int type);
 
 }  // namespace ckmc

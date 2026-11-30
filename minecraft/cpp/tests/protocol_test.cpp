@@ -211,15 +211,22 @@ struct Move {
   bool airborne = false;
 };
 
+// A position from the bot: with its heading (a bot that flies, or one that turned as it
+// stepped) or without (a walking bot that kept its heading, as the game sends it).
+static bool isMove(int id) { return id == pid(SbPlay::MOVE_PLAYER_POS_ROT) || id == pid(SbPlay::MOVE_PLAYER_POS); }
+
 static bool readMove(const Buf& body, Move& m) {
-  if (body.b.size() < 8 * 3 + 4 * 2 + 1) return false;
+  bool withRot = body.b.size() >= 8 * 3 + 4 * 2 + 1;
+  if (!withRot && body.b.size() < 8 * 3 + 1) return false;
   Buf b;
   b.b = body.b;
   m.x = b.rF64();
   m.y = b.rF64();
   m.z = b.rF64();
-  b.rF32();
-  b.rF32();
+  if (withRot) {
+    b.rF32();
+    b.rF32();
+  }
   uint8_t flags = b.rU8();
   m.airborne = b.ok && flags == 0;
   return b.ok;
@@ -359,7 +366,7 @@ static void note(Seen& seen, int id, const Buf& body) {
     if (body.b[0] & 0x40) seen.sprint = true;
   }
   if (id == pid(SbPlay::PUNCH)) seen.punch = true;
-  if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT)) {
+  if (isMove(id)) {
     Move m;
     if (readMove(body, m)) {
       seen.moveY = m.y;
@@ -534,6 +541,11 @@ static void testStatsFormat() {
   s.actSkippedNoTarget = 42;
   s.actItemsPicked = 43;
   s.actEscapes = 44;
+  s.connectRetries = 51;
+  s.stuckNow = 52;
+  s.stuckTotal = 53;
+  s.hazAvoided = {0, 61, 62, 63, 64, 65, 66, 67, 68};
+  s.hazRetreats = 69;
   std::string got = formatStats(s);
   std::string want = "ok total=400 connecting=3 login=2 config=1 play=390 placed=388 closed=4 transfers=17 rejoins=5 "
                      "deaths=9 respawns=8 crossings=1234 tick_ms_max=6 "
@@ -542,7 +554,10 @@ static void testStatsFormat() {
                      "act_redstone_sent=13 act_redstone_ok=23 act_redstone_refused=33 "
                      "act_mobs_sent=14 act_mobs_ok=24 act_mobs_refused=34 "
                      "act_items_sent=15 act_items_ok=25 act_items_refused=35 "
-                     "act_skipped_no_item=41 act_skipped_no_target=42 act_items_picked=43 act_escapes=44";
+                     "act_skipped_no_item=41 act_skipped_no_target=42 act_items_picked=43 act_escapes=44 "
+                     "connect_retries=51 stuck_now=52 stuck_total=53 "
+                     "haz_avoided_lava=61 haz_avoided_fire=62 haz_avoided_magma=63 haz_avoided_cactus=64 haz_avoided_berry=65 "
+                     "haz_avoided_powder_snow=66 haz_avoided_drop=67 haz_avoided_water=68 haz_retreats=69";
   check(got == want, "formatStats: " + got);
   // A flat list of key=number, so a tool that sums the generators needs no change per key.
   std::string zeros = formatStats(FleetStats{});
@@ -559,7 +574,7 @@ static void testStatsFormat() {
     check(value == "0", "formatStats: a value that is not a number: " + value);
     fields++;
   }
-  check(fields == 13 + 15 + 4, "formatStats: " + std::to_string(fields) + " fields");
+  check(fields == 13 + 15 + 4 + 3 + 9, "formatStats: " + std::to_string(fields) + " fields");
   for (int role = 0; role < kRoles; role++) {
     check(std::string(roleName(static_cast<Role>(role))) == kRoleNames[role], "role names");
   }
@@ -672,7 +687,7 @@ static void testWanderLands() {
   collect(p, kPatienceMs, [&](int id, Buf& body) {
     if (id == pid(SbPlay::PLAYER_ABILITIES) && !body.b.empty() && (body.b[0] & 0x02)) flying = true;
     Move m;
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT) && readMove(body, m)) {
+    if (isMove(id) && readMove(body, m)) {
       if (m.y < lowest) lowest = m.y;
       if (std::fabs(m.y - 64.0) < 1e-6 && !m.airborne) landed = true;
     }
@@ -1115,7 +1130,7 @@ static void testSurvival() {
   int atTarget = 0;
   collect(p, kPatienceMs, [&](int id, Buf& body) {
     Move m;
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT) && readMove(body, m)) {
+    if (isMove(id) && readMove(body, m)) {
       moves.push_back(m);
       if (m.y == 70.0) atTarget++;
     }
@@ -1170,7 +1185,7 @@ static void testSurvival() {
   int movesWhileDead = 0;
   int asksWhileDead = 0;
   collect(p, 600, [&](int id, Buf&) {
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT)) movesWhileDead++;
+    if (isMove(id)) movesWhileDead++;
     if (id == pid(SbPlay::CLIENT_COMMAND)) asksWhileDead++;
     return false;
   });
@@ -1189,7 +1204,7 @@ static void testSurvival() {
     if (id == pid(SbPlay::PLAYER_LOADED)) loaded = true;
     if (id == pid(SbPlay::PLAYER_ABILITIES) && !body.b.empty() && (body.b[0] & 0x02)) flying = true;
     Move m;
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT) && readMove(body, m)) moves.push_back(m);
+    if (isMove(id) && readMove(body, m)) moves.push_back(m);
     return moves.size() >= 10;
   });
   check(accepted, "survival: the respawn position was not accepted");
@@ -1224,7 +1239,7 @@ static void testSurvival() {
   int movesWaiting = 0;
   bool askedAgain = false;
   collect(p, 500, [&](int id, Buf&) {
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT)) movesWaiting++;
+    if (isMove(id)) movesWaiting++;
     if (id == pid(SbPlay::CLIENT_COMMAND)) askedAgain = true;
     return false;
   });
@@ -1237,7 +1252,7 @@ static void testSurvival() {
   collect(p, kPatienceMs, [&](int id, Buf& body) {
     if (id == pid(SbPlay::ACCEPT_TELEPORTATION) && body.rVar() == 10) accepted = true;
     if (id == pid(SbPlay::PLAYER_LOADED)) loaded = true;
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT)) movesAfter++;
+    if (isMove(id)) movesAfter++;
     return movesAfter >= 5;
   });
   check(accepted && loaded && movesAfter >= 5, "survival: did not carry on after a respawn packet and a position");
@@ -1246,7 +1261,7 @@ static void testSurvival() {
   respawnNoDeath(778);
   double firstMove = -1;
   collect(p, kPatienceMs, [&](int id, Buf&) {
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT)) firstMove = secondsSince(respawnSent);
+    if (isMove(id)) firstMove = secondsSince(respawnSent);
     return firstMove >= 0;
   });
   // 60 ticks after the bot read the packet, so never under 3 s after the server sent it.
@@ -1321,7 +1336,7 @@ static void testGroundWalk() {
   bool out = false;
   collect(p, kPatienceMs, [&](int id, Buf& body) {
     Move m;
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT) && readMove(body, m)) {
+    if (isMove(id) && readMove(body, m)) {
       moves.push_back(m);
       if (std::fabs(m.y - 67.0) < 1e-6 && !m.airborne && support(m.x, m.z) == 67) out = true;
     }
@@ -1391,7 +1406,7 @@ static void testGroundWalk() {
   uint32_t teleport = 20;
   collect(q, kPatienceMs, [&](int id, Buf& body) {
     Move m;
-    if (id != pid(SbPlay::MOVE_PLAYER_POS_ROT) || !readMove(body, m)) return false;
+    if (!isMove(id) || !readMove(body, m)) return false;
     if (m.y > 64.0 + 1e-9) {
       // Each rise is refused, as a block over the head refuses it.
       lifted++;
@@ -1431,7 +1446,7 @@ static void testGroundWalk() {
   Move last;
   collect(r, kPatienceMs, [&](int id, Buf& body) {
     Move m;
-    if (id != pid(SbPlay::MOVE_PLAYER_POS_ROT) || !readMove(body, m)) return false;
+    if (!isMove(id) || !readMove(body, m)) return false;
     if (!putBack) {
       if (std::fabs(m.y - 64.0) < 1e-6 && ++level0 == 10) {
         putBack = true;
@@ -1459,7 +1474,7 @@ static void testGroundWalk() {
   collect(r, kPatienceMs, [&](int id, Buf& body) {
     if (id == pid(SbPlay::KEEP_ALIVE) && body.rI64() == 4411) marked = true;
     Move m;
-    if (!marked || id != pid(SbPlay::MOVE_PLAYER_POS_ROT) || !readMove(body, m)) return false;
+    if (!marked || !isMove(id) || !readMove(body, m)) return false;
     lowered.push_back(m);
     return lowered.size() >= 2;
   });
@@ -1512,7 +1527,7 @@ static void testTransferAndRejoin() {
   check(a.nextState == 2, "rejoin: first login state " + std::to_string(a.nextState));
   int moves = 0;
   collect(a, kPatienceMs, [&](int id, Buf&) {
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT)) moves++;
+    if (isMove(id)) moves++;
     return moves >= 3;
   });
   check(moves >= 3, "rejoin: the bot did not fly on A");
@@ -1533,7 +1548,7 @@ static void testTransferAndRejoin() {
   check(second.cookiePresent && second.cookieValue == "from-a", "rejoin: the transfer kept the cookie");
   moves = 0;
   collect(b, kPatienceMs, [&](int id, Buf&) {
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT)) moves++;
+    if (isMove(id)) moves++;
     return moves >= 3;
   });
   check(moves >= 3, "rejoin: the bot did not fly on B");
@@ -1560,7 +1575,7 @@ static void testTransferAndRejoin() {
   check(!third.cookiePresent, "rejoin: a rejoin carries no cookies");
   moves = 0;
   collect(again, kPatienceMs, [&](int id, Buf&) {
-    if (id == pid(SbPlay::MOVE_PLAYER_POS_ROT)) moves++;
+    if (isMove(id)) moves++;
     return moves >= 3;
   });
   check(moves >= 3, "rejoin: the bot did not fly after the rejoin");
@@ -1668,6 +1683,8 @@ static void testClosedBots() {
   int port = closedPort();
   Fleet fleet(2);
   fleet.start();
+  // No second try here: the retries have their own test (testConnectRetry).
+  fleet.setConnectRetries(0);
   const int kBots = 300;
   for (int i = 0; i < kBots; i++) {
     BotSpec spec;
@@ -1801,6 +1818,7 @@ static void testBasics() {
 }
 
 #include "activity_tests.inc"
+#include "hazard_tests.inc"
 
 int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
@@ -1814,7 +1832,7 @@ int main(int argc, char** argv) {
   Journal::get().open(kJournalPath);
 
   // With no argument every section runs. One argument names the only section to run:
-  // unit, basics, ground, activity, survival, rejoin, closed or mass.
+  // unit, basics, ground, activity, hazards, survival, rejoin, closed or mass.
   std::string only = argc > 1 ? argv[1] : "";
   auto wanted = [&](const char* section) { return only.empty() || only == section; };
 
@@ -1836,6 +1854,7 @@ int main(int argc, char** argv) {
     testActionBodies();
     testStacks();
     testWorld();
+    testHazardLooks();
     std::cout << "protocol_test: unit tests ok\n";
   }
   if (wanted("basics")) testBasics();
@@ -1850,6 +1869,10 @@ int main(int argc, char** argv) {
     testMobsRole();
     testItemsRole();
     std::cout << "protocol_test: activity ok\n";
+  }
+  if (wanted("hazards")) {
+    testHazardsSection();
+    std::cout << "protocol_test: hazards ok\n";
   }
   if (wanted("survival")) {
     testSurvival();

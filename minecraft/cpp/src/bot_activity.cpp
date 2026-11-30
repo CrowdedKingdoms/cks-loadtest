@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 namespace ckmc {
@@ -59,8 +60,9 @@ bool isAir(uint16_t state) { return state != kUnknownState && (stateFlags(state)
 // ----- packets -----
 
 void Bot::onChunk(const uint8_t* body, size_t len) {
-  if (spec_.path != "wander") return;
+  if (spec_.path != "wander" && spec_.path != "stand") return;
   if (!world_.addChunk(body, len)) return;
+  blockGen_++;
   if (world_.chunks() > kMaxChunks) {
     world_.prune(static_cast<int>(std::floor(x_ / 16.0)), static_cast<int>(std::floor(z_ / 16.0)), kKeepChunks);
   }
@@ -68,6 +70,8 @@ void Bot::onChunk(const uint8_t* body, size_t len) {
 
 void Bot::onBlockChange(int x, int y, int z, uint32_t state) {
   world_.setBlock(x, y, z, state);
+  // What the bot last saw of the ground around it may no longer be so.
+  if (std::fabs(x + 0.5 - x_) < 10.0 && std::fabs(z + 0.5 - z_) < 10.0) blockGen_++;
   if (act_.kind != ActKind::None && act_.result.x == x && act_.result.y == y && act_.result.z == z) act_.told = true;
 }
 
@@ -269,8 +273,12 @@ void Bot::onTakeItem(const uint8_t* body, size_t len) {
   }
 }
 
-void Bot::onHurt(int32_t entity) {
-  if (act_.kind == ActKind::Hit && entity == act_.entity) finishAct(true);
+void Bot::onHurt(int32_t entity, uint32_t cause) {
+  if (act_.kind != ActKind::Hit || entity != act_.entity) return;
+  // The mob was hurt, and by this bot: a hit somebody else landed in the same second, a
+  // fall or the sun on a zombie is not this bot's hit.
+  if (haveEntityId_ && cause != static_cast<uint32_t>(entityId_) + 1) return;
+  finishAct(true);
 }
 
 void Bot::onSpawnInfo(Reader& in) {
@@ -356,7 +364,14 @@ void Bot::finishAct(bool ok) {
     static const char* const kWhat[] = {"none", "dig", "place", "pour", "scoop", "toggle", "dust", "undust", "hit", "drop"};
     std::string line = spec_.name + " act " + (act_.escape ? "escape" : roleName(act_.role)) + " " + kWhat[static_cast<size_t>(act_.kind)];
     if (act_.kind == ActKind::Hit) {
+      // Which mob, what kind, how far the bot had it from its eyes when it hit, and the
+      // blocks the two stood in: a mob over a line from the bot is another server's.
       line += " entity " + std::to_string(act_.entity);
+      if (act_.result.x >= 0 && act_.result.x < kEntityCount) line += std::string(" ") + gen::kEntities[act_.result.x].name;
+      char more[96];
+      std::snprintf(more, sizeof(more), " dist=%.2f mob=%d,%d,%d me=%d,%d,%d", act_.result.y / 100.0, act_.pos.x, act_.pos.y, act_.pos.z,
+                    act_.from.x, act_.from.y, act_.from.z);
+      line += more;
     } else if (act_.kind != ActKind::Drop) {
       line += " " + std::to_string(act_.result.x) + " " + std::to_string(act_.result.y) + " " + std::to_string(act_.result.z);
     }
@@ -521,28 +536,34 @@ void Bot::beginDig(const BlockPos& pos, Role role, ActKind kind) {
   faceTo(pos.x + 0.5, pos.z + 0.5);
 }
 
-void Bot::digOut() {
-  heldHops_ = 0;
-  // The block over the bot's head, when it is one a hand can break.
-  BlockPos lid{static_cast<int>(std::floor(x_)), static_cast<int>(std::floor(y_ + 1.99)), static_cast<int>(std::floor(z_))};
-  uint16_t s = world_.block(lid);
-  if (s == kUnknownState || !(stateFlags(s) & gen::kCollides)) return;
+bool Bot::beginEscapeDig(const BlockPos& pos, int face, int most) {
+  uint16_t s = world_.block(pos);
+  if (s == kUnknownState || !(stateFlags(s) & gen::kCollides)) return false;
   int dig = creative_ ? 0 : handDigTicks(s);
-  if (dig < 0 || dig > kMaxEscapeDigTicks) return;
+  if (dig < 0 || dig > most) return false;
   act_ = Act{};
   act_.kind = ActKind::Dig;
   act_.role = role_;
   act_.escape = true;
-  act_.pos = lid;
-  act_.result = lid;
+  act_.pos = pos;
+  act_.result = pos;
   act_.before = s;
   act_.startTick = ticks_;
-  act_.face = kFaceDown;
+  act_.face = face;
   act_.seq = nextSeq();
-  send(pid(SbPlay::PLAYER_ACTION), playerActionBody(kActionStartDestroy, lid, act_.face, act_.seq));
+  send(pid(SbPlay::PLAYER_ACTION), playerActionBody(kActionStartDestroy, pos, act_.face, act_.seq));
   if (dig > 0) act_.stopTick = ticks_ + dig + 1;
   act_.deadline = ticks_ + dig + kActTimeoutTicks;
   activityCounters().escapes.fetch_add(1, std::memory_order_relaxed);
+  faceTo(pos.x + 0.5, pos.z + 0.5);
+  return true;
+}
+
+void Bot::digOut() {
+  heldHops_ = 0;
+  // The block over the bot's head, when it is one a hand can break.
+  BlockPos lid{static_cast<int>(std::floor(x_)), static_cast<int>(std::floor(y_ + 1.99)), static_cast<int>(std::floor(z_))};
+  if (!beginEscapeDig(lid, kFaceDown, kMaxEscapeDigTicks)) return;
   // More than one block deep: the next one goes after one more hop, not three.
   heldHops_ = kHeldHops - 1;
 }
@@ -838,6 +859,10 @@ Bot::Try Bot::startMobs() {
   act_.kind = ActKind::Hit;
   act_.role = Role::Mobs;
   act_.entity = best;
+  // For the bot's line: the kind of mob, and the distance in hundredths of a block.
+  act_.result = BlockPos{e.type, static_cast<int>(std::lround(bestDist * 100.0)), 0};
+  act_.pos = BlockPos{static_cast<int>(std::floor(e.fx / kFixed)), static_cast<int>(std::floor(e.fy / kFixed)), static_cast<int>(std::floor(e.fz / kFixed))};
+  act_.from = BlockPos{static_cast<int>(std::floor(x_)), static_cast<int>(std::floor(y_ + 1e-6)), static_cast<int>(std::floor(z_))};
   act_.startTick = ticks_;
   act_.deadline = ticks_ + kHurtWaitTicks;
   // The hit first: the swing that follows it resets how hard the next one lands.
@@ -1019,6 +1044,8 @@ void Bot::tickActivity() {
     settleAct();
     return;
   }
+  // Put back at one spot again and again: the way out (bot_hazards.cpp) has the hands.
+  if (stuckStage_ != 0) return;
   // Three hops and still in the same place: something is over the bot's head.
   if (heldHops_ >= kHeldHops) {
     digOut();

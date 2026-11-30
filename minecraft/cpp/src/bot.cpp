@@ -66,9 +66,10 @@ constexpr int kCoverTicks = 200;
 constexpr double kLowerGroundBlocks = 2.0;
 // How far into the ground a standing bot says its feet are.
 constexpr double kStandInto = 1e-9;
-constexpr double kNotResting = -1e9;
 // A standing bot put back from a level step goes a block higher for this many ticks.
 constexpr int kLiftTicks = 12;
+// How long a bot placed before its chunks waits for them before it walks without.
+constexpr int kGroundWaitTicks = 40;
 
 
 const Shared& defaultShared() {
@@ -106,6 +107,9 @@ Bot::Bot(BotSpec spec, const Shared* shared, std::shared_ptr<BotView> view)
   javaRng_.setSeed(javaStringHash(spec_.name));
   statusOffset_ = static_cast<int>(seedFromName(spec_.name) % static_cast<uint64_t>(kStatusTicks));
   sink_ = Journal::get().openSink(spec_.logPath);
+  // The role is known before the first packet: a server sends the mobs and items around a
+  // player in the same burst as the join, which can all arrive before the bot's first tick.
+  syncRole();
 }
 
 Bot::~Bot() {
@@ -184,6 +188,7 @@ void Bot::stop(const std::string& why) {
   if (view_) view_->reason = why;
   dead = true;
   rejoinAtTick_ = -1;
+  if (stuckStage_ != 0) leaveStuck("ended");
   closeSocket();
   publish();
 }
@@ -222,6 +227,15 @@ void Bot::resetConnection() {
   riseRefusedTick_ = -1000000;
   jumpUnstick_ = 0;
   wanderStallSet_ = false;
+  poseSent_ = false;
+  lookHere_.set = false;
+  lookAhead_.set = false;
+  trailCount_ = 0;
+  retreatTicks_ = 0;
+  avoidTicks_ = 0;
+  hazTurns_ = 0;
+  heldSet_ = false;
+  health_ = 20.f;
   in_.clear();
   out_.clear();
 }
@@ -229,7 +243,20 @@ void Bot::resetConnection() {
 void Bot::lost(const std::string& why) {
   if (dead) return;
   if (!everPlaced_) {
-    fail(why);
+    // Never in the world yet: a server that is still coming up closes a login, or refuses
+    // the connection. The same waits as a rejoin, counted apart.
+    int most = std::clamp(shared_->connectRetries, 0, kRejoinMaxAttempts);
+    if (rejoinAttempts_ >= most) {
+      fail(most > 0 ? why + " (connect retries used: " + std::to_string(most) + ")" : why);
+      return;
+    }
+    closeSocket();
+    resetConnection();
+    rejoinAttempts_++;
+    connectRetries_++;
+    rejoinAtTick_ = ticks_ + rejoinDelayTicks(rejoinAttempts_, rng_.unit());
+    counters().connectRetries.fetch_add(1, std::memory_order_relaxed);
+    say(spec_.name + " connect retry " + std::to_string(rejoinAttempts_) + " after: " + why);
     return;
   }
   if (rejoinAttempts_ >= kRejoinMaxAttempts) {
@@ -317,6 +344,7 @@ void Bot::sendAbilities() {
 }
 
 bool Bot::groundStand() const {
+  if (spec_.path == "stand") return true;
   return spec_.path == "wander" && !rally_.active && shared_ != nullptr && !shared_->altitudeOn && !ramping_;
 }
 
@@ -378,23 +406,7 @@ bool Bot::supportFeet(double x, double z, double& feet, bool* loose) const {
   return true;
 }
 
-bool Bot::onFluid(double x, double z, double feet) const {
-  constexpr double reach = 0.3 - 1e-5;
-  auto level = static_cast<int>(feet);
-  bool any = false;
-  for (double dx : {-reach, reach}) {
-    for (double dz : {-reach, reach}) {
-      int bx = static_cast<int>(std::floor(x + dx));
-      int bz = static_cast<int>(std::floor(z + dz));
-      int y = 0;
-      if (!world_.feet(bx, bz, y) || y != level) continue;
-      uint16_t top = world_.block(bx, y - 1, bz);
-      if (top == kUnknownState || !(stateFlags(top) & gen::kFluid)) return false;
-      any = true;
-    }
-  }
-  return any;
-}
+bool Bot::onFluid(double x, double z, double feet) const { return overFluid(world_, x, z, feet); }
 
 void Bot::enterPlay() {
   sendEmpty(pid(SbConfig::FINISH_CONFIGURATION));
@@ -570,7 +582,19 @@ void Bot::handleLogin(int packetId, const uint8_t* body, size_t len) {
     return;
   }
   if (packetId == pid(CbLogin::LOGIN_DISCONNECT)) {
-    lost("login disconnect");
+    // The reason is a JSON text. What the server said goes into the bot's line: "still
+    // starting" passes by itself, "not white-listed" never will.
+    Buf b = bufFrom(body, len);
+    std::string said = b.rUtf();
+    std::string why = "login disconnect";
+    if (b.ok && !said.empty()) {
+      if (said.size() > 120) said.resize(120);
+      for (char& ch : said) {
+        if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+      }
+      why += " " + said;
+    }
+    lost(why);
     return;
   }
   if (packetId == pid(CbLogin::CUSTOM_QUERY)) {
@@ -780,13 +804,25 @@ void Bot::handlePlay(int packetId, const uint8_t* body, size_t len) {
     case pid(CbPlay::TAKE_ITEM_ENTITY):
       onTakeItem(body, len);
       return;
-    case pid(CbPlay::HURT_ANIMATION):
+    case pid(CbPlay::HURT_ANIMATION): {
+      // The server sends this one only to the player who was hurt: it is never a mob's.
+      return;
+    }
     case pid(CbPlay::DAMAGE_EVENT): {
-      // Both start with the entity that was hurt.
-      if (act_.kind != ActKind::Hit) return;
+      // The entity hurt, the kind of damage, then who caused it and what struck (each an
+      // entity id plus one, 0 for nobody). Sent to everyone who is shown the entity, and
+      // to a player about itself.
       Reader in(body, len);
       uint32_t id = in.var();
-      if (in.ok) onHurt(static_cast<int32_t>(id));
+      in.var();
+      uint32_t cause = in.var();
+      if (!in.ok) return;
+      if (haveEntityId_ && static_cast<int32_t>(id) == entityId_) {
+        lastDamageTick_ = ticks_;
+        if (cause == 0) onHurtByWorld();
+        return;
+      }
+      if (act_.kind == ActKind::Hit) onHurt(static_cast<int32_t>(id), cause);
       return;
     }
     case pid(CbPlay::GAME_EVENT): {
@@ -898,10 +934,15 @@ void Bot::onDeath() {
 }
 
 void Bot::onHealth(float health) {
+  float before = health_;
+  health_ = health;
   if (health <= 0.f) {
     onDeath();
     return;
   }
+  // Less health and no damage event said who or what: a server that sends none of those
+  // to the player itself. Taken for the world's doing.
+  if (health < before && placed_ && ticks_ - lastDamageTick_ > 5) onHurtByWorld();
   if (!awaitingRespawn_ || respawnSeen_) return;
   // Alive again with no respawn packet in between, as after a rejoin that found the player alive.
   respawnSeen_ = true;
@@ -950,12 +991,20 @@ void Bot::place() {
   if (respawned) {
     counters().respawns.fetch_add(1, std::memory_order_relaxed);
     say(spec_.name + " respawned");
+    health_ = 20.f;
+    trailCount_ = 0;
+    retreatTicks_ = 0;
+    if (stuckStage_ != 0) leaveStuck("respawn");
+    heldSet_ = false;
   }
   if (needLoaded_) {
     needLoaded_ = false;
     sendEmpty(pid(SbPlay::PLAYER_LOADED));
   }
   if (!sentAbilities_) sendAbilities();
+  // The chunks follow the position. A bot that walks before they are in walks blind: off
+  // the edge it was put beside, into the lava next to its spawn point.
+  if (world_.chunks() == 0) groundWaitUntil_ = ticks_ + kGroundWaitTicks;
 }
 
 void Bot::onPosition(const uint8_t* body, size_t len) {
@@ -1036,10 +1085,15 @@ void Bot::onPosition(const uint8_t* body, size_t len) {
     stuck_ = 0;
   }
   serverX_ = nx;
+  // The game answers a teleport and then says where it is in full.
+  poseSent_ = false;
   if (ground) {
     bool moved = !wasPlaced || std::fabs(nx - prevX) > 0.05 || std::fabs(nz - prevZ) > 0.05 ||
                  std::fabs(ny - prevY) > 0.01;
     if (moved) wanderSettle_ = 2;
+    if (wasPlaced) notePutBack(nx, ny, nz);
+    retreatTicks_ = 0;
+    trailCount_ = 0;
   }
   if (yanked) sentAbilities_ = false;
 
@@ -1100,11 +1154,16 @@ const WanderBox& Bot::activeBox() const {
 }
 
 double Bot::wanderStep() const {
+  if (spec_.path == "stand") return 0;
   double bps = kStep * 20.0;
   if (shared_->speedOn) bps = shared_->bps;
   else if (spec_.path == "wander") bps = spec_.bps;
+  // Speed 0: a wander bot stands where it is.
+  if (bps <= 0.0 && spec_.path == "wander") return 0;
   return std::max(0.05, bps) / 20.0;
 }
+
+bool Bot::standsStill() const { return groundStand() && wanderStep() <= 0.0; }
 
 void Bot::updateY() {
   // A standing wander bot owns its Y in walkOnGround. Locking it here to the last server
@@ -1123,14 +1182,41 @@ void Bot::updateY() {
 }
 
 void Bot::sendWalkPose(bool onGround) {
-  Buf move;
-  move.wF64(x_);
-  move.wF64(y_);
-  move.wF64(z_);
-  move.wF32(yaw_);
-  move.wF32(0.f);
-  move.wU8(onGround ? 1 : 0);
-  send(pid(SbPlay::MOVE_PLAYER_POS_ROT), move.b);
+  // What the game's own player sends at the end of a tick (LocalPlayer.sendPosition): the
+  // position when it has moved more than 0.0002 of a block since the last one sent, or 20
+  // ticks have gone by without one; the heading when it has turned; both in one packet
+  // when both; the on-ground flag alone when only that changed; otherwise nothing.
+  poseReminder_++;
+  double dx = x_ - sentX_;
+  double dy = y_ - sentY_;
+  double dz = z_ - sentZ_;
+  bool moved = !poseSent_ || dx * dx + dy * dy + dz * dz > 2.0e-4 * 2.0e-4 || poseReminder_ >= 20;
+  bool turned = !poseSent_ || yaw_ != sentYaw_;
+  uint8_t flags = onGround ? 1 : 0;
+  if (moved || turned) {
+    Buf move;
+    if (moved) {
+      move.wF64(x_);
+      move.wF64(y_);
+      move.wF64(z_);
+    }
+    if (turned) {
+      move.wF32(yaw_);
+      move.wF32(0.f);
+    }
+    move.wU8(flags);
+    send(pid(moved && turned ? SbPlay::MOVE_PLAYER_POS_ROT : moved ? SbPlay::MOVE_PLAYER_POS : SbPlay::MOVE_PLAYER_ROT), move.b);
+  } else if (onGround != saidOnGround_) {
+    send(pid(SbPlay::MOVE_PLAYER_STATUS_ONLY), std::vector<uint8_t>{flags});
+  }
+  if (moved) {
+    sentX_ = x_;
+    sentY_ = y_;
+    sentZ_ = z_;
+    poseReminder_ = 0;
+  }
+  if (turned) sentYaw_ = yaw_;
+  poseSent_ = true;
   sendEmpty(pid(SbPlay::CLIENT_TICK_END));
   saidOnGround_ = onGround;
 }
@@ -1159,11 +1245,54 @@ void Bot::sendFlyPose(bool withInput) {
 void Bot::walkOnGround(double dx, double dz, double step) {
   constexpr int kJumpTicks = 12;
   constexpr double kJumpHeight = 1.25;
+  bool wasResting = atRest_;
+  double wasAt = surfaceY_;
   double nx = x_ + dx;
   double nz = z_ + dz;
   double feet = 0;
   bool loose = false;
   bool haveFeet = supportFeet(nx, nz, feet, &loose);
+  if ((dx != 0.0 || dz != 0.0) && shared_->hazardsOn) {
+    // Look at the ground ahead before the step, the way a player does.
+    bool refused = false;
+    if (hazHoldTicks_ > 0) {
+      hazHoldTicks_--;
+      refused = true;
+    } else if (restFeet_ != kNotResting && !saidOnGround_ && haveFeet && feet < restFeet_ - 1e-6 && coverTicks_ == 0 && liftTicks_ == 0 &&
+               jumpUnstick_ == 0) {
+      // It landed last tick and has not yet said it stands: the server adds up a fall
+      // until a player says so, and one short drop after another without that word in
+      // between is one long fall to it. This tick the bot stands and says it.
+      refused = true;
+    } else if (!haveFeet && coverTicks_ == 0) {
+      // Nothing is known of the ground there. Just placed, the chunks are on their way.
+      refused = ticks_ < groundWaitUntil_;
+    } else {
+      Haz ahead = Haz::None;
+      if (coverTicks_ > 0) {
+        ahead = lookAhead(nx, nz, std::floor(y_ + 1e-6), kNotResting, true);
+      } else {
+        // The height the step is measured from: where it rested last tick; falling,
+        // where it began to fall (stepping on while it falls would take it down a flight
+        // of ledges, each one short, in one fall); otherwise where it is now (the server
+        // has just put it somewhere, or it is at the top of a hop).
+        double standsAt = wasResting ? wasAt : fallFromY_ != kNotResting ? fallFromY_ : y_;
+        ahead = lookAhead(nx, nz, feet, standsAt, false);
+      }
+      if (ahead != Haz::None) {
+        refuseStep(ahead, dx, dz);
+        retreatTicks_ = 0;
+        refused = true;
+      } else {
+        hazTurns_ = 0;
+      }
+    }
+    if (refused) {
+      nx = x_;
+      nz = z_;
+      haveFeet = supportFeet(nx, nz, feet, &loose);
+    }
+  }
   atRest_ = false;
   double restedAt = restFeet_;
   restFeet_ = kNotResting;
@@ -1178,6 +1307,7 @@ void Bot::walkOnGround(double dx, double dz, double step) {
     z_ = nz;
     y_ = sendY;
     fallVy_ = 0;
+    fallFromY_ = kNotResting;
     sendWalkPose(sendY <= base + 0.001);
     jumpUnstick_--;
     return;
@@ -1215,6 +1345,7 @@ void Bot::walkOnGround(double dx, double dz, double step) {
     rising = true;
     groundSeeking_ = true;
     fallVy_ = 0;
+    fallFromY_ = kNotResting;
     y_ = rampAltitude(y_, feet);
     lastRiseTick_ = ticks_;
   } else {
@@ -1222,10 +1353,17 @@ void Bot::walkOnGround(double dx, double dz, double step) {
     z_ = nz;
     if (haveFeet) {
       groundSeeking_ = true;
+      if (y_ > feet + 1e-6 && fallFromY_ == kNotResting) fallFromY_ = y_;
       approachGround(y_, fallVy_, feet);
       if (std::fabs(y_ - feet) <= 0.001) {
         surfaceY_ = feet;
         atRest_ = true;
+        // A landing from more than three blocks hurts: that is the bot's own doing.
+        if (fallFromY_ != kNotResting && fallFromY_ - feet > 3.0) {
+          lastHardLandTick_ = ticks_;
+          takingDrop_ = false;
+        }
+        fallFromY_ = kNotResting;
         // On a fluid, or over something the heightmap leaves out, nothing is under the feet.
         if (!loose && !onFluid(x_, z_, feet)) {
           // A hair into the ground, and on the ground only from the tick after it lands.
@@ -1238,6 +1376,7 @@ void Bot::walkOnGround(double dx, double dz, double step) {
           restFeet_ = feet;
           onGround = restedAt == feet;
         }
+        if (step > 0.0 && retreatTicks_ == 0) noteTrail();
       }
     } else if (!groundSeeking_) {
       // No chunk has said where the ground is yet. The server's Y is the ground.
@@ -1251,8 +1390,9 @@ void Bot::walkOnGround(double dx, double dz, double step) {
     }
   }
   sendWalkPose(onGround);
-  // Standing still for an action, or walking to a mob or an item, is not being held.
-  if (rising || actHolds() || goalOn_) return;
+  // Standing still for an action, or walking to a mob or an item, is not being held. Nor is
+  // a bot that does not walk, one stepping back, or one already working its way out.
+  if (rising || actHolds() || goalOn_ || step <= 0.0 || stuckStage_ != 0 || retreatTicks_ > 0 || hazTurns_ > 0) return;
   // Only the server putting the bot back can hold it: each time, the bot starts again
   // from where the server has it. Left alone it covers this distance in a few ticks.
   double need = std::min(2.0, step * 50.0);
@@ -1281,7 +1421,31 @@ void Bot::tickWander() {
   double step = wanderStep();
   double dx = 0;
   double dz = 0;
-  if (rally_.active || activeBox().enabled) {
+  bool ground = groundStand();
+  // Held in one place and digging or waiting to be moved: the bot stands.
+  if (ground && tickStuck()) step = 0;
+  // The step is the bot's own: it stands, steps back from what hurt it, or walks round
+  // something it would not step onto. Otherwise the wander chooses it.
+  bool own = step <= 0.0;
+  if (!own && ground && retreatStep(step, dx, dz)) own = true;
+  if (!own && ground && avoidTicks_ > 0) {
+    avoidTicks_--;
+    dx = std::cos(avoidHeading_) * step;
+    dz = std::sin(avoidHeading_) * step;
+    const WanderBox& box = activeBox();
+    if (box.enabled && inBox(box, x_, z_) && !inBox(box, x_ + dx, z_ + dz)) {
+      // The way round leads out of the box: back to the wander, which turns at its edge.
+      avoidTicks_ = 0;
+      dx = 0;
+      dz = 0;
+    } else {
+      if (avoidTicks_ == 0) adoptHeading(avoidHeading_);
+      own = true;
+    }
+  }
+  if (own) {
+    if (dx != 0.0 || dz != 0.0) yaw_ = yawOf(dx, dz);
+  } else if (rally_.active || activeBox().enabled) {
     // A rally, the bot's own box or `bounds`: the boxed wander, which never leaves it.
     bool approaching = false;
     if (rally_.active && !rally_.arrived) {
@@ -1307,12 +1471,12 @@ void Bot::tickWander() {
     }
     yaw_ = javaWander_.yaw;
   }
-  if (groundStand()) {
+  if (ground) {
     if (actHolds()) {
       // Digging, building, pouring: the bot stands where it is until that is settled.
       dx = 0;
       dz = 0;
-    } else if (goalOn_) {
+    } else if (goalOn_ && !own) {
       // A mob to reach or an item to walk over, in place of the wander step.
       double tx = goalX_ - x_;
       double tz = goalZ_ - z_;
@@ -1341,7 +1505,7 @@ void Bot::tickMotion() {
     return;
   }
   updateY();
-  if (rally_.active || spec_.path == "wander") {
+  if (rally_.active || spec_.path == "wander" || spec_.path == "stand") {
     tickWander();
     return;
   }
@@ -1458,7 +1622,7 @@ void Bot::sayStatus() {
   statusNow_ = false;
   say(spec_.name + " phase=play placed=1 x=" + f3(x_) + " y=" + f3(y_) + " z=" + f3(z_) +
       " walkY=" + f3(surfaceY_) +
-      (spec_.path == "wander" ? " heading=" + std::to_string(yaw_) + (groundStand() ? " ground" : " flying") + " role=" + roleName(role_) : "") +
+      (spec_.path == "wander" || spec_.path == "stand" ? " heading=" + std::to_string(yaw_) + (groundStand() ? " ground" : " flying") + " role=" + roleName(role_) : "") +
       " dir=" + (direction_ > 0 ? "east" : "west") +
       (escaping_ ? " lane" : "") + " east_pauses=" + std::to_string(eastPauses_) +
       " west_pauses=" + std::to_string(westPauses_) + " north_pauses=" + std::to_string(northPauses_) +
@@ -1515,7 +1679,7 @@ void Bot::tick() {
   if (!sentAbilities_) sendAbilities();
   tickMotion();
   tickActivity();
-  if (spec_.path == "wander" && !rally_.active && ticks_ % 40 == 0) {
+  if (spec_.path == "wander" && !rally_.active && ticks_ % 40 == 0 && !standsStill()) {
     say(spec_.name + " wander x=" + f3(x_) + " z=" + f3(z_) + " yaw=" + std::to_string(yaw_) + " y=" + f3(y_) +
         (groundStand() ? (saidOnGround_ ? " standing" : " in the air") : " flying"));
   }

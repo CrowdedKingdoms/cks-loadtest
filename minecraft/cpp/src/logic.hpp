@@ -180,7 +180,16 @@ struct FleetStats {
   uint64_t actSkippedNoTarget = 0;
   uint64_t actItemsPicked = 0;
   uint64_t actEscapes = 0;
+  uint64_t connectRetries = 0;
+  uint64_t stuckNow = 0;
+  uint64_t stuckTotal = 0;
+  // By kind: none (never counted), lava, fire, magma, cactus, berry, powder_snow, drop, water.
+  std::array<uint64_t, 9> hazAvoided{};
+  uint64_t hazRetreats = 0;
 };
+
+// The hazard names in the `stats` keys, by kind (game.hpp's Haz).
+inline constexpr const char* kHazardNames[9] = {"none", "lava", "fire", "magma", "cactus", "berry", "powder_snow", "drop", "water"};
 
 // The role names in the `stats` keys and the `activity` spec, by role number.
 inline constexpr const char* kRoleNames[6] = {"idle", "blocks", "fluids", "redstone", "mobs", "items"};

@@ -44,6 +44,10 @@ class Fleet {
   void setActivityRate(double perMinute);
   // The share of the fluids poured that are left to flow.
   void setActivityFlow(double share);
+  // How many times a bot that has never been in the world connects again. 0: it ends.
+  void setConnectRetries(int most);
+  // Whether walking bots keep off lava, fire, long drops and the rest.
+  void setHazards(bool on);
   // The block coordinates a role is given. An empty list takes them away.
   void setActivityPoints(Role role, std::vector<BlockPos> points);
   // Sends the first `count` bots in play (in the order they were added; all when count < 0)
