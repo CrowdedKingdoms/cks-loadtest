@@ -298,6 +298,15 @@ group count since each server started: a step's numbers are the difference of tw
 out. A server with no meter line for 45 seconds is "no meter line", not its last one. `kind()` in `mesh.py` is
 where all of this is said, should a key be read otherwise.
 
+**Judge a step on ticks a second and on `busy`, not on the tick's time alone.** The game handles every player's
+packets before each tick, outside what the tick's time counts, and runs other threads' tasks between ticks. With
+players on the ground that is a fifth to a quarter of the server thread's work: 3.5 ms beside a 14.4 ms tick at 40 a
+server on 2026-11-30, and the locator bar alone was 1.9 ms of it. A jar whose meter has `feat5[packetUs taskUs ...]`
+gives both, and an `interval` then carries `avg` (the lines' mean tick), `packetMs`, `taskMs` and `busy` (the three
+added: the thread's work a tick; a line is 200 ticks, however long they took). A ladder row has `tickMsMean`,
+`busyMs` (the servers' mean and the worst server) and `packetMs`, and its table shows `busy` and, beside the lowest
+reading, the lowest ten-second line: a 30-second reading can miss a line at 17.7. An older jar has no `busy`.
+
 `watch --json` prints one line of rows a sample; each row has the columns, each group's text (`parts`, `sent`,
 `link`, `signin`), `groups` (every group's numbers by name, from the last line) and `interval`. `watch --out
 <file.jsonl>` adds one JSON object a sample to a file (the time, the run's label, every server's row, the sums,
@@ -433,19 +442,51 @@ and sends the same call again. An API without the bulk mutation (before Applicat
   for the others' long tick: a meter line of 19.1 to 19.5 TPS every five minutes at 40 ground players a server. With
   `cluster.redstone` off the same load reads 19.7.
 - **A lever or a button on dust that crosses a line can stop its server for 3 to 5 s, and dust laid beside it for a
-  minute** (2026-11-29): `Too many chained neighbor updates`, then the watchdog. Until the mod is fixed leave the
-  `redstone` role out of a climb, and give the bots no `minecraft:redstone` in the kit.
-- **A redstone ring across a line (the `clock` and `pistonline` stages) stops for good when the seam slips**, which a
-  save or any tick over 100 ms does. Lay it again; a run that wants it running all the time checks `seamTimed` and
-  `pistonMoves` as it goes.
+  minute** (2026-11-29, the mod's feature-meter build): `Too many chained neighbor updates`, then the watchdog. **Fixed
+  in the mod's build of 2026-11-30** (its redstone fix): 40 bots laying dust on a lever stage and on the piston ring
+  for ten minutes each, away from their home servers, cut no chain and stalled nothing. Dust can be in the kit again.
+- **A redstone ring across a line (the `clock` and `pistonline` stages) stops when bots lay dust across it**: dust
+  that joins the ring's two lines shorts it, as it would on one server (2026-11-30: with the bots' dust set to air
+  both rings ran again at once). A step with the `redstone` role and dust in the kit therefore leaves the rings
+  still or rewired: take them down and lay them again (`stage --remove`, then `stage`) before a step that needs them,
+  and read `seamTimed` and `pistonMoves` with every step. On the build of 2026-11-30 both rings start by themselves
+  after a restart; on the build of 2026-11-29 they stood until laid again, and stopped at a seam slip.
 - A server ended by the watchdog is started again by systemd and plays its whole step file again: every stage step
   since the last `up`.
 - Bots that can be hurt die about once a minute each, and not by mobs: they walk by the heightmap, over lava and off
   cliffs. A run with `--vulnerable` measures dying.
 - A bot that joins a flying payload from a record on the ground can be held there by the server (one was sent 17,294
   positions at the same spot); a few such bots keep some hundred mobs alive under a flying crowd.
-- On home sessions a bot's plain item drop is refused away from the server it joined (`Shared drop refused: NO_SESSION`):
-  the `items` role's refusals there are the session mode's, not the load's.
+- On home sessions a bot's plain item drop was refused away from the server it joined (`Shared drop refused:
+  NO_SESSION`, 2026-11-29): the `items` role's refusals there were the session mode's, not the load's. The build of
+  2026-11-30 refused none (0 such lines in seven hours).
+- **What the second ground ladder on the cloud found** (2026-11-30, the same four c3-8 servers, the mod's build with
+  the redstone fix, the tracking-range change and `feat4`/`feat5`; home sessions; 40 a server unless said; `busy` is
+  the server thread's work a tick):
+  - The game's locator bar costs a quarter of the thread: ground wander read 18.0 ms busy with it on, 13.4 with
+    `gamerule locator_bar false` (set on every server's console; it is kept in the world, so set it back), 18.2 on
+    again. The mod's tracking-range change is worth 1.7 ms of the players' packets (busy 18.6 on, 20.2 off, 18.7 on).
+  - Standing by a line costs the host nothing; the neighbour's players standing by it do. 40 of its own mid-cell:
+    12.7 ms busy. The same with 40 of the neighbour's players within 18 blocks of the line: 3 to 6 ms more. Both
+    sides on the line: 20.4. More than half of that is the locator bar's work over the neighbour's players: with the
+    bar off, mid-cell read 8.3 and both sides on the line 12.1. `presenceBlocks` 8 changes none of it (18.3 with
+    the players 10 to 18 blocks from the line and two thirds of the ghosts gone).
+  - Starting the servers some time apart does not smooth the saves: each server's save (one tick of 100 to 240 ms
+    every five minutes) makes its ring neighbour wait 100 ms three ticks running, whenever it falls. Started together
+    there is one such event a pair every five minutes, started 75 s apart two. With no ring running across a line no
+    server waits, and 60 a server wandering held 19.6 for 13 minutes.
+  - The climb with all five roles, the bar off: 20 a server held (9.0 ms a tick), 30 and 40 dipped to 18.9 and 19.0
+    at a save (12.4 and 17.8 ms), 50 read 24.4 ms and 18.0, 60 read 36.6 ms and 14.3 with every bot still in play.
+  - The mobs around players on the ground are as many at noon as at midnight (505 on the four servers both times).
+  - A baseline measured after the roles have run reads 3 ms higher than before them on the same uptime (items,
+    fluids, dug ground): compare steps in the order they ran, and never across a restart.
+- **Look for bots that are stuck before believing put-backs.** Two of 160 stood walled in at one spot for the whole
+  of 2026-11-30 and were sent a position at nearly every move: `feat4[putBacks]` read 13 a second on the grid
+  wandering and 35 standing, all of it theirs (0 with the 80 bots that did not include them). Count ` at ` lines a
+  bot in the load clients' journals; two names had 220,000 each and the next 848.
+- A meter line is 200 ticks, not ten seconds: a time added up over lines is divided by 200 a line, or a server that
+  is behind reads too high (the first ladder's figures for its collapsed steps were up to twice too high on the
+  slowest server).
 - Start a sampling loop as its own background command. One started inside a command that ends is killed with it.
 - On 2026-11-25 the bots flew above the clouds and could not be hurt (`loadAccounts` in the server's config): those
   runs measured servers with mob spawning on, not players fighting mobs. `payload --ground` and the ladder's steps
