@@ -204,6 +204,15 @@ python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --check           
   minute). `bots --hazards off` and the ladder's `--hazards` (or a step's `"hazards"`) pick the load client's walk:
   `off` is the walk of the rungs before 2026-11-30, for a step that is compared with one of them.
 
+- `boxes` (for bots added with `--roam --process-box`) says where the bots wander: the whole grid for every load
+  client, or with `--near N` (a load client a server) each client's bots within N blocks of the server they joined;
+  `--near 0` keeps every bot in its own cell, with no crossing. A bot's wander turns at its box's edge, which
+  spreads the bots evenly over the box, so the whole grid's box gives every server the same share but for the inset:
+  kept 24 blocks from the grid's edge, a 3 x 3's centre holds 13.2% of the bots, an edge 11.6% and a corner 10.1%;
+  with `--inset 8` it is 11.8, 11.3 and 10.8. Boxes grown over the lines overlap most in the middle, so `--near 96`
+  puts about 60 of 360 on the centre: to compare the centre with an edge and a corner at the same load, use the
+  whole grid with a small inset, and read the players each server held from the ladder's row.
+
 `watch` and the ladder read the centre apart: `watch` prints one line by place (the centre, the edges, the corners:
 lowest pace, mean tick, thread work, longest p95, players), and a ladder's `ladder.md` has a second table with the
 same and `ladder.json` every server's own row. Every meter line under 19.5 ticks a second is put down to what it

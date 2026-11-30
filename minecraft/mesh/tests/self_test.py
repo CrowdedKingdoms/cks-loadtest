@@ -646,6 +646,35 @@ def test_bots():
             bots.close()
 
 
+def test_boxes():
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp, cols=3, rows=3, origin_x=-37, origin_z=157)
+        boxes = mesh.home_boxes(grid, 96, 24)
+        equal((boxes["s0101"], boxes["s0000"], boxes["s0001"], boxes["s0202"]),
+              ((-496, 2608, -113, 2991), (-568, 2536, -305, 2799), (-496, 2536, -113, 2799), (-304, 2800, -41, 3063)),
+              "a cell grown 96 blocks over each of its lines and kept 24 inside the grid's edge: the centre on four sides, an edge on three, a corner on two")
+        clients = [Bots() for _ in range(9)]
+        try:
+            # A load client a grid server, as on machines: generators.txt names them in the grid's order.
+            grid["local"] = False
+            (run / "mesh.json").write_text(json.dumps(grid))
+            (run / "generators.txt").write_text("".join(f"lg-c{k} 127.0.0.1 127.0.0.1:{bot.port}\n" for k, bot in enumerate(clients)))
+            with quiet() as (out, _):
+                mesh.main(["boxes", "--run", str(run), "--near", "96"])
+            equal((clients[4].lines, clients[0].lines, clients[8].lines), (["bounds -496 2608 -113 2991"], ["bounds -568 2536 -305 2799"], ["bounds -304 2800 -41 3063"]),
+                  "--near: client k is told the box of the k-th grid server")
+            check("lg-c4            s0101 bounds -496 2608 -113 2991: ok" in out.getvalue() and "boxes: 9 of 9 load client(s) took the box of their own server, 96 blocks over its lines" in out.getvalue(),
+                  f"and each is printed: {out.getvalue()}")
+            with quiet() as (out, _):
+                mesh.main(["boxes", "--run", str(run)])
+            equal({bot.lines[-1] for bot in clients}, {"bounds -568 2536 -41 3063"}, "without --near: the whole grid for every client")
+            (run / "generators.txt").write_text(f"lg-c0 127.0.0.1 127.0.0.1:{clients[0].port}\n")
+            check("one a server" in str(exits(mesh.main, ["boxes", "--run", str(run), "--near", "96"])), "--near with fewer clients than servers is refused")
+        finally:
+            for bot in clients:
+                bot.close()
+
+
 def test_watch():
     with tempfile.TemporaryDirectory() as tmp:
         logs = {"out": meter(players=0, fleet=dict(FLEET, carried=0)),
@@ -1462,6 +1491,7 @@ def test_ladder_places():
            row["servers"]["c"]["linesUnder"], row["servers"]["c"]["causes"]),
           ("centre", 9, 11.17, 13.27, 19.3, 2, {"save": 1, "cache write": 1, "let-go": 1}), "the centre's own row: its tick, its thread's work, its lowest line, and what its slow lines are put down to")
     equal((row["servers"]["e"]["linesUnder"], row["servers"]["k"]["place"], row["servers"]["k"]["playersMost"]), (0, "corner", 40), "the others'")
+    equal((row["servers"]["c"]["playersMean"], row["places"]["centre"]["playersMean"]), (40.0, 40.0), "the players each server held, on average over the readings: is the load the same?")
     equal((row["places"]["centre"]["servers"], row["places"]["centre"]["lowestTps"], row["places"]["centre"]["linesUnder"], row["places"]["edge"]["tickMs"], row["places"]["edge"]["busyMs"]),
           (["c"], 19.3, 2, 10.0, 12.1), "the places apart: the centre against an edge")
     equal((row["linesUnderTps"], row["slow"]["causes"], [(one["server"], one["at"]) for one in row["slow"]["list"]]),
@@ -1486,9 +1516,9 @@ def test_ladder_places():
     stuck = ladder.summarize_step({"name": "x"}, held, {"maxStuck": 0})
     equal((stuck["stuckMost"], stuck["pass"]["all"], stuck["pass"]["stuck"]), (3, False, False), "--max-stuck 0: a reading with bots held where they stood fails the step")
     text = ladder.markdown({"name": "n", "run": {}, "lines": dict(ladder.LINES, judge="lines"), "mesh": {"cols": 3, "rows": 3, "servers": 10}, "versions": None, "steps": [judged, stopped]})
-    check("## By place, and the lines under the pace" in text and "| Step | Centre: tick / busy, lowest line, lines under | Edges: tick / busy, lowest line, lines under | Corners: tick / busy, lowest line, lines under |" in text,
+    check("## By place, and the lines under the pace" in text and "| Step | Centre: players a server, tick / busy, lowest line, lines under | Edges: players a server, tick / busy, lowest line, lines under | Corners: players a server, tick / busy, lowest line, lines under |" in text,
           f"the second table's head:\n{text}")
-    check("| soak | 11.2 / 13.3 ms, 19.3, 2 | 10.0 / 12.1 ms, 20.0, 0 | 10.0 / 12.1 ms, 20.0, 0 | 2: " in text and "save 1" in text and "cache write 1" in text and "let-go 1" in text,
+    check("| soak | 40, 11.2 / 13.3 ms, 19.3, 2 | 40, 10.0 / 12.1 ms, 20.0, 0 | 40, 10.0 / 12.1 ms, 20.0, 0 | 2: " in text and "save 1" in text and "cache write 1" in text and "let-go 1" in text,
           f"a step's places and its slow lines by cause:\n{text}")
     check("| 100%, 67% (e>k); the centre's 100 to 100% | 1 (1 whole), 311,000 rows, 120 new | 120 (120), 0 (2), 0 (0) |" in text, f"its seam, its reads and the fleet session's gauges:\n{text}")
     args = type("A", (), {"fly_y": None, "share": 0.2, "rate": 12.0, "flow": None, "hazards": "on"})()
@@ -1631,7 +1661,7 @@ def test_ladder_walk():
 
 
 SECTIONS = {
-    "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_watch, test_watch_places, test_down,
+    "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_boxes, test_watch, test_watch_places, test_down,
              test_remote_stop, test_stage],
     "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
     "managed_players": [test_managed_players],

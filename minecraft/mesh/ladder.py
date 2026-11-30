@@ -353,7 +353,7 @@ def by_server(row, samples, lines):
             if not interval.get("lines"):
                 continue
             into = per.setdefault(r["id"], {"place": r.get("place"), "lines": 0, "avg": 0.0, "busy": 0.0, "busyLines": 0, "lowestTps": None, "p95Worst": 0.0, "longestTickMs": 0.0,
-                                            "players": 0, "linesUnder": 0, "causes": {}})
+                                            "players": 0, "playersSum": 0, "readings": 0, "linesUnder": 0, "causes": {}})
             into["lines"] += interval["lines"]
             into["avg"] += interval["avg"] * interval["lines"]
             if "busy" in interval:
@@ -363,6 +363,8 @@ def by_server(row, samples, lines):
             into["p95Worst"] = max(into["p95Worst"], interval["p95Max"])
             into["longestTickMs"] = max(into["longestTickMs"], interval["msptMax"])
             into["players"] = max(into["players"], r.get("players") or 0)
+            into["playersSum"] += r.get("players") or 0
+            into["readings"] += 1
             for line in interval.get("slow", []):
                 if line["tps"] >= lines["minTps"]:
                     continue
@@ -377,7 +379,7 @@ def by_server(row, samples, lines):
         servers[sid] = {"place": one["place"], "lines": one["lines"], "tickMs": round(one["avg"] / one["lines"], 2),
                         "busyMs": round(one["busy"] / one["busyLines"], 2) if one["busyLines"] == one["lines"] else None,
                         "lowestTps": one["lowestTps"], "p95Worst": one["p95Worst"], "longestTickMs": one["longestTickMs"], "playersMost": one["players"],
-                        "linesUnder": one["linesUnder"], "causes": one["causes"]}
+                        "playersMean": round(one["playersSum"] / one["readings"], 1), "linesUnder": one["linesUnder"], "causes": one["causes"]}
     row["servers"] = servers
     row["linesUnderTps"] = len(slow)
     causes = {}
@@ -395,7 +397,8 @@ def by_server(row, samples, lines):
         by_place[place] = {"servers": sorted(some), "tickMs": round(sum(one["tickMs"] for one in some.values()) / len(some), 2),
                            "busyMs": round(sum(busy) / len(busy), 2) if len(busy) == len(some) else None,
                            "lowestTps": some[low]["lowestTps"], "lowestTpsServer": low, "p95Worst": max(one["p95Worst"] for one in some.values()),
-                           "linesUnder": sum(one["linesUnder"] for one in some.values()), "playersMost": sum(one["playersMost"] for one in some.values())}
+                           "linesUnder": sum(one["linesUnder"] for one in some.values()), "playersMost": sum(one["playersMost"] for one in some.values()),
+                           "playersMean": round(sum(one["playersMean"] for one in some.values()) / len(some), 1)}
     row["places"] = by_place
     if pairs:
         # The seam, pair by pair and each way: the share of its ten-second samples in which this server's ticks
@@ -542,7 +545,7 @@ def markdown(ladder):
                 return ""
             busy = "" if one.get("busyMs") is None else f" / {one['busyMs']:.1f}"
             who = f" ({one['lowestTpsServer']})" if len(one["servers"]) > 1 else ""
-            return f"{one['tickMs']:.1f}{busy} ms, {one['lowestTps']:.1f}{who}, {one['linesUnder']}"
+            return f"{one['playersMean']:.0f}, {one['tickMs']:.1f}{busy} ms, {one['lowestTps']:.1f}{who}, {one['linesUnder']}"
 
         def slow_cell(slow):
             if not slow or not slow.get("lines"):
@@ -550,7 +553,7 @@ def markdown(ladder):
             return f"{slow['lines']}: " + ", ".join(f"{cause} {count}" for cause, count in sorted(slow["causes"].items(), key=lambda item: -item[1]))
 
         out += ["", "## By place, and the lines under the pace", "",
-                "| Step | " + " | ".join(f"{place.capitalize()}{'' if place == 'centre' else 's' if not place.endswith('e') else 's'}: tick / busy, lowest line, lines under"
+                "| Step | " + " | ".join(f"{place.capitalize()}{'' if place == 'centre' else 's'}: players a server, tick / busy, lowest line, lines under"
                                          for place in order)
                 + f" | Meter lines under {ladder['lines']['minTps']:g} TPS, by what each is put down to | Seam: pairs in step, median and least | Stored-edit reads in the logs "
                 "| Fleet: here, uncarried, idle (most at a reading) |",

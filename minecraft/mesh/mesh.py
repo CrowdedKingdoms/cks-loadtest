@@ -13,6 +13,7 @@ server loads), payload/ (the files every server gets) and, for a local mesh, one
   say      run a console command on some or all servers
   stage    lay a persistent build (the mod's tools/mesh-stages) across the line of one or more pairs of servers
   bots     start the load client where it runs and add the bots, spread over the grid's servers
+  boxes    where the bots wander: the whole grid, or each load client's bots near the server they joined
   botctl   send one control line to every load client and print the replies (stats, rally, activity, ...)
 
 ladder.py beside this walks the measurement steps on a mesh that is up; scenario.py plays one of the mod's
@@ -2238,6 +2239,47 @@ def cmd_botctl(args):
         print(json.dumps({"t": utc(), "line": line, "generators": len(replies), "sum": totals}))
 
 
+def home_boxes(mesh, near, inset):
+    """{server id: (minX, minZ, maxX, maxZ)}: each grid server's cell grown by `near` blocks over every line it has,
+    and kept `inset` blocks inside the grid's own edge. With `near` 0 a bot stays in the cell it joined and crosses
+    no line. Boxes grown over the lines overlap most in the middle of the grid, so they put more players on a centre
+    server than on a corner; the whole grid's one box spreads the bots evenly (their wander turns at the box's edge),
+    less the inset, which takes room from the outer cells."""
+    x0, z0, x1, z1 = bounds(mesh)
+    out = {}
+    for server in grid_servers(mesh):
+        out[server["id"]] = (max(x0 + inset, server["minChunkX"] * 16 - near), max(z0 + inset, server["minChunkZ"] * 16 - near),
+                             min(x1 - inset, server["maxChunkX"] * 16 + 15 + near), min(z1 - inset, server["maxChunkZ"] * 16 + 15 + near))
+    return out
+
+
+def cmd_boxes(args):
+    """Where the bots wander, for bots added with --roam --process-box (no box of their own): --grid, the whole grid
+    for every load client; --near N, each client's bots within N blocks of the server they joined (a load client a
+    grid server, as `hosts --clients-in-all` lays them out). Changes take at each bot's next waypoint."""
+    run = Path(args.run)
+    mesh = load(run)
+    gens = generators(run, mesh)
+    x0, z0, x1, z1 = bounds(mesh)
+    if args.near is None:
+        lines = {gen["id"]: f"bounds {x0 + args.inset} {z0 + args.inset} {x1 - args.inset} {z1 - args.inset}" for gen in gens}
+    else:
+        servers = grid_servers(mesh)
+        if len(gens) != len(servers):
+            sys.exit(f"boxes: --near gives each load client the box of one grid server, and there are {len(gens)} client(s) for {len(servers)} servers "
+                     "(hosts --clients-in-all lays out one a server)")
+        boxes = home_boxes(mesh, args.near, args.inset)
+        lines = {gen["id"]: "bounds " + " ".join(str(v) for v in boxes[server["id"]]) for gen, server in zip(gens, servers)}
+    replies = each(gens, lambda gen: control(gen["ssh"], gen["port"], [lines[gen["id"]]])[0], "boxes", workers=max(1, len(gens)))
+    taken = sum(1 for reply in replies.values() if reply.startswith("ok"))
+    for index, gen in enumerate(gens):
+        if args.near is not None or index == 0:
+            print(f"{gen['id']:16} {(grid_servers(mesh)[index]['id'] + ' ') if args.near is not None else ''}{lines[gen['id']]}: {replies.get(gen['id'], 'no reply')}")
+    print(f"boxes: {taken} of {len(gens)} load client(s) took {'the whole grid' if args.near is None else 'the box of their own server, ' + str(args.near) + ' blocks over its lines'}")
+    if taken < len(gens):
+        sys.exit(1)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2409,6 +2451,11 @@ def main(argv=None):
     p.add_argument("--activity-flow", type=float, help="the share of the fluids a bot pours that it leaves to flow (`activity-flow`)")
     p.add_argument("--activity-points", action="append", help="role=x,y,z;x,y,z: places for a role's actions (`activity-points`); as often as needed")
     p.add_argument("--activity-points-file", action="append", help="a file `stage` wrote (<run>/stages/<name>.json): its points, by role")
+
+    p = add("boxes", cmd_boxes)
+    p.add_argument("--near", type=int, help="each load client's bots wander within so many blocks of the server they joined (a client a grid server); "
+                                            "without it, the whole grid for every client")
+    p.add_argument("--inset", type=int, default=24, help="blocks the bots keep from the grid's edge")
 
     p = add("botctl", cmd_botctl)
     p.add_argument("--sum", action="store_true", help="print only the sum of every key=number in the replies (a key ending _max: the most)")
