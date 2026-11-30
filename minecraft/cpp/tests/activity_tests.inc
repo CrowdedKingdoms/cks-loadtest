@@ -942,6 +942,33 @@ static void testRedstoneRole() {
   }
   check(undug, "redstone: the bot's dust was never taken up");
 
+  // A wire that another role's point guards (a stage that is not for the redstone role) gets no dust beside it.
+  fleet.setActivityPoints(Role::Blocks, {wireAt});
+  // What was on its way when the point was named is answered as refused.
+  collect(a.p, 1500, [&](int id, Buf& body) {
+    if (id != pid(SbPlay::USE_ITEM_ON)) return false;
+    Reader r(body.b.data(), body.b.size());
+    r.var();
+    BlockPos on = unpackBlockPos(r.i64());
+    r.var();
+    r.skip(14);
+    uint32_t q = r.var();
+    sendBlock(a.p, BlockPos{on.x, on.y + 1, on.z}, 0);
+    sendAck(a.p, static_cast<int>(q));
+    return false;
+  });
+  bool laidLate = false;
+  collect(a.p, 1500, [&](int id, Buf&) {
+    if (id == pid(SbPlay::USE_ITEM_ON)) laidLate = true;
+    return false;
+  });
+  check(!laidLate, "redstone: dust was laid beside a wire another role's point guards");
+  // With a redstone point there as well the stage is the redstone role's again.
+  fleet.setActivityPoints(Role::Redstone, {point});
+  check(nextAction(a, {pid(SbPlay::USE_ITEM_ON)}, kPatienceMs, s), "redstone: nothing used where a redstone point stands beside the guard");
+  fleet.setActivityPoints(Role::Redstone, {});
+  fleet.setActivityPoints(Role::Blocks, {});
+
   fleet.stopAll();
   fleet.stop();
   ::close(a.p.fd);

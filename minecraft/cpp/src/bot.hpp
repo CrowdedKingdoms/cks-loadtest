@@ -527,6 +527,7 @@ class Bot {
   int findFreeHand() const;
   bool inBounds(double x, double z) const;
   bool guarded(const BlockPos& pos) const;
+  bool keptFromRedstone(const BlockPos& pos) const;
   bool overMe(int x, int z) const;
   double eyeDistance(double x, double y, double z) const;
   bool clearSight(double x, double y, double z) const;

@@ -787,6 +787,9 @@ READING = re.compile(r"(P\d+|Max|Avg|Mean)$")
 NOW = {"fleet": {"carried"}}
 # A server whose log has had no meter line for this long is not reporting.
 SILENT_AFTER = 45.0
+# A meter line is written every so many ticks, however long they took: ten seconds on a server that keeps up, longer
+# on one that is behind. A time added up over lines is divided by this for the time a tick.
+METER_TICKS = 200
 
 
 def kind(group, key):
@@ -855,7 +858,8 @@ def fold(lines):
     out = {"lines": len(lines), "groups": {}}
     if not lines:
         return out
-    out.update(tpsMin=min(line["tps"] for line in lines), p95Max=max(line["p95"] for line in lines), msptMax=max(line["max"] for line in lines))
+    out.update(tpsMin=min(line["tps"] for line in lines), p95Max=max(line["p95"] for line in lines), msptMax=max(line["max"] for line in lines),
+               avg=round(sum(line["avg"] for line in lines) / len(lines), 3))
     for line in lines:
         for name, values in line["groups"].items():
             if not PER_LINE.match(name):
@@ -864,6 +868,15 @@ def fold(lines):
             for key, value in values.items():
                 how = kind(name, key)
                 into[key] = value if how == "now" or key not in into else max(into[key], value) if how == "most" else into[key] + value
+    # The server thread's whole work a tick: the tick itself, the players' packets handled before it and the tasks run
+    # between ticks. The last two are not in msptAvg, and with players on the ground they are a quarter of the work
+    # (feat5[packetUs taskUs], the mod's docs/mesh-feature-meter.md). An older jar has neither: no `busy` then.
+    outside = [line["groups"].get("feat5") for line in lines]
+    if all(group is not None and "packetUs" in group for group in outside):
+        ticks = METER_TICKS * len(lines)
+        packets = sum(group["packetUs"] for group in outside) / 1000.0 / ticks
+        tasks = sum(group.get("taskUs", 0) for group in outside) / 1000.0 / ticks
+        out.update(packetMs=round(packets, 3), taskMs=round(tasks, 3), busy=round(out["avg"] + packets + tasks, 3))
     return out
 
 

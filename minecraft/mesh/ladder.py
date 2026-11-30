@@ -11,8 +11,10 @@ and the bots' `stats`, one JSON object a reading, added to <run>/ladder/<name>/s
 written to steps/<step>.json, and ladder.md (a table) and ladder.json are written again.
 
 A row: when, players in play, crossings, bots that joined again, the lowest ticks a second of any server in any
-reading, the whole tick's p95 (the median over servers, least to most over the readings, and the worst server),
-readings with a server at or over 50 ms, the fleet session's and the features' counters (what the step added to
+reading and in any ten-second meter line between the readings, the whole tick's p95 (the median over servers, least
+to most over the readings, and the worst server), the server thread's work a tick (`busy`: the mean tick plus the
+players' packets handled before it and the tasks run between ticks, which the tick's time leaves out; the servers'
+mean and the worst server; a jar whose meter has no feat5 group has none), readings with a server at or over 50 ms, the fleet session's and the features' counters (what the step added to
 them), and the bots' actions taken and refused. And whether it passed the lines: every server at 19.5 ticks a
 second or more and under 50 ms p95 in every reading, and under 1% of the bots out of play at any reading. A
 scenario played during the hold (--scenario) must pass too, and is played --strict.
@@ -213,6 +215,28 @@ def summarize_step(step, samples, lines=None):
     if between:
         row.update(meterLines=sum(i["lines"] for i in between), lowestTpsAnyLine=min(i["tpsMin"] for i in between),
                    p95WorstAnyLine=max(i["p95Max"] for i in between))
+        # The mean tick and the server thread's whole work a tick (`busy`: the tick, the players' packets before it and
+        # the tasks between ticks), each server's mean over its meter lines of the step, then the servers' mean and the
+        # worst server. A jar without feat5 has no `busy`.
+        per = {}
+        for one in samples[1:]:
+            for r in one["servers"]:
+                interval = r.get("interval") or {}
+                if interval.get("lines") and "avg" in interval:
+                    into = per.setdefault(r["id"], {"lines": 0, "avg": 0.0, "busy": 0.0, "packets": 0.0, "busyLines": 0})
+                    into["lines"] += interval["lines"]
+                    into["avg"] += interval["avg"] * interval["lines"]
+                    if "busy" in interval:
+                        into["busyLines"] += interval["lines"]
+                        into["busy"] += interval["busy"] * interval["lines"]
+                        into["packets"] += interval["packetMs"] * interval["lines"]
+        if per:
+            row["tickMsMean"] = round(sum(v["avg"] / v["lines"] for v in per.values()) / len(per), 2)
+        busy = {sid: v["busy"] / v["busyLines"] for sid, v in per.items() if v["busyLines"] == v["lines"]}
+        if busy and len(busy) == len(per):
+            worst = max(busy, key=busy.get)
+            row["busyMs"] = {"mean": round(sum(busy.values()) / len(busy), 2), "worst": round(busy[worst], 2), "worstServer": worst}
+            row["packetMs"] = round(sum(v["packets"] / v["lines"] for v in per.values()) / len(per), 2)
     features = {}
     for name in sorted({name for one in samples for r in one["servers"] for name in (r.get("groups") or {})} - {"parts", "sent", "link"}):
         if meshlib.PER_LINE.match(name):
@@ -352,19 +376,22 @@ def markdown(ladder):
     walk = ladder.get("versions")
     if walk and not walk.get("same") and not any(not row["versions"]["same"] for row in read):
         out.append("- The platform's versions changed during the last walk, between steps: no step was measured across the change.")
-    out += ["", "| Step | When (UTC) | Players in play | Crossings | Joined again | Lowest TPS | Tick p95: median, worst | Readings with a server at or over "
-            f"{ladder['lines']['maxP95Ms']:g} ms | Sign-ins | Fleet session | Features | Actions | Pass |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    out += ["", "| Step | When (UTC) | Players in play | Crossings | Joined again | Lowest TPS: reading, line | Tick p95: median, worst | Thread busy a tick: mean, worst | "
+            f"Readings with a server at or over {ladder['lines']['maxP95Ms']:g} ms | Sign-ins | Fleet session | Features | Actions | Pass |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     notes = []
     for row in ladder["steps"]:
         if row.get("samples", 0) == 0 or "start" not in row:
-            out.append(f"| {row['step']} | | | | | | | | | | | | not run |")
+            out.append(f"| {row['step']} | | | | | | | | | | | | | not run |")
             continue
         when = f"{row['start'][11:19]} to {row['end'][11:19]}" + (f" ({row['start'][:10]})")
         medians = "" if row.get("p95MedianLow") is None else (f"{row['p95MedianLow']:.1f} to {row['p95MedianHigh']:.1f} ms, {row['p95Worst']:.1f} ({row['p95WorstServer']})")
         verdict = "yes" if row["pass"]["all"] else "**rolled: run again**" if row.get("rolled") else "**no**"
+        line = "" if row.get("lowestTpsAnyLine") is None else f", {row['lowestTpsAnyLine']:.1f}"
+        busy = row.get("busyMs")
+        busy = "" if not busy else f"{busy['mean']:.1f} ms, {busy['worst']:.1f} ({busy['worstServer']})"
         out.append(f"| {row['step']} | {when} | {span(row.get('playersInPlay')) or span(row.get('playersOnServers'))} | {cell(row.get('crossings'))} | "
-                   f"{cell(row.get('rejoins'))} | {cell(row.get('lowestTps'))}{' (' + row['lowestTpsServer'] + ')' if row.get('lowestTpsServer') else ''} | {medians} | "
+                   f"{cell(row.get('rejoins'))} | {cell(row.get('lowestTps'))}{' (' + row['lowestTpsServer'] + ')' if row.get('lowestTpsServer') else ''}{line} | {medians} | {busy} | "
                    f"{row.get('samplesOverP95', 0)} of {row['samples']} | {signin_cell(row.get('signin'))} | {group_cell(row.get('fleet'))} | {group_cell(row.get('feat'))} | {actions_cell(row.get('actions'))} | {verdict} |")
         if not row["pass"]["all"]:
             notes.append(f"- **{row['step']}** did not pass: " + "; ".join(row["pass"]["why"]) + ".")
