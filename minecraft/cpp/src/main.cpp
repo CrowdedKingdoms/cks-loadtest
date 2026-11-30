@@ -24,7 +24,8 @@ void usage() {
       << "ck-mc-load: many flying Minecraft 26.3 clients in one process\n"
       << "  --control host:port     line protocol: add, stop, stop-all, quit, stats, list,\n"
       << "                          bounds, rally, unrally, speed, altitude, grid,\n"
-      << "                          activity, activity-rate, activity-flow, activity-points\n"
+      << "                          activity, activity-rate, activity-flow, activity-points,\n"
+      << "                          connect-retries, hazards\n"
       << "  --threads N             worker threads (default 1)\n"
       << "  --journal PATH          every bot's lines go to PATH, not to stdout\n"
       << "  --bounds minX,minZ,maxX,maxZ   wander turns back at this rectangle\n"
@@ -33,10 +34,12 @@ void usage() {
       << "                          blocks, fluids, redstone, mobs, items; the rest are idle\n"
       << "  --activity-rate N       actions a bot starts in a minute (default 12)\n"
       << "  --activity-flow S       share of poured fluids left to flow (default 0.1)\n"
+      << "  --connect-retries N     times a bot that never got in connects again (default 10)\n"
+      << "  --hazards on|off        walking bots keep off lava, fire, long drops (default on)\n"
       << "  --name NAME --host H --port P   one bot, no control socket\n"
-      << "  --path seam|triangle|wander     default seam\n"
+      << "  --path seam|triangle|wander|stand   default seam; stand: on the ground, not walking\n"
       << "  --waypoints x,y,z,side;...      triangle only\n"
-      << "  --bps N                 wander speed, blocks per second (default 2)\n"
+      << "  --bps N                 wander speed, blocks per second (default 2; 0 stands still)\n"
       << "  --clearance N           blocks above the last server feet Y (default 8)\n"
       << "  --max-seconds N         default 180\n"
       << "  --log PATH              also append this bot's lines to PATH\n";
@@ -105,6 +108,8 @@ int main(int argc, char** argv) {
   ckmc::ActivitySpec activity;
   double activityRate = ckmc::kDefaultActionsPerMinute;
   double activityFlow = ckmc::kDefaultFlowShare;
+  int connectRetries = ckmc::kRejoinMaxAttempts;
+  bool hazards = true;
   ckmc::BotSpec single;
   std::string control = argValue(args, "--control", "");
   try {
@@ -134,6 +139,15 @@ int main(int argc, char** argv) {
       activityFlow = ckmc::parseNumber(argValue(args, "--activity-flow", ""));
       if (activityFlow < 0.0 || activityFlow > 1.0) throw std::runtime_error("--activity-flow is 0 to 1");
     }
+    if (has(args, "--connect-retries")) {
+      connectRetries = static_cast<int>(ckmc::parseWhole(argValue(args, "--connect-retries", "")));
+      if (connectRetries < 0 || connectRetries > ckmc::kRejoinMaxAttempts) throw std::runtime_error("--connect-retries is 0 to 10");
+    }
+    if (has(args, "--hazards")) {
+      std::string raw = argValue(args, "--hazards", "");
+      if (raw != "on" && raw != "off") throw std::runtime_error("--hazards is on or off");
+      hazards = raw == "on";
+    }
     threads = std::stoi(argValue(args, "--threads", "1"));
     if (control.empty()) single = specFrom(args);
     std::string journal = argValue(args, "--journal", "");
@@ -155,6 +169,8 @@ int main(int argc, char** argv) {
   if (grid.enabled) fleet.setGrid(grid);
   fleet.setActivityRate(activityRate);
   fleet.setActivityFlow(activityFlow);
+  fleet.setConnectRetries(connectRetries);
+  fleet.setHazards(hazards);
   if (activity.on) fleet.setActivity(activity);
 
   int rc = 0;

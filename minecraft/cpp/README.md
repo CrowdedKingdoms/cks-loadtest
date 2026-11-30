@@ -12,6 +12,17 @@ mobs, drop and pick up items. It does not chat, run commands, or speak the CK UD
 - `triangle` — `LT_MC_WAYPOINTS=x,y,z,side;...` (the y is not a fly height)
 - `wander` — random headings at `LT_MC_WANDER_BPS` blocks per second (default 2), inside
   the bot's box or `bounds` when there is one, LoadWalker's headings when there is none
+- `stand` — on the ground where the server put it, sending what a player standing still
+  sends: the end of every tick and its position once a second. `speed 0` does the same to
+  the wander bots
+
+A bot that walks looks at the ground ahead and keeps off lava, fire, magma, cactus, sweet
+berries, powder snow, a drop of more than three blocks and water it could not get out of;
+hurt by the world, it steps back. A bot the server keeps putting back at one spot turns,
+hops, digs, and at last asks to be moved (`list stuck`) and logs in again. `stats` counts
+`haz_avoided_<kind>`, `haz_retreats`, `stuck_now`, `stuck_total` and `connect_retries`
+(a first connect made again, with the waits of a rejoin). CK-MC-LOAD.md, "Hazards", "Held
+in one place", "Standing still", "Rejoin".
 
 A `ClientboundTransferPacket` is followed, and a lost connection is joined again.
 The same lines LoadWalker prints (`phase=play`, `at x y z`, `east pause done`) go to
@@ -85,7 +96,7 @@ quit
 
 Since 2026-11-25 the control socket has its own thread, takes many connections and many lines a write, and answers
 more commands: `stats` (counts by phase, rejoins, crossings), `list <phase>`, `bounds`, `grid`, `rally x z radius
-[count]` and `unrally`, `speed`, `altitude`. A bot that loses its connection joins the server it first joined again,
-with backoff; one that dies respawns. `--journal <file>` writes one log for every bot, off the tick. Each of these is
+[count]` and `unrally`, `speed`, `altitude`, `connect-retries`, `hazards`. A bot that loses its connection joins the
+server it first joined again, with backoff, whether it had been in the world or not; one that dies respawns. `--journal <file>` writes one log for every bot, off the tick. Each of these is
 described in [CK-MC-LOAD.md](CK-MC-LOAD.md); the tool that drives many generators at once is
 [../mesh/README.md](../mesh/README.md).
