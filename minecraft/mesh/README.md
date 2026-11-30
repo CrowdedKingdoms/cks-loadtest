@@ -422,9 +422,28 @@ and sends the same call again. An API without the bulk mutation (before Applicat
 - **A crowd in the middle of one cell holds to about 100**: a server ran 20 ticks a second with 105 players in an
   80-block square, 12.3 with 118 and 3.4 with 135, and then the whole mesh joined again. Stop the bots before the next run: their
   records all name that server, and the next ramp's first players are all sent there.
-- **Redstone dust laid by a player beside a stage's wire at a line hung a server** (2026-11-29, the mod's feature-meter
-  build): `Too many chained neighbor updates` for a minute, then the watchdog. Until the mod is fixed, give the bots
-  no `minecraft:redstone` in the kit: the `redstone` role then only uses levers and buttons.
+- **On the ground a server holds fewer players than in the air** (2026-11-29, 2 x 2 c3-8 servers, 12-chunk cells, the
+  mod's feature-meter build, home sessions). At 40 a server the whole tick was 8.9 ms flying at y 210, 14.3 to 16.4 ms
+  wandering on the ground and 9.9 ms on the ground with every mob removed: the difference is the mobs that live
+  around players on the ground (about 520 on the four servers and 690 copies of them across the lines, against 130 and
+  130), ticked by the game and walked by every player's move. With blocks, fluids, mob hits and items a fifth each,
+  20 a server held 20 ticks a second, 40 did not (16.1) and 60 fell apart (4.3); flying, 40 held, 60 dipped to 18.2
+  and 80 fell to 8.3. One player alone costs their server about 1.3 ms wherever they stand.
+- **Every server saves at the same second when all were started together**, and through the redstone seam each waits
+  for the others' long tick: a meter line of 19.1 to 19.5 TPS every five minutes at 40 ground players a server. With
+  `cluster.redstone` off the same load reads 19.7.
+- **A lever or a button on dust that crosses a line can stop its server for 3 to 5 s, and dust laid beside it for a
+  minute** (2026-11-29): `Too many chained neighbor updates`, then the watchdog. Until the mod is fixed leave the
+  `redstone` role out of a climb, and give the bots no `minecraft:redstone` in the kit.
+- **A redstone ring across a line (the `clock` and `pistonline` stages) stops for good when the seam slips**, which a
+  save or any tick over 100 ms does. Lay it again; a run that wants it running all the time checks `seamTimed` and
+  `pistonMoves` as it goes.
+- A server ended by the watchdog is started again by systemd and plays its whole step file again: every stage step
+  since the last `up`.
+- Bots that can be hurt die about once a minute each, and not by mobs: they walk by the heightmap, over lava and off
+  cliffs. A run with `--vulnerable` measures dying.
+- A bot that joins a flying payload from a record on the ground can be held there by the server (one was sent 17,294
+  positions at the same spot); a few such bots keep some hundred mobs alive under a flying crowd.
 - On home sessions a bot's plain item drop is refused away from the server it joined (`Shared drop refused: NO_SESSION`):
   the `items` role's refusals there are the session mode's, not the load's.
 - Start a sampling loop as its own background command. One started inside a command that ends is killed with it.
