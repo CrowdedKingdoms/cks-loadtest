@@ -203,6 +203,11 @@ python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --check           
   when one stands still: read it at the start and the end of every hold. A wait that ran out counts for the pair
   whose wait it is, not for every pair of the server that logged it. Nine rings that run are asked in about 25
   seconds; each one that stands still adds its waits' limits.
+- **A ring that stands still makes the next check slow.** Its waits run out one after the other on its servers'
+  scripts, each for `--check-seconds`, and a server on several such pairs plays them all before anything sent after
+  them: on 2026-12-01 seven still rings held the centre's script for six minutes, and steps sent for the next hold
+  reached it 3 minutes 40 seconds late. Take a ring that is known to stand still out of the check (or lay it
+  again) before a hold whose steps must arrive on time.
 - **What stops a ring under the bots.** The guard points keep a bot's own digging, building and pouring six blocks
   from a stage's floor, and a fluid runs further: on 2026-12-01 two of five clocks were washed out in ten minutes
   of every role (wires and repeaters gone, the floor whole; lava and cobblestone in one). Ask a ring that stands
@@ -212,6 +217,11 @@ python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --check           
   minute). `bots --hazards off` and the ladder's `--hazards` (or a step's `"hazards"`) pick the load client's walk:
   `off` is the walk of the rungs before 2026-11-30, for a step that is compared with one of them.
 
+- **Returning players do not start where they join.** A player CK has a record for is sent to the place the record
+  names, so bots that played a smaller grid before all start in its cells (2026-12-01: 328 of 360 in four of nine
+  cells), and the walk evens that out slowly if at all: a bot outside the box it is given stands where it is
+  (`boxes --near 0` froze every such bot), and a `rally` walks straight and stops at the first drop or water.
+  Read the players each server holds before a hold, and give a rung on a grown grid names nobody has used.
 - `boxes` (for bots added with `--roam --process-box`) says where the bots wander: the whole grid for every load
   client, or with `--near N` (a load client a server) each client's bots within N blocks of the server they joined;
   `--near 0` keeps every bot in its own cell, with no crossing. A bot's wander turns at its box's edge, which
