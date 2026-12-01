@@ -184,6 +184,7 @@ python3 minecraft/mesh/mesh.py plan --run $RUN --name mesh9 --cols 3 --rows 3 --
         --origin-chunk-z 157 --hosts $RUN/hosts.txt [--keep-machines-of <the 2 x 2's mesh.json>]
 python3 minecraft/mesh/mesh.py layout --run $RUN
 python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --around s0101        # a ring on each of its four lines
+python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --around s0104,s0107 --box glass   # several servers, each ring in a closed box
 python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --check               # does every one still run?
 ```
 
@@ -564,6 +565,36 @@ and sends the same call again. An API without the bulk mutation (before Applicat
   - The mobs around players on the ground are as many at noon as at midnight (505 on the four servers both times).
   - A baseline measured after the roles have run reads 3 ms higher than before them on the same uptime (items,
     fluids, dug ground): compare steps in the order they ran, and never across a restart.
+- **100 servers and 3,000 players in normal play (2026-12-01, 10 x 10, c3-8, fleet sessions, every role a fifth of
+  the bots).** In 45 minutes no game server had a meter line under 19.5 ticks a second and no server stopped; five
+  had a line at p95 50 ms or over, three of them with 70 to 95 players where the plan had 30. What that run taught
+  these tools:
+  - **A stage the bots must not take apart goes in a box**: `stage --box glass`. Guard points keep a bot's own
+    pour six blocks off, and a flow runs further: open rings were washed out in the nine-server check, and 73
+    boxed rings all ran at the end here, dry.
+  - **Join once.** `bots` asks the load clients what they hold and adds nothing unless it is what the join
+    expects (`--beside N`, 0 unless said); a join in parts says how many are there to stay.
+  - **A role's own rate is `--activity-apart ROLE=RATE`** (a step's `"apart": {"role": rate}` in the ladder): the
+    load client has one rate for all its bots, so the role's share of the load clients hold only that role.
+  - **Cutting the fluids rate does not cut the stored rows in step with it.** A bot that pours every five minutes
+    leaves each pour lying that long, and on a slope it runs on: about 9 rows a fluid action at 12 a minute, 23
+    at 1.2, 42 at 0.1 to 0.4 on hilly ground. Fewer fluids bots cut the rows; a lower rate cuts the pours.
+  - **On ground nobody has dug a blocks bot acts 8.5 times a minute**, against once on ground dug over in earlier
+    runs. Rows are written only while a role acts.
+  - **The redstone role needs stages in reach**: 596 redstone bots acted 548 times in 75 minutes with 48 lever
+    stages on 100 cells.
+  - **`pregen --remove` lets every forced chunk go, the stages' too.** Make the chunks before the stages are laid,
+    or force the stages' chunks again afterwards.
+  - **Servers of a pair that stop half a minute apart lose a piston ring's moving blocks** (`up` puts the payload
+    on one machine after another). Lay piston rings after the last restart, and ask every ring before the bots.
+  - **Ubuntu's own upgrade run can hold apt on a new machine for half an hour.** Install Java and the build tools
+    ahead; `sudo systemctl stop --no-block apt-daily-upgrade.service` ends the run between packages.
+  - **The default server is the first to run out**: with no player it ran a 43 ms tick at 101 servers (mob
+    spawning over the 18,000 chunks around a 10 x 10 grid), where it ran 15 ms around a 3 x 3. The ladder counts
+    it with the others; judge the game servers apart.
+  - **Read the machines' name resolver when token refreshes fail.** The servers logged `Could not resolve
+    hostname` for CK's address now and then for half an hour; refreshes with no answer were tried again every
+    10 s and players whose token ran out were signed in again.
 - **Look for bots that are stuck before believing put-backs.** Two of 160 stood walled in at one spot for the whole
   of 2026-11-30 and were sent a position at nearly every move: `feat4[putBacks]` read 13 a second on the grid
   wandering and 35 standing, all of it theirs (0 with the 80 bots that did not include them). Count ` at ` lines a
