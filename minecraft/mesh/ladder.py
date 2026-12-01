@@ -344,6 +344,10 @@ def by_server(row, samples, lines):
                 into["held"] += seen["held"]
                 into["needMost"] = max(into["needMost"], seen["needMost"])
                 into["last"] = seen["slips"]
+                for key in ("step", "free", "letGos"):
+                    if key + "Last" in seen:
+                        into.setdefault(key + "First", seen[key + "First"])
+                        into[key + "Last"] = seen[key + "Last"]
             if interval.get("ended"):
                 into = ended.setdefault(r["id"], {"crashed": 0, "stopping": 0, "started": 0})
                 for key in into:
@@ -405,6 +409,13 @@ def by_server(row, samples, lines):
         # waited for that neighbour (the two in step), from the seam's own per-neighbour lines.
         shares = {name: {"samples": one["lines"], "inStepPct": round(100.0 * one["held"] / one["lines"], 1), "needMost": one["needMost"],
                          "slips": delta(one["first"], one["last"])} for name, one in pairs.items() if one["lines"]}
+        # A jar whose seam line counts them: the share of the ticks with something timed crossing the line that
+        # waited for the neighbour (exact), between the hold's first sample of the pair and its last.
+        for name, one in pairs.items():
+            if name in shares and "stepLast" in one:
+                step, free = delta(one["stepFirst"], one["stepLast"]), delta(one["freeFirst"], one["freeLast"])
+                shares[name].update(stepTicks=step, freeTicks=free, letGos=delta(one["letGosFirst"], one["letGosLast"]),
+                                    stepTicksPct=round(100.0 * step / (step + free), 1) if step + free else None)
         grid = {name: one for name, one in shares.items() if all(side in servers and servers[side]["place"] != "default" for side in name.split(">"))}
         if grid:
             least = min(grid, key=lambda name: grid[name]["inStepPct"])

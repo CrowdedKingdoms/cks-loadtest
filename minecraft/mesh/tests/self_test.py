@@ -80,11 +80,12 @@ FEAT7 = {"cacheWrites": 1, "cacheRecords": 40, "cacheBytes": 900, "cacheOffUs": 
          "editApplyMaxUs": 0, "editQueueNow": 0, "editWaitingNow": 0}
 
 
-def seam_line(peer, held, need=80, slips=0, at="16:15:21"):
-    """The seam's line for one neighbour, as a server of 2026-11-30 wrote it."""
+def seam_line(peer, held, need=80, slips=0, at="16:15:21", ticks=None):
+    """The seam's line for one neighbour, as a server of 2026-11-30 wrote it; with ticks (step, free, let-gos), as a
+    jar of 2026-12-01 ends it."""
     return (f"[{at}] [Server thread/INFO]: Crowded Kingdoms redstone seam: {peer} tick=130490 sent=58819 applied=32186 frameKB=1789 waits=331 waitAvgMs=1.42 waitMaxMs=46.9 "
             f"slips={slips} frees=1 conflicts=0 divergences=48 snapshotsSent=84 snapshotsTaken=80 tps=20.0 held={held} kept=731 need={need} budgetMs=3.0 slackMs=-0.5 waitMs=471 "
-            "movedMs=598.5 hiccups=18 skipped=90749 taken=10")
+            "movedMs=598.5 hiccups=18 skipped=90749 taken=10" + ("" if ticks is None else f" stepTicks={ticks[0]} freeTicks={ticks[1]} letGos={ticks[2]}"))
 
 
 def late(seam=None, cache=None, kept=None, **feats):
@@ -343,6 +344,10 @@ def test_slow_lines():
     equal(mesh.seam_peers("\n".join([seam_line("s0100", 1, slips=40), seam_line("s0100", 0, need=160, slips=41), seam_line("out", 1), "something else"])),
           {"s0100": {"lines": 2, "held": 1, "needMost": 160, "slips": 41}, "out": {"lines": 1, "held": 1, "needMost": 80, "slips": 0}},
           "the seam's own lines, a neighbour each: in how many it was waited for, the most it was asked to keep up for, the slips so far")
+    equal(mesh.seam_peers("\n".join([seam_line("s0100", 1, ticks=(1000, 10, 1)), seam_line("s0100", 1, ticks=(1180, 30, 2)), seam_line("out", 1)])),
+          {"s0100": {"lines": 2, "held": 2, "needMost": 80, "slips": 0, "stepFirst": 1000, "stepLast": 1180, "freeFirst": 10, "freeLast": 30, "letGosFirst": 1, "letGosLast": 2},
+           "out": {"lines": 1, "held": 1, "needMost": 80, "slips": 0}},
+          "a jar that counts them: the ticks in step and out of it and the let-gos, as the piece's first and last line have them")
 
 
 def test_layout():
@@ -1059,6 +1064,21 @@ def test_stage():
                     code = e.code
             equal(code, 1, "a ring that stands still is an error")
             check("s0201|s0202 ring: STANDS STILL" in out.getvalue() and "not met after" in out.getvalue(), f"and is named: {out.getvalue()}")
+            # A server on two pairs (the centre of a 3 x 3 is on four) plays both pairs' waits one after the other: a
+            # wait of one pair that runs out is that pair's, not the other's.
+            servers[1].miss = ("?never",)
+            servers.append(ScriptServer(run / "local" / "s0200"))
+            equal(exits(mesh.main, base + ["--stage", "ring", "--west", "s0200", "--east", "s0201", "--seconds", "10"]), None, "the ring on a second pair of the same server")
+            its = next(entry for entry in json.loads((run / "stages" / "ring.json").read_text())["pairs"] if entry["west"] == "s0201")
+            servers[0].miss = ("?never", f"?state {1997 + its['dx']} 69 {-216 + its['dz']} minecraft:redstone_lamp[lit=false]")
+            with quiet() as (out, _):
+                try:
+                    mesh.main(base + ["--stage", "ring", "--check", "--seconds", "10"])
+                except SystemExit as e:
+                    code = e.code
+            check("s0200|s0201 ring: runs" in out.getvalue() and "s0201|s0202 ring: STANDS STILL" in out.getvalue() and "runs on 1 of 2 pair(s)" in out.getvalue(),
+                  f"a wait that ran out on a server of two pairs is counted for its own pair only: {out.getvalue()}")
+            servers[0].miss = ("?never",)
             check("laid on none" in str(exits(mesh.main, base + ["--stage", "bad", "--check"])) or "no `?state` step" in str(exits(mesh.main, base + ["--stage", "bad", "--check"])),
                   "a stage with nothing to ask is refused")
         finally:

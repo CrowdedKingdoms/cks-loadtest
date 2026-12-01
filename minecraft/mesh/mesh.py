@@ -928,7 +928,9 @@ EDIT_READ_OLD = re.compile(r"Loaded (\d+) block edits around cell (\S+)")
 # The seam's own line for one neighbour, written every ten seconds or so: whether this server's ticks wait for that
 # neighbour now (held=1: the two are in step; 0: it was let go), the ticks it must keep up for to be taken back
 # (need), and the slips counted since the server started.
-SEAM_PEER = re.compile(r"redstone seam: (\S+) tick=\d+ .*?\bslips=(\d+) .*?\bheld=(\d+) kept=\d+ need=(\d+)")
+# Jars from 2026-12-01 end the line with stepTicks=, freeTicks= and letGos=, totals since the server started: the ticks
+# with something timed crossing that neighbour's line that waited for it, and those that did not.
+SEAM_PEER = re.compile(r"redstone seam: (\S+) tick=\d+ .*?\bslips=(\d+) .*?\bheld=(\d+) kept=\d+ need=(\d+)(?:[^\n]*?\bstepTicks=(\d+) freeTicks=(\d+) letGos=(\d+))?")
 # A server that ended by itself, and one that finished starting.
 CRASHED = re.compile(r"Exception in server tick loop|This crash report has been saved to|A single server tick took|Encountered an unexpected exception")
 STOPPING = re.compile(r"\]: Stopping server")
@@ -1056,14 +1058,20 @@ def slow_lines(lines, slot=None, near=None, under=SLOW_TPS):
 def seam_peers(text):
     """{neighbour: {lines, held, needMost, slips}} from the seam's per-neighbour lines of a piece of log: how many
     there were, in how many this server's ticks waited for that neighbour (the pair in step), the most ticks it
-    was asked to keep up for, and the slips counted since the server started as the last line has them."""
+    was asked to keep up for, and the slips counted since the server started as the last line has them. A jar that
+    writes them adds stepTicks, freeTicks and letGos, since the server started, as the first and the last line of
+    the piece have them (stepFirst, stepLast and so on): the share of the ticks in step is what was added between."""
     out = {}
-    for peer, slips, held, need in SEAM_PEER.findall(text or ""):
+    for peer, slips, held, need, step, free, let_gos in SEAM_PEER.findall(text or ""):
         into = out.setdefault(peer, {"lines": 0, "held": 0, "needMost": 0, "slips": 0})
         into["lines"] += 1
         into["held"] += int(held)
         into["needMost"] = max(into["needMost"], int(need))
         into["slips"] = int(slips)
+        if step:
+            for key, value in (("step", step), ("free", free), ("letGos", let_gos)):
+                into.setdefault(key + "First", int(value))
+                into[key + "Last"] = int(value)
     return out
 
 
@@ -1906,7 +1914,15 @@ def cmd_stage(args):
             seen = scenario.follow(reach, server, offsets[side], f"note {word} {args.stage} {token}", args.seconds)
             result["laid"] = (result["laid"] is not False) and seen is not None
             text = reach.log_from(server, offsets[side], 8_000_000).decode(errors="replace")
-            result["failed"] += [f"{side}: {line[-200:]}" for line in text.splitlines() if scenario.classify(line)]
+            # A server on several of the pairs (the centre of a 3 x 3 is on four) plays every pair's steps one after
+            # the other, and this pair's piece of its log holds the others' too: a step that failed is this pair's
+            # when the line names one of its own steps, or names no step of any pair.
+            own = [step for step in one["steps"][side] if len(step) > 8]
+            foreign = [step for other in plans if other is not one for part in ("west", "east") if other[part] == server["id"]
+                       for step in other["steps"][part] if len(step) > 8 and step not in own]
+            # A check counts only its own waits: the log may still hold another stage's check, played just before.
+            result["failed"] += [f"{side}: {line[-200:]}" for line in text.splitlines() if scenario.classify(line)
+                                 and (any(step in line for step in own) or not (args.check or any(step in line for step in foreign)))]
         return result
 
     if args.check:
@@ -1933,7 +1949,12 @@ def cmd_stage(args):
             sys.exit(1)
         return
     if not args.dry_run:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(16, len(plans)))) as pool:
+        # A server on several of the pairs plays their steps one after the other, and a ring's two halves must be built
+        # together (a half built minutes after the other never starts: seen on 2026-12-01, the centre of a 3 x 3): such
+        # pairs are laid one at a time, each when the one before is done.
+        sides = [one[side] for one in plans for side in ("west", "east")]
+        workers = 1 if len(set(sides)) < len(sides) and not args.no_wait else max(1, min(16, len(plans)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(lay, plans))
         for one, result in zip(plans, results):
             one.update(result)

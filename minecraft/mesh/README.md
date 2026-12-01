@@ -194,11 +194,19 @@ python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --check           
 - `stage --north A --south B` lays a stage across a line that runs east-west, turned: x and z change places and so do
   the directions its blocks face (the stage in a mirror along the diagonal, which dust, torches, repeaters, pistons
   and lamps do not mind). A block state it does not know how to turn (a rail's shape, a sign's rotation) is listed.
-  `--around ID` lays the stage on every line of one server. Turned stages have not been laid on a running server
-  yet (2026-11-30): the stage's own waits say whether the ring runs when it is laid.
+  `--around ID` lays the stage on every line of one server. Turned clocks and piston rings ran on a live 3 x 3 on
+  2026-12-01. Pairs that share a server are laid one at a time: that server plays every pair's steps one after
+  the other, and a ring whose second half is built after the first has settled never starts (dust laid beside an
+  already powered wire over the line stayed unpowered).
 - `stage --check` lays nothing and asks each pair whether the stage still runs, by the states its own steps wait for
   (a clock's lamp lit and dark, a piston's block over the line and back), each within `--check-seconds`. It exits 1
-  when one stands still: read it at the start and the end of every hold.
+  when one stands still: read it at the start and the end of every hold. A wait that ran out counts for the pair
+  whose wait it is, not for every pair of the server that logged it. Nine rings that run are asked in about 25
+  seconds; each one that stands still adds its waits' limits.
+- **What stops a ring under the bots.** The guard points keep a bot's own digging, building and pouring six blocks
+  from a stage's floor, and a fluid runs further: on 2026-12-01 two of five clocks were washed out in ten minutes
+  of every role (wires and repeaters gone, the floor whole; lava and cobblestone in one). Ask a ring that stands
+  still what is left of it, block by block, before calling it anything else.
 - `bots --per-minute N` makes the pause between waves long enough that no more than N join in a minute over all the
   generators together (a player nobody has been is made at their first join, and an organization makes so many a
   minute). `bots --hazards off` and the ladder's `--hazards` (or a step's `"hazards"`) pick the load client's walk:
@@ -224,7 +232,10 @@ before it), the fleet session's gauges (`here`, `uncarried`, `idle`, `up`) are r
 most they were at a reading (`left` is a count), and a server that crashed, stopped or started inside a hold fails
 the step. The seam is read pair by pair from its own per-neighbour lines: the share of a pair's ten-second samples in
 which the first server's ticks waited for the second (`held=1`, the two in step), each way, with the median, the pair
-least in step and the centre's own in the second table. `ladder.py --judge lines` judges the pace on every meter line, not only on the readings; `--max-stuck N`
+least in step and the centre's own in the second table. A pair with no redstone over its line is not waited for and
+reads 0% that way without anything being wrong; jars from 2026-12-01 count the ticks themselves at the end of that
+line (`stepTicks=`, `freeTicks=`, `letGos=`), and `ladder.json`'s `seam.pairs` then has `stepTicksPct`, the share of
+the ticks with something timed crossing the line that waited for the neighbour, which is the number to read. `ladder.py --judge lines` judges the pace on every meter line, not only on the readings; `--max-stuck N`
 fails a step in which more than N bots were held where they stood.
 
 **One feature off.** `payload --cluster-json '{"redstone": false}'` (or `{"blockMirror": false}`,
