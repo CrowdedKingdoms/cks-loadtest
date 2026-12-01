@@ -2249,6 +2249,22 @@ def closed_bots(run, mesh):
     return out
 
 
+def home_box(mesh, server, inset, reach=None):
+    """The box a bot that stays by the cell it joined wanders, as the load client's `minX,minZ,maxX,maxZ`. Without a
+    reach it is the cell less `inset` on every side: the bot crosses no line. With one it is the cell and `reach`
+    blocks over each of its lines, and at the grid's edge `inset` inside the grid: the bot crosses its own cell's
+    lines and goes no further, so a server holds its own bots and its neighbours' within `reach` of a line, and
+    none from further (a bot that roams the whole grid ends where the ground holds it: it climbs any rise and walks
+    off no drop of more than three blocks, and 3,000 that began 30 a cell stood 1 to 95 a cell after an hour)."""
+    x0, z0, x1, z1 = bounds(mesh)
+    low_x, low_z = server["minChunkX"] * 16, server["minChunkZ"] * 16
+    high_x, high_z = server["maxChunkX"] * 16 + 15, server["maxChunkZ"] * 16 + 15
+    if reach is None:
+        return f"{low_x + inset},{low_z + inset},{high_x - inset},{high_z - inset}"
+    return (f"{max(low_x - reach, x0 + inset)},{max(low_z - reach, z0 + inset)},"
+            f"{min(high_x + reach, x1 - inset)},{min(high_z + reach, z1 - inset)}")
+
+
 def cmd_bots(args):
     run = Path(args.run)
     mesh = load(run)
@@ -2273,13 +2289,14 @@ def cmd_bots(args):
     per = {gen["id"]: [] for gen in gens}
     if args.process_box and not args.roam:
         sys.exit("--process-box is the whole grid's box for every bot: it goes with --roam")
+    if args.reach is not None and (args.roam or args.reach < 0):
+        sys.exit("--reach keeps each bot by the cell it joined (so many blocks over its lines, 0 or more): not with --roam")
     for i in range(first, last + 1):
         server = targets[(i - 1) % len(targets)]
         gen = gens[(i - 1) % len(gens)]
         # With --process-box a bot has no box of its own: the load client's `bounds` holds them all, and a later
         # `botctl bounds ...` moves every bot (to a strip along a line, into one cell) without adding them again.
-        waypoints = "-" if args.process_box else box if args.roam else (f"{server['minChunkX'] * 16 + inset},{server['minChunkZ'] * 16 + inset},"
-                                           f"{server['maxChunkX'] * 16 + 15 - inset},{server['maxChunkZ'] * 16 + 15 - inset}")
+        waypoints = "-" if args.process_box else box if args.roam else home_box(mesh, server, inset, args.reach)
         per[gen["id"]].append(f"add {settings['botPrefix']}{i} {server['host']} {server['port']} wander {args.bps} {args.clearance} {args.seconds} {waypoints} /dev/null")
 
     # Every generator sends its waves at once, so the mesh is asked for (generators with bots) x wave joins in every
@@ -2336,7 +2353,8 @@ def cmd_bots(args):
     before = {} if args.start else closed_bots(run, mesh)
     done = each(gens, add, "bots", workers=len(gens))
     print(f"bots: added {sum(done.values())} of {args.count} ({settings['botPrefix']}{first}..{settings['botPrefix']}{last}) over {len(gens)} generator(s), "
-          f"{'roaming the grid' if args.roam else 'each in its own cell'}, {'walking' if args.ground else 'altitude ' + altitude}")
+          f"{'roaming the grid' if args.roam else 'each in its own cell' if args.reach is None else f'each in its own cell and {args.reach} blocks over its lines'}, "
+          f"{'walking' if args.ground else 'altitude ' + altitude}")
     # A bot a server turns away at its first login is closed for good (the load client does not try it again):
     # said here, by name and reason, rather than found later as players missing.
     time.sleep(args.check_seconds)
@@ -2602,6 +2620,9 @@ def main(argv=None):
     p.add_argument("--process-box", action="store_true",
                    help="with --roam: the bots get no box of their own; the grid's box is the load client's `bounds`, which a later "
                         "`botctl bounds minX minZ maxX maxZ` changes for all of them at once")
+    p.add_argument("--reach", type=int,
+                   help="without --roam: each bot wanders the cell it joined and this many blocks over its lines (--inset from the grid's "
+                        "edge), so it crosses its own cell's lines and no server fills from far cells or empties into them")
     p.add_argument("--wave", type=int, default=20)
     p.add_argument("--wave-seconds", type=float, default=2.0)
     p.add_argument("--per-minute", type=float,
