@@ -94,14 +94,19 @@ servers hold sessions:
 
 | `--session-mode` | In `crowdedkingdoms-server.json` | What a crossing costs CK |
 | --- | --- | --- |
-| `fleet` | `cluster.fleetSession: true`, `sessionAtHome: false` | A carry on the next server's fleet session; no sign-in |
-| `home` (the default) | `cluster.sessionAtHome: true` | One save and one claim; the server a load account joined keeps its session |
+| `fleet` (the default) | `cluster.fleetSession: true`, `sessionAtHome: false` | A carry on the next server's fleet session; no sign-in |
+| `home` | `cluster.sessionAtHome: true` | One save and one claim; the server a load account joined keeps its session |
 | `everywhere` (also `--session-everywhere`) | `cluster.sessionAtHome: false` | A sign-in and a new session on every server that plays the player |
 
 `fleet` needs a jar built with fleet sessions and an org token with the scope `fleet:session` (the names in the
 secrets file are the same). `payload` reads the jar: one whose config has no `cluster.fleetSession` would ignore the
 switch and run as `everywhere`, so it is refused, and so is `fleet` with `--fake` on a jar whose in-memory CK has
-no fleet session. `--force-session-mode` takes it anyway, and `run.json` says it was forced.
+no fleet session. `--force-session-mode` takes it anyway, and `run.json` says it was forced. Fleet is the default
+since 2026-11-30 (fleet sessions are on the mod's `dev`); `home` and `everywhere` are asked for by name, as controls.
+
+`payload` also writes `cluster.locatorBar: "off"`: CK's own mesh runs without the game's bar of where other players
+are, and the mod's switch has no default of its own. `--locator-bar on` turns it on; `--locator-bar rule` writes
+nothing and the world's own game rule stands. A jar without the switch is given a file without it, and that is said.
 
 ```
 # 1 and 2 as above: machines, hosts, plan. Then the payload: fleet sessions, bots on the ground with a kit.
@@ -145,7 +150,10 @@ and `items`, a share is the part of the bots given that role, and the shares com
 left to flow) and `--activity-points <role>=x,y,z;x,y,z` (as often as needed; or `--activity-points-file
 <run>/stages/<name>.json`) are sent to every load client once the bots are added, as its `activity`,
 `activity-rate`, `activity-flow` and `activity-points` lines. A role's points are what its bots click (only
-`redstone` bots click), and no bot of any role digs, builds or pours within six blocks of a point of any role. A load client that does not know them answers `err
+`redstone` bots click), and no bot of any role digs, builds or pours within six blocks of a point of any role. A wire,
+lever or button within six blocks of another role's point and of no `redstone` point is not the redstone role's either:
+no dust is laid beside it and it is not thrown, so a stage that only has guard points (a `clock`, a `pistonline` ring)
+keeps running under the redstone role while the lever stages take the dust. A load client that does not know them answers `err
 unknown`; `bots` prints that with the generator's name and exits 1. A bot a server turns away at its first login is
 closed for good (the load client does not try it again): a few seconds after the last wave (`--check-seconds`)
 `bots` names the ones of this call that are closed already, with the reason, so that they can be added again
@@ -163,6 +171,89 @@ control port of its own (9100, 9101, ...); `gen-install` builds the load client 
 `bots` gives each client the bots that join one server, and `botctl --only <client> bounds minX minZ maxX maxZ` moves
 one cell's bots: into the middle of their cell, to a strip along a line. For that the bots must have no box of their
 own: `bots --roam --process-box` adds them with none and sets the grid's box as each client's `bounds`.
+
+Where the bots wander is one of three: `bots --roam`, the whole grid (they cross every line, and over an hour they
+gather where the ground holds them: see "Limits found"); `bots` alone, each in the cell it joined less `--inset`
+(no line is crossed); `bots --reach N`, each in the cell it joined and N blocks over its lines (the lines are
+crossed, and a server can hold only its own bots and its neighbours' within N blocks of a line; not yet run
+on a mesh).
+
+**A 3 x 3: the first server with four lines.** The middle cell of a 3 x 3 has a neighbour across every side and
+four more at its corners; on a 2 x 2 every server is a corner. `mesh.py layout --run $RUN` prints the plan as a
+table (each server's cell, machine and ports, the server across each line and at each corner, and its place:
+centre, edge or corner), `--json` the same as one object. Nine game machines and three generators:
+
+```
+python3 minecraft/mesh/mesh.py hosts --run $RUN --game-state game.json --loadgen-state loadgen.json \
+        --default-on-generator --clients-in-all 9
+python3 minecraft/mesh/mesh.py plan --run $RUN --name mesh9 --cols 3 --rows 3 --cell 12 --origin-chunk-x -37 \
+        --origin-chunk-z 157 --hosts $RUN/hosts.txt [--keep-machines-of <the 2 x 2's mesh.json>]
+python3 minecraft/mesh/mesh.py layout --run $RUN
+python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --around s0101        # a ring on each of its four lines
+python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --around s0104,s0107 --box glass   # several servers, each ring in a closed box
+python3 minecraft/mesh/mesh.py stage --run $RUN --stage clock --check               # does every one still run?
+```
+
+- `--clients-in-all 9` puts nine load clients over the generators in runs (three a machine, one row of the grid a
+  machine), named `-c0` to `-c8` in the grid's order, so client k holds the k-th server's bots.
+- `--keep-machines-of` is for a grid grown from a smaller one: a server the earlier plan had keeps its machine, which
+  holds its world and its block cache, and must have the same chunks; the new servers take the machines left.
+- `stage --north A --south B` lays a stage across a line that runs east-west, turned: x and z change places and so do
+  the directions its blocks face (the stage in a mirror along the diagonal, which dust, torches, repeaters, pistons
+  and lamps do not mind). A block state it does not know how to turn (a rail's shape, a sign's rotation) is listed.
+  `--around ID` lays the stage on every line of one server. Turned clocks and piston rings ran on a live 3 x 3 on
+  2026-12-01. Pairs that share a server are laid one at a time: that server plays every pair's steps one after
+  the other, and a ring whose second half is built after the first has settled never starts (dust laid beside an
+  already powered wire over the line stayed unpowered).
+- `stage --check` lays nothing and asks each pair whether the stage still runs, by the states its own steps wait for
+  (a clock's lamp lit and dark, a piston's block over the line and back), each within `--check-seconds`. It exits 1
+  when one stands still: read it at the start and the end of every hold. A wait that ran out counts for the pair
+  whose wait it is, not for every pair of the server that logged it. Nine rings that run are asked in about 25
+  seconds; each one that stands still adds its waits' limits.
+- **A ring that stands still makes the next check slow.** Its waits run out one after the other on its servers'
+  scripts, each for `--check-seconds`, and a server on several such pairs plays them all before anything sent after
+  them: on 2026-12-01 seven still rings held the centre's script for six minutes, and steps sent for the next hold
+  reached it 3 minutes 40 seconds late. Take a ring that is known to stand still out of the check (or lay it
+  again) before a hold whose steps must arrive on time.
+- **What stops a ring under the bots.** The guard points keep a bot's own digging, building and pouring six blocks
+  from a stage's floor, and a fluid runs further: on 2026-12-01 two of five clocks were washed out in ten minutes
+  of every role (wires and repeaters gone, the floor whole; lava and cobblestone in one). Ask a ring that stands
+  still what is left of it, block by block, before calling it anything else.
+- `bots --per-minute N` makes the pause between waves long enough that no more than N join in a minute over all the
+  generators together (a player nobody has been is made at their first join, and an organization makes so many a
+  minute). `bots --hazards off` and the ladder's `--hazards` (or a step's `"hazards"`) pick the load client's walk:
+  `off` is the walk of the rungs before 2026-11-30, for a step that is compared with one of them.
+
+- **Returning players do not start where they join.** A player CK has a record for is sent to the place the record
+  names, so bots that played a smaller grid before all start in its cells (2026-12-01: 328 of 360 in four of nine
+  cells), and the walk evens that out slowly if at all: a bot outside the box it is given stands where it is
+  (`boxes --near 0` froze every such bot), and a `rally` walks straight and stops at the first drop or water.
+  Read the players each server holds before a hold, and give a rung on a grown grid names nobody has used.
+- `boxes` (for bots added with `--roam --process-box`) says where the bots wander: the whole grid for every load
+  client, or with `--near N` (a load client a server) each client's bots within N blocks of the server they joined;
+  `--near 0` keeps every bot in its own cell, with no crossing. A bot's wander turns at its box's edge, which
+  spreads the bots evenly over the box, so the whole grid's box gives every server the same share but for the inset:
+  kept 24 blocks from the grid's edge, a 3 x 3's centre holds 13.2% of the bots, an edge 11.6% and a corner 10.1%;
+  with `--inset 8` it is 11.8, 11.3 and 10.8. Boxes grown over the lines overlap most in the middle, so `--near 96`
+  puts about 60 of 360 on the centre: to compare the centre with an edge and a corner at the same load, use the
+  whole grid with a small inset, and read the players each server held from the ladder's row.
+
+`watch` and the ladder read the centre apart: `watch` prints one line by place (the centre, the edges, the corners:
+lowest pace, mean tick, thread work, longest p95, players), and a ladder's `ladder.md` has a second table with the
+same and `ladder.json` every server's own row. Every meter line under 19.5 ticks a second is put down to what it
+names: a cache write (`feat7 cacheOnMaxUs` of a tick's length or more), an edit read (`editApplyMaxUs`, or a whole
+read in the line), a save (the second the server said it saves in falls in the line; a neighbour's too), a let-go at
+the seam (`feat6 seamLetGos`), a seam wait; a line that names none is unattributed. The stored-edit reads the logs
+name are counted (`Loaded N block edits in area a<x>,<z> (whole|since the last read): ...`, and the line of the jars
+before it), the fleet session's gauges (`here`, `uncarried`, `idle`, `up`) are read as what is there now with the
+most they were at a reading (`left` is a count), and a server that crashed, stopped or started inside a hold fails
+the step. The seam is read pair by pair from its own per-neighbour lines: the share of a pair's ten-second samples in
+which the first server's ticks waited for the second (`held=1`, the two in step), each way, with the median, the pair
+least in step and the centre's own in the second table. A pair with no redstone over its line is not waited for and
+reads 0% that way without anything being wrong; jars from 2026-12-01 count the ticks themselves at the end of that
+line (`stepTicks=`, `freeTicks=`, `letGos=`), and `ladder.json`'s `seam.pairs` then has `stepTicksPct`, the share of
+the ticks with something timed crossing the line that waited for the neighbour, which is the number to read. `ladder.py --judge lines` judges the pace on every meter line, not only on the readings; `--max-stuck N`
+fails a step in which more than N bots were held where they stood.
 
 **One feature off.** `payload --cluster-json '{"redstone": false}'` (or `{"blockMirror": false}`,
 `{"presenceBlocks": 8}`; a file works too, and `null` leaves a key out) is laid over the config's `cluster` switches
@@ -297,6 +388,15 @@ last). A single `watch` has no reading before it and counts each log's last line
 group count since each server started: a step's numbers are the difference of two readings, which the ladder works
 out. A server with no meter line for 45 seconds is "no meter line", not its last one. `kind()` in `mesh.py` is
 where all of this is said, should a key be read otherwise.
+
+**Judge a step on ticks a second and on `busy`, not on the tick's time alone.** The game handles every player's
+packets before each tick, outside what the tick's time counts, and runs other threads' tasks between ticks. With
+players on the ground that is a fifth to a quarter of the server thread's work: 3.5 ms beside a 14.4 ms tick at 40 a
+server on 2026-11-30, and the locator bar alone was 1.9 ms of it. A jar whose meter has `feat5[packetUs taskUs ...]`
+gives both, and an `interval` then carries `avg` (the lines' mean tick), `packetMs`, `taskMs` and `busy` (the three
+added: the thread's work a tick; a line is 200 ticks, however long they took). A ladder row has `tickMsMean`,
+`busyMs` (the servers' mean and the worst server) and `packetMs`, and its table shows `busy` and, beside the lowest
+reading, the lowest ten-second line: a 30-second reading can miss a line at 17.7. An older jar has no `busy`.
 
 `watch --json` prints one line of rows a sample; each row has the columns, each group's text (`parts`, `sent`,
 `link`, `signin`), `groups` (every group's numbers by name, from the last line) and `interval`. `watch --out
@@ -433,19 +533,97 @@ and sends the same call again. An API without the bulk mutation (before Applicat
   for the others' long tick: a meter line of 19.1 to 19.5 TPS every five minutes at 40 ground players a server. With
   `cluster.redstone` off the same load reads 19.7.
 - **A lever or a button on dust that crosses a line can stop its server for 3 to 5 s, and dust laid beside it for a
-  minute** (2026-11-29): `Too many chained neighbor updates`, then the watchdog. Until the mod is fixed leave the
-  `redstone` role out of a climb, and give the bots no `minecraft:redstone` in the kit.
-- **A redstone ring across a line (the `clock` and `pistonline` stages) stops for good when the seam slips**, which a
-  save or any tick over 100 ms does. Lay it again; a run that wants it running all the time checks `seamTimed` and
-  `pistonMoves` as it goes.
+  minute** (2026-11-29, the mod's feature-meter build): `Too many chained neighbor updates`, then the watchdog. **Fixed
+  in the mod's build of 2026-11-30** (its redstone fix): 40 bots laying dust on a lever stage and on the piston ring
+  for ten minutes each, away from their home servers, cut no chain and stalled nothing. Dust can be in the kit again.
+- **A redstone ring across a line (the `clock` and `pistonline` stages) stops when bots lay dust across it**: dust
+  that joins the ring's two lines shorts it, as it would on one server (2026-11-30: with the bots' dust set to air
+  both rings ran again at once). A step with the `redstone` role and dust in the kit therefore leaves the rings
+  still or rewired: take them down and lay them again (`stage --remove`, then `stage`) before a step that needs them,
+  and read `seamTimed` and `pistonMoves` with every step. On the build of 2026-11-30 both rings start by themselves
+  after a restart; on the build of 2026-11-29 they stood until laid again, and stopped at a seam slip.
 - A server ended by the watchdog is started again by systemd and plays its whole step file again: every stage step
   since the last `up`.
 - Bots that can be hurt die about once a minute each, and not by mobs: they walk by the heightmap, over lava and off
   cliffs. A run with `--vulnerable` measures dying.
 - A bot that joins a flying payload from a record on the ground can be held there by the server (one was sent 17,294
   positions at the same spot); a few such bots keep some hundred mobs alive under a flying crowd.
-- On home sessions a bot's plain item drop is refused away from the server it joined (`Shared drop refused: NO_SESSION`):
-  the `items` role's refusals there are the session mode's, not the load's.
+- On home sessions a bot's plain item drop was refused away from the server it joined (`Shared drop refused:
+  NO_SESSION`, 2026-11-29): the `items` role's refusals there were the session mode's, not the load's. The build of
+  2026-11-30 refused none (0 such lines in seven hours).
+- **What the second ground ladder on the cloud found** (2026-11-30, the same four c3-8 servers, the mod's build with
+  the redstone fix, the tracking-range change and `feat4`/`feat5`; home sessions; 40 a server unless said; `busy` is
+  the server thread's work a tick):
+  - The game's locator bar costs a quarter of the thread: ground wander read 18.0 ms busy with it on, 13.4 with
+    `gamerule locator_bar false` (set on every server's console; it is kept in the world, so set it back), 18.2 on
+    again. The mod's tracking-range change is worth 1.7 ms of the players' packets (busy 18.6 on, 20.2 off, 18.7 on).
+  - Standing by a line costs the host nothing; the neighbour's players standing by it do. 40 of its own mid-cell:
+    12.7 ms busy. The same with 40 of the neighbour's players within 18 blocks of the line: 3 to 6 ms more. Both
+    sides on the line: 20.4. More than half of that is the locator bar's work over the neighbour's players: with the
+    bar off, mid-cell read 8.3 and both sides on the line 12.1. `presenceBlocks` 8 changes none of it (18.3 with
+    the players 10 to 18 blocks from the line and two thirds of the ghosts gone).
+  - Starting the servers some time apart does not smooth the saves: each server's save (one tick of 100 to 240 ms
+    every five minutes) makes its ring neighbour wait 100 ms three ticks running, whenever it falls. Started together
+    there is one such event a pair every five minutes, started 75 s apart two. With no ring running across a line no
+    server waits, and 60 a server wandering held 19.6 for 13 minutes.
+  - The climb with all five roles, the bar off: 20 a server held (9.0 ms a tick), 30 and 40 dipped to 18.9 and 19.0
+    at a save (12.4 and 17.8 ms), 50 read 24.4 ms and 18.0, 60 read 36.6 ms and 14.3 with every bot still in play.
+  - The mobs around players on the ground are as many at noon as at midnight (505 on the four servers both times).
+  - A baseline measured after the roles have run reads 3 ms higher than before them on the same uptime (items,
+    fluids, dug ground): compare steps in the order they ran, and never across a restart.
+- **100 servers and 3,000 players in normal play (2026-12-01, 10 x 10, c3-8, fleet sessions, every role a fifth of
+  the bots).** In 45 minutes no game server had a meter line under 19.5 ticks a second and no server stopped; five
+  had a line at p95 50 ms or over, three of them with 70 to 95 players where the plan had 30. What that run taught
+  these tools:
+  - **A stage the bots must not take apart goes in a box**: `stage --box glass`. Guard points keep a bot's own
+    pour six blocks off, and a flow runs further: open rings were washed out in the nine-server check, and 73
+    boxed rings all ran at the end here, dry.
+  - **Join once.** `bots` asks the load clients what they hold and adds nothing unless it is what the join
+    expects (`--beside N`, 0 unless said); a join in parts says how many are there to stay.
+  - **A role's own rate is `--activity-apart ROLE=RATE`** (a step's `"apart": {"role": rate}` in the ladder): the
+    load client has one rate for all its bots, so the role's share of the load clients hold only that role.
+  - **Cutting the fluids rate does not cut the stored rows in step with it.** A bot that pours every five minutes
+    leaves each pour lying that long, and on a slope it runs on: about 9 rows a fluid action at 12 a minute, 23
+    at 1.2, 42 at 0.1 to 0.4 on hilly ground. Fewer fluids bots cut the rows; a lower rate cuts the pours.
+  - **On ground nobody has dug a blocks bot acts 8.5 times a minute**, against once on ground dug over in earlier
+    runs. Rows are written only while a role acts.
+  - **The redstone role needs stages in reach, at the height of the ground**: 596 redstone bots acted 548 times
+    in 75 minutes with 52 lever stages on 100 cells. A stage is laid at one height (y 70) whatever the ground is.
+    Of the 24 lever stages a sampled bot walked over, the ground was within three blocks of the levers at 11 and
+    12 to 104 blocks above them at 13. Nothing leads a redstone bot to a lever: it acts when its walk passes
+    within four blocks of one.
+  - **Bots that roam the whole grid gather on high ground.** A walking bot rises onto any ground ahead of it and
+    walks off no drop of more than three blocks, so the ground lets it up and not down. Of 462 bots whose
+    journals were kept, 348 ended more than five blocks higher than they began and 31 lower; in their first ten
+    minutes of walking they ranged 72 blocks (the median) and in their last ten 19. 30 a cell at the join were 1
+    to 95 a cell an hour later, still spreading, and the carries a minute outside the token refreshes fell from
+    about 370 to about 220. `bots --reach N` (without `--roam`) keeps each bot to the cell it joined and N blocks
+    over its lines: it still crosses them, and no server fills from far cells or empties into them. The walk is
+    not changed by that: a bot still ends on the high ground of its own box.
+  - **`pregen --remove` lets every forced chunk go, the stages' too.** Make the chunks before the stages are laid,
+    or force the stages' chunks again afterwards.
+  - **Servers of a pair that stop half a minute apart lose a piston ring's moving blocks** (`up` puts the payload
+    on one machine after another). Lay piston rings after the last restart, and ask every ring before the bots.
+  - **Ubuntu's own upgrade run can hold apt on a new machine for half an hour.** Install Java and the build tools
+    ahead; `sudo systemctl stop --no-block apt-daily-upgrade.service` ends the run between packages.
+  - **The default server is the first to run out**: with no player it ran a 43 ms tick at 101 servers, 19 to 21
+    ms of it mob spawning over the 18,000 chunks it keeps for the 400 to 500 players in sight of a 10 x 10
+    grid's edge. Around a 3 x 3 it kept 5,260 chunks and ran 15 ms: the tick goes with the grid's edge, not with
+    the machine it shares (the first generator was 57% busy with it and six load clients, 31% with the clients
+    alone). The ladder counts it with the others; judge the game servers apart.
+  - **`Could not resolve hostname` on a server is first a question about the tier's API instances, not about the
+    machine's resolver.** An app token names the API instance its player's calls go to, and the server uses that
+    name for the token's life. Dev made a third instance while 3,000 players joined and took it back, name and
+    all, 27 minutes later; the tenth of the players who had been given it failed every read and every token
+    refresh (tried again each 10 s) until their tokens ran out, then were signed in again. A versions helper
+    must list every API instance the tier has, not two by name.
+- **Look for bots that are stuck before believing put-backs.** Two of 160 stood walled in at one spot for the whole
+  of 2026-11-30 and were sent a position at nearly every move: `feat4[putBacks]` read 13 a second on the grid
+  wandering and 35 standing, all of it theirs (0 with the 80 bots that did not include them). Count ` at ` lines a
+  bot in the load clients' journals; two names had 220,000 each and the next 848.
+- A meter line is 200 ticks, not ten seconds: a time added up over lines is divided by 200 a line, or a server that
+  is behind reads too high (the first ladder's figures for its collapsed steps were up to twice too high on the
+  slowest server).
 - Start a sampling loop as its own background command. One started inside a command that ends is killed with it.
 - On 2026-11-25 the bots flew above the clouds and could not be hurt (`loadAccounts` in the server's config): those
   runs measured servers with mob spawning on, not players fighting mobs. `payload --ground` and the ladder's steps
