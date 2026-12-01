@@ -616,6 +616,23 @@ def test_bots():
                   "--process-box: no box of a bot's own, the grid's box as the load client's bounds")
             check(bots.lines.index("bounds 1832 -1032 2167 -889") < bots.lines.index(adds[0]), "the bounds are set before the first bot is added")
             check("goes with --roam" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--process-box"])), "--process-box without --roam is refused")
+            # Each bot by the cell it joined: the cell less the inset, or with --reach the cell and so many blocks over its
+            # lines. The grid is x 1808..2191, z -1056..-865, two cells west and east of x 2000.
+            bots.lines.clear()
+            with quiet() as (out, _):
+                mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "13", "--wave-seconds", "0", "--check-seconds", "0", "--ground", "--inset", "8"])
+            equal([line.split()[8] for line in bots.lines if line.startswith("add ")], ["1816,-1048,1991,-873", "2008,-1048,2183,-873"],
+                  "without --roam a bot's box is its cell less the inset: it crosses no line")
+            check("each in its own cell, walking" in out.getvalue(), f"and the join says so: {out.getvalue()}")
+            bots.lines.clear()
+            with quiet() as (out, _):
+                mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "15", "--wave-seconds", "0", "--check-seconds", "0", "--ground", "--inset", "8", "--reach", "48"])
+            equal([line.split()[8] for line in bots.lines if line.startswith("add ")], ["1816,-1048,2047,-873", "1952,-1048,2183,-873"],
+                  "--reach: the cell and 48 blocks over its one line, the inset kept from the grid's edge")
+            check("each in its own cell and 48 blocks over its lines" in out.getvalue(), f"and the join says so: {out.getvalue()}")
+            equal(mesh.home_box(grid, mesh.grid_servers(grid)[0], 8, 0), "1816,-1048,1999,-873", "--reach 0: up to the line and not over it")
+            check("not with --roam" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--roam", "--reach", "48"])), "--reach with --roam is refused")
+            check("not with --roam" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--reach", "-1"])), "a reach under 0 is refused")
             bots.lines.clear()
             started = time.time()
             with quiet() as (out, _):

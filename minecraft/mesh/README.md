@@ -172,6 +172,12 @@ control port of its own (9100, 9101, ...); `gen-install` builds the load client 
 one cell's bots: into the middle of their cell, to a strip along a line. For that the bots must have no box of their
 own: `bots --roam --process-box` adds them with none and sets the grid's box as each client's `bounds`.
 
+Where the bots wander is one of three: `bots --roam`, the whole grid (they cross every line, and over an hour they
+gather where the ground holds them: see "Limits found"); `bots` alone, each in the cell it joined less `--inset`
+(no line is crossed); `bots --reach N`, each in the cell it joined and N blocks over its lines (the lines are
+crossed, and a server can hold only its own bots and its neighbours' within N blocks of a line; not yet run
+on a mesh).
+
 **A 3 x 3: the first server with four lines.** The middle cell of a 3 x 3 has a neighbour across every side and
 four more at its corners; on a 2 x 2 every server is a corner. `mesh.py layout --run $RUN` prints the plan as a
 table (each server's cell, machine and ports, the server across each line and at each corner, and its place:
@@ -581,20 +587,36 @@ and sends the same call again. An API without the bulk mutation (before Applicat
     at 1.2, 42 at 0.1 to 0.4 on hilly ground. Fewer fluids bots cut the rows; a lower rate cuts the pours.
   - **On ground nobody has dug a blocks bot acts 8.5 times a minute**, against once on ground dug over in earlier
     runs. Rows are written only while a role acts.
-  - **The redstone role needs stages in reach**: 596 redstone bots acted 548 times in 75 minutes with 48 lever
-    stages on 100 cells.
+  - **The redstone role needs stages in reach, at the height of the ground**: 596 redstone bots acted 548 times
+    in 75 minutes with 52 lever stages on 100 cells. A stage is laid at one height (y 70) whatever the ground is.
+    Of the 24 lever stages a sampled bot walked over, the ground was within three blocks of the levers at 11 and
+    12 to 104 blocks above them at 13. Nothing leads a redstone bot to a lever: it acts when its walk passes
+    within four blocks of one.
+  - **Bots that roam the whole grid gather on high ground.** A walking bot rises onto any ground ahead of it and
+    walks off no drop of more than three blocks, so the ground lets it up and not down. Of 462 bots whose
+    journals were kept, 348 ended more than five blocks higher than they began and 31 lower; in their first ten
+    minutes of walking they ranged 72 blocks (the median) and in their last ten 19. 30 a cell at the join were 1
+    to 95 a cell an hour later, still spreading, and the carries a minute outside the token refreshes fell from
+    about 370 to about 220. `bots --reach N` (without `--roam`) keeps each bot to the cell it joined and N blocks
+    over its lines: it still crosses them, and no server fills from far cells or empties into them. The walk is
+    not changed by that: a bot still ends on the high ground of its own box.
   - **`pregen --remove` lets every forced chunk go, the stages' too.** Make the chunks before the stages are laid,
     or force the stages' chunks again afterwards.
   - **Servers of a pair that stop half a minute apart lose a piston ring's moving blocks** (`up` puts the payload
     on one machine after another). Lay piston rings after the last restart, and ask every ring before the bots.
   - **Ubuntu's own upgrade run can hold apt on a new machine for half an hour.** Install Java and the build tools
     ahead; `sudo systemctl stop --no-block apt-daily-upgrade.service` ends the run between packages.
-  - **The default server is the first to run out**: with no player it ran a 43 ms tick at 101 servers (mob
-    spawning over the 18,000 chunks around a 10 x 10 grid), where it ran 15 ms around a 3 x 3. The ladder counts
-    it with the others; judge the game servers apart.
-  - **Read the machines' name resolver when token refreshes fail.** The servers logged `Could not resolve
-    hostname` for CK's address now and then for half an hour; refreshes with no answer were tried again every
-    10 s and players whose token ran out were signed in again.
+  - **The default server is the first to run out**: with no player it ran a 43 ms tick at 101 servers, 19 to 21
+    ms of it mob spawning over the 18,000 chunks it keeps for the 400 to 500 players in sight of a 10 x 10
+    grid's edge. Around a 3 x 3 it kept 5,260 chunks and ran 15 ms: the tick goes with the grid's edge, not with
+    the machine it shares (the first generator was 57% busy with it and six load clients, 31% with the clients
+    alone). The ladder counts it with the others; judge the game servers apart.
+  - **`Could not resolve hostname` on a server is first a question about the tier's API instances, not about the
+    machine's resolver.** An app token names the API instance its player's calls go to, and the server uses that
+    name for the token's life. Dev made a third instance while 3,000 players joined and took it back, name and
+    all, 27 minutes later; the tenth of the players who had been given it failed every read and every token
+    refresh (tried again each 10 s) until their tokens ran out, then were signed in again. A versions helper
+    must list every API instance the tier has, not two by name.
 - **Look for bots that are stuck before believing put-backs.** Two of 160 stood walled in at one spot for the whole
   of 2026-11-30 and were sent a position at nearly every move: `feat4[putBacks]` read 13 a second on the grid
   wandering and 35 standing, all of it theirs (0 with the 80 bots that did not include them). Count ` at ` lines a
