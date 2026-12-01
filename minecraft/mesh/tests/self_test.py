@@ -43,15 +43,15 @@ RECORDED = ("[14:56:53] [Server thread/INFO]: Crowded Kingdoms meter: tps=20.0 m
 OLD = "[03:10:00] [Server thread/INFO]: Crowded Kingdoms meter: tps=19.8 msptAvg=21.0 msptP95=44.1 msptMax=80.2 players=31 links=8 heapMB=1900 parts[relay=3.10 presence=1.20]"
 
 
-def meter(tps=20.0, p95=10.0, players=30, fleet=None, feat=None, extra=""):
+def meter(tps=20.0, p95=10.0, players=30, fleet=None, feat=None, extra="", at="12:00:00"):
     """A meter line as the mod writes it: the groups of 2026-11-25, then fleet[...] (the fleet branch) and feat[...],
-    feat2[...], feat3[...] (the feature meter's; `feat` here is a list of up to three dicts, or one dict)."""
-    line = (f"[12:00:00] [Server thread/INFO]: Crowded Kingdoms meter: tps={tps} msptAvg={p95 / 2:.1f} msptP95={p95} msptMax={p95 * 2:.1f} players={players} links=4 heapMB=900 "
+    feat2[...], ... feat7[...] (the feature meter's; `feat` here is a list of dicts in that order, or one dict)."""
+    line = (f"[{at}] [Server thread/INFO]: Crowded Kingdoms meter: tps={tps} msptAvg={p95 / 2:.1f} msptP95={p95} msptMax={p95 * 2:.1f} players={players} links=4 heapMB=900 "
             "parts[game=2.95 relay=0.50 block-mirror=0.20 seam-wait=0.11 seam-work=0.07 mirror-in=0.05 players-in=0.03 crossings=0.01] sent[11:10/2] "
             "link[out=0 in=0 direct=0 refused=0] signin[sent=10 ok=10 told=0 retried=0 gaveUp=0 openFailed=0 waitedMs=0 afterMs=0-0 codes=-]")
     if fleet is not None:
         line += " fleet[" + " ".join(f"{k}={v}" for k, v in fleet.items()) + "]"
-    for name, group in zip(("feat", "feat2", "feat3", "feat4", "feat5"), [feat] if isinstance(feat, dict) else feat or []):
+    for name, group in zip(("feat", "feat2", "feat3", "feat4", "feat5", "feat6", "feat7"), [feat] if isinstance(feat, dict) else feat or []):
         line += f" {name}[" + " ".join(f"{k}={v}" for k, v in group.items()) + "]"
     return line + extra
 
@@ -69,6 +69,28 @@ FEAT = [{"blockChanges": 40, "mirEdit": 12, "mirBytes": 3000, "mirrorUs": 1500, 
 def feat(**changed):
     """FEAT with some keys set otherwise."""
     return [{key: changed.get(key, value) for key, value in group.items()} for group in FEAT]
+
+
+# The groups after them, as the jar of the 3 x 3 rung writes them (a few keys each): feat5's work outside the tick,
+# feat6's seam rule (cks-minecraft-mod PR 47 with 52) and feat7's block cache and stored edits (PR 51).
+FEAT5 = {"packetUs": 400000, "taskUs": 20000, "keptWriteMaxUs": 0}
+FEAT6 = {"seamHeldNow": 4, "seamLetGoNow": 0, "seamLetGos": 0, "seamTakeBacks": 0, "seamHiccups": 0, "seamMovedUs": 0, "seamSkipped": 0}
+FEAT7 = {"cacheWrites": 1, "cacheRecords": 40, "cacheBytes": 900, "cacheOffUs": 3000, "cacheOnUs": 80, "cacheOnMaxUs": 45, "cacheEntriesNow": 331000,
+         "editReads": 0, "editWhole": 0, "editCalls": 0, "editRows": 0, "editNews": 0, "editSet": 0, "editSent": 0, "editTaken": 0, "editApplyUs": 0,
+         "editApplyMaxUs": 0, "editQueueNow": 0, "editWaitingNow": 0}
+
+
+def seam_line(peer, held, need=80, slips=0, at="16:15:21", ticks=None):
+    """The seam's line for one neighbour, as a server of 2026-11-30 wrote it; with ticks (step, free, let-gos), as a
+    jar of 2026-12-01 ends it."""
+    return (f"[{at}] [Server thread/INFO]: Crowded Kingdoms redstone seam: {peer} tick=130490 sent=58819 applied=32186 frameKB=1789 waits=331 waitAvgMs=1.42 waitMaxMs=46.9 "
+            f"slips={slips} frees=1 conflicts=0 divergences=48 snapshotsSent=84 snapshotsTaken=80 tps=20.0 held={held} kept=731 need={need} budgetMs=3.0 slackMs=-0.5 waitMs=471 "
+            "movedMs=598.5 hiccups=18 skipped=90749 taken=10" + ("" if ticks is None else f" stepTicks={ticks[0]} freeTicks={ticks[1]} letGos={ticks[2]}"))
+
+
+def late(seam=None, cache=None, kept=None, **feats):
+    """The seven feature groups of one line: FEAT, a feat4, then feat5, feat6 and feat7 with some keys set otherwise."""
+    return feat(**feats) + [{"moves": 9}, dict(FEAT5, **(kept or {})), dict(FEAT6, **(seam or {})), dict(FEAT7, **(cache or {}))]
 
 
 CHECKS = {"n": 0}
@@ -163,7 +185,8 @@ class ScriptServer:
     from_top it has just started and reads the file from its first line; with delay it reads for the first time
     that many seconds from now (a server busy with something else)."""
 
-    def __init__(self, folder, from_top=False, delay=0.0):
+    def __init__(self, folder, from_top=False, delay=0.0, miss=("?never",)):
+        self.miss = tuple(miss)
         self.folder = Path(folder)
         self.steps, self.log = self.folder / "steps.txt", self.folder / "server.log"
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -193,7 +216,7 @@ class ScriptServer:
             self.count = len(lines)
             for line in queue:
                 self.played.append(line)
-                if line.startswith("?never"):
+                if line.startswith(self.miss):
                     self.say(f"Server script: {line} not met after 60 s")
                 elif line.startswith("bogus"):
                     self.say(f"Server script: unknown step {line}")
@@ -224,11 +247,11 @@ def local_mesh(tmp, cols=2, rows=1, logs=None, origin_x=113, origin_z=-66):
     return run, grid
 
 
-def fake_jar(path, fleet_config=False, fake_fleet=False, load_fields=("names", "flyAtY")):
+def fake_jar(path, fleet_config=False, fake_fleet=False, load_fields=("names", "flyAtY"), locator=False):
     """A zip with the class names and words jar_support looks for; nothing in it runs."""
     base = "com/crowdedkingdoms/minecraft/server/"
     with zipfile.ZipFile(path, "w") as jar:
-        jar.writestr(base + "config/ServerConfig$Cluster.class", b"\xca\xfe sessionAtHome " + (b"fleetSession" if fleet_config else b""))
+        jar.writestr(base + "config/ServerConfig$Cluster.class", b"\xca\xfe sessionAtHome " + (b"fleetSession " if fleet_config else b"") + (b"locatorBar" if locator else b""))
         jar.writestr(base + "config/ServerConfig$LoadAccounts.class", b"\xca\xfe " + " ".join(load_fields).encode())
         jar.writestr(base + "ck/FakeTransport.class", b"\xca\xfe sessions " + (b"openFleetSession" if fake_fleet else b""))
     return path
@@ -274,6 +297,95 @@ def test_meter():
     busy = mesh.fold(mesh.meter_lines("\n".join(outside)))
     equal((busy["avg"], busy["packetMs"], busy["taskMs"], busy["busy"]), (11.0, 3.5, 0.1, 14.6), "busy: mean tick 11 ms, packets 1.4 s over 400 ticks, tasks 40 ms")
     check("busy" not in mesh.fold(mesh.meter_lines("\n".join([outside[0], meter(feat=FEAT)]))), "a line without feat5 among them: no busy rather than a wrong one")
+
+
+def test_slow_lines():
+    """What a meter line under the pace is put down to, the fleet session's gauges, and the stored-edit reads a log names."""
+    equal([mesh.kind("fleet", key) for key in ("here", "uncarried", "idle", "up", "left", "released")], ["now", "now", "now", "now", "count", "count"],
+          "the fleet session's gauges are what is there now; `left` counts carries let go since the server started")
+    equal([mesh.kind("feat6", key) for key in ("seamHeldNow", "seamLetGoNow", "seamLetGos", "seamMovedUs", "seamSkipped")], ["now", "now", "tally", "tally", "tally"], "feat6's keys by their names")
+    equal([mesh.kind("feat7", key) for key in ("cacheOnMaxUs", "editApplyMaxUs", "cacheEntriesNow", "editQueueNow", "editRows", "cacheOffUs")],
+          ["most", "most", "now", "now", "tally", "tally"], "feat7's keys by their names")
+    line = mesh.parse_meter(meter(tps=19.3, p95=22, at="14:01:10", feat=late(cache={"cacheOnMaxUs": 163000})))
+    equal((line["at"], line["groups"]["feat7"]["cacheOnMaxUs"], line["groups"]["feat6"]["seamHeldNow"]), ("14:01:10", 163000, 4), "a line's time of day, and feat6 and feat7 read like the rest")
+    equal(mesh.parse_meter("Crowded Kingdoms meter: tps=20.0 msptAvg=1 msptP95=2 msptMax=3 players=0 links=0 heapMB=1")["at"], None, "a line without its head has no time")
+    equal(mesh.causes(line), [("cache write", "cache write 163 ms")], "a cache hand-over of a tick's length or more is named")
+    equal(mesh.causes(mesh.parse_meter(meter(feat=late(cache={"cacheOnMaxUs": 48})))), [], "48 microseconds is not")
+    equal(mesh.causes(mesh.parse_meter(meter(feat=late(cache={"editApplyMaxUs": 230000, "editWhole": 1})))), [("edit read", "edit read 230 ms")], "stored edits put in for a tick's length")
+    equal(mesh.causes(mesh.parse_meter(meter(feat=late(cache={"editWhole": 2, "editRows": 785000, "editSet": 110000, "editApplyMaxUs": 6000})))),
+          [("edit read", "whole edit read (785000 rows, 110000 set)")], "a whole read in the line is named though no piece of it was long")
+    both = mesh.causes(mesh.parse_meter(meter(feat=late(seam={"seamLetGos": 2}, seamWaitMaxUs=200000, kept={"keptWriteMaxUs": 61000}))))
+    equal([cause for cause, _ in both], ["kept write", "let-go", "seam wait"], "a let-go, a wait at the seam's cap and a kept write: a line may name several")
+    slot = mesh.save_slot("[10:49:07] [Server thread/INFO]: Crowded Kingdoms server: saves the world 185 s into every 300 s of the clock, apart from the cluster's other servers "
+                          "(place 2 of 5); next in 238 s")
+    equal((slot, mesh.save_slot("nothing of the kind")), ((185, 300), None), "the second a server says it saves in")
+    saved = mesh.parse_meter(meter(tps=19.4, at="16:03:14"))
+    equal((mesh.saved_in(saved, slot), mesh.saved_in(mesh.parse_meter(meter(at="16:03:30")), slot), mesh.saved_in(saved, None)), (True, False, False),
+          "16:03:05 is 185 s into its five minutes: the line that ends nine seconds later holds it, the next does not")
+    equal(mesh.causes(saved, slot, {"s0001": (70, 300), "s0100": (190, 300), "s0102": (195, 300)}), [("save", "own save"), ("neighbour's save", "s0100 saves")],
+          "this server's save and a neighbour's in the same ten seconds")
+    lines = mesh.meter_lines("\n".join([meter(tps=20.0), meter(tps=19.3, p95=22, at="14:01:10", feat=late(cache={"cacheOnMaxUs": 163000})), meter(tps=19.4, p95=30, at="14:02:00")]))
+    slow = mesh.slow_lines(lines)
+    equal([(one["at"], one["tps"], one["causes"]) for one in slow], [("14:01:10", 19.3, ["cache write"]), ("14:02:00", 19.4, ["unattributed"])], "the lines under 19.5, each with its cause")
+    equal(slow[1]["why"], "unattributed (longest tick 60 ms)", "a line that names nothing says its longest tick")
+    new = ("[14:59:01] [Server thread/INFO]: Crowded Kingdoms: Loaded 6000 block edits in area a-3,21 (since the last read): 40 new to this server, 31 put in, 5 waiting for their chunks, "
+           "4 sent to the servers that run them\n[14:59:02] [Server thread/INFO]: Crowded Kingdoms: Loaded 311000 block edits in area a-2,21 (whole): 120 new to this server, 100 put in, "
+           "0 waiting for their chunks, 20 sent to the servers that run them\n")
+    equal(mesh.edit_reads(new), {"reads": 2, "whole": 1, "rows": 317000, "new": 160, "putIn": 131, "waiting": 5, "sent": 24}, "the read's line of the jar of 2026-11-30, added up")
+    equal(mesh.edit_reads("[11:29:14] [Server thread/INFO]: Loaded 35334 block edits around cell -2,4,13\n"), {"reads": 1, "whole": 0, "rows": 35334, "oldLines": 1},
+          "the line of the jars before it still counts as a read")
+    equal(mesh.edit_reads("no reads here"), None, "a piece of log with none")
+    row = mesh.server_row({"id": "s0101"}, new + "[15:00:00] [Server thread/ERROR]: Encountered an unexpected exception\n[15:02:00] [Server thread/INFO]: Done (12.3s)! For help\n"
+                          + meter(tps=19.3, at="15:02:10", feat=late(seam={"seamLetGos": 1})), context={"place": "centre"})
+    equal((row["place"], row["interval"]["slow"][0]["causes"], row["interval"]["editReads"]["whole"], row["interval"]["ended"]),
+          ("centre", ["let-go"], 1, {"crashed": 1, "stopping": 0, "started": 1}), "a server's row: its place, its slow lines, its reads, and that it ended and started")
+    first = mesh.server_row({"id": "s0101"}, new + meter(), context={"counted": False})
+    check("editReads" not in first["interval"] and "ended" not in first["interval"], "the end of a log read for the first time is not counted as this reading's")
+    equal(mesh.seam_peers("\n".join([seam_line("s0100", 1, slips=40), seam_line("s0100", 0, need=160, slips=41), seam_line("out", 1), "something else"])),
+          {"s0100": {"lines": 2, "held": 1, "needMost": 160, "slips": 41}, "out": {"lines": 1, "held": 1, "needMost": 80, "slips": 0}},
+          "the seam's own lines, a neighbour each: in how many it was waited for, the most it was asked to keep up for, the slips so far")
+    equal(mesh.seam_peers("\n".join([seam_line("s0100", 1, ticks=(1000, 10, 1)), seam_line("s0100", 1, ticks=(1180, 30, 2)), seam_line("out", 1)])),
+          {"s0100": {"lines": 2, "held": 2, "needMost": 80, "slips": 0, "stepFirst": 1000, "stepLast": 1180, "freeFirst": 10, "freeLast": 30, "letGosFirst": 1, "letGosLast": 2},
+           "out": {"lines": 1, "held": 1, "needMost": 80, "slips": 0}},
+          "a jar that counts them: the ticks in step and out of it and the let-gos, as the piece's first and last line have them")
+
+
+def test_layout():
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp, cols=3, rows=3, origin_x=-49, origin_z=157)
+        near = mesh.neighbours(grid)
+        equal((near["s0101"]["west"], near["s0101"]["east"], near["s0101"]["north"], near["s0101"]["south"], near["s0101"]["corners"], near["s0101"]["lines"], near["s0101"]["place"]),
+              ("s0100", "s0102", "s0001", "s0201", ["s0000", "s0002", "s0200", "s0202"], 4, "centre"), "the middle of a 3 x 3: four line neighbours and four corners")
+        equal((near["s0001"]["north"], near["s0001"]["south"], near["s0001"]["lines"], near["s0001"]["place"], near["s0001"]["corners"]), (None, "s0101", 3, "edge", ["s0100", "s0102"]),
+              "an edge: three lines, two corners, the default's ground on the fourth side")
+        equal((near["s0000"]["lines"], near["s0000"]["place"], near["s0000"]["corners"]), (2, "corner", ["s0101"]), "a corner: two lines that meet, one corner neighbour")
+        equal(mesh.places(grid), {"centre": ["s0101"], "edge": ["s0001", "s0100", "s0102", "s0201"], "corner": ["s0000", "s0002", "s0200", "s0202"]}, "one centre, four edges, four corners")
+        with quiet() as (out, _):
+            mesh.main(["layout", "--run", str(run), "--json"])
+        plan = json.loads(out.getvalue())
+        centre = next(row for row in plan["servers"] if row["id"] == "s0101")
+        equal((plan["cellBlocks"], plan["lines"], plan["x"], plan["z"]), (192, {"x": [-592, -400], "z": [2704, 2896]}, [-784, -209], [2512, 3087]), "the grid's blocks and its four lines")
+        equal((centre["x"], centre["z"], centre["port"], centre["link"], centre["place"]), ([-592, -401], [2704, 2895], 25598 + 5, 25598 + 1000 + 5, "centre"),
+              "a server's cell and, on one machine, a game and a link port of its own")
+        equal(len({(row["port"], row["link"]) for row in plan["servers"]}), 10, "ten servers, ten pairs of ports")
+        with quiet() as (out, _):
+            mesh.main(["layout", "--run", str(run)])
+        text = out.getvalue()
+        check("lines at x -592, -400 and z 2704, 2896" in text and "-- centre: s0101; edge: s0001, s0100, s0102, s0201; corner: s0000, s0002, s0200, s0202" in text, f"the table's head and foot:\n{text}")
+        check(re.search(r"s0101\s+centre\s+-592\.\.-401\s+2704\.\.2895\s+local\s+127\.0\.0\.1:25603\s+26603\s+s0100\s+s0102\s+s0001\s+s0201\s+s0000,s0002,s0200,s0202", text), f"the centre's row:\n{text}")
+        check(re.search(r"out\s+default", text), "and the default's")
+        with quiet() as (out, _):
+            mesh.main(["plan", "--run", str(Path(tmp) / "p"), "--cols", "3", "--rows", "3"])
+        check("plan: centre: s0101; edge: " in out.getvalue(), "`plan` says the places too")
+    with tempfile.TemporaryDirectory() as tmp:
+        _, two = local_mesh(tmp, cols=2, rows=2)
+        equal(mesh.places(two), {"corner": ["s0000", "s0001", "s0100", "s0101"]}, "on a 2 x 2 every server is a corner")
+    with tempfile.TemporaryDirectory() as tmp:
+        _, strip = local_mesh(tmp, cols=3, rows=1)
+        equal(mesh.places(strip), {"strip": ["s0001"], "end": ["s0000", "s0002"]}, "a grid one cell wide: its ends, and the ones between")
+    with tempfile.TemporaryDirectory() as tmp:
+        _, one = local_mesh(tmp, cols=1, rows=1)
+        equal(mesh.places(one), {"alone": ["s0000"]}, "one cell")
 
 
 def test_summary():
@@ -328,11 +440,14 @@ def test_payload():
         def config():
             return json.loads((run / "payload" / "config" / "crowdedkingdoms-server.json").read_text())
 
-        equal(exits(mesh.main, base + ["--mod-jar", str(old)]), None, "the default payload")
+        refused = str(exits(mesh.main, base + ["--mod-jar", str(old)]))
+        check("no cluster.fleetSession" in refused and "--session-mode home" in refused, f"fleet is the default: a jar without the switch is refused, and home is named: {refused}")
+        equal(exits(mesh.main, base + ["--mod-jar", str(old), "--session-mode", "home"]), None, "home, asked for by name")
         equal(config()["cluster"], {"spawnWhereJoined": True, "presenceBlocks": 32, "redstone": True, "blockMirror": True, "relay": True, "sessionAtHome": True},
-              "home is the default, and writes what it wrote before fleet sessions")
+              "home writes what it wrote before fleet sessions (and no locator bar switch for a jar that has none)")
         equal(config()["loadAccounts"], {"names": "Load[0-9]+", "flyAtY": 210}, "load accounts as before")
         equal(mesh.run_record(run)["sessionMode"], "home", "run.json names the mode")
+        base += ["--locator-bar", "rule"]
         equal(exits(mesh.main, base + ["--mod-jar", str(old), "--session-everywhere"]), None, "--session-everywhere still works")
         equal((config()["cluster"]["sessionAtHome"], "fleetSession" in config()["cluster"], mesh.run_record(run)["sessionMode"]), (False, False, "everywhere"), "everywhere")
         equal(exits(mesh.main, base + ["--mod-jar", str(old), "--session-mode", "everywhere"]), None, "--session-mode everywhere")
@@ -355,7 +470,7 @@ def test_payload():
         settings = json.loads((run / "settings.json").read_text())
         equal((settings["sessionMode"], settings["ground"], settings["flyAtY"]), ("fleet", True, 0), "settings.json")
         with quiet() as (_, err):
-            mesh.main(base + ["--mod-jar", str(old), "--ground"])
+            mesh.main(base + ["--mod-jar", str(old), "--ground", "--session-mode", "home"])
         check("has no ground" in err.getvalue(), "a jar whose loadAccounts has no `ground` is said so")
         (tmp / "big-kit.json").write_text(json.dumps({f"minecraft:item_{i}": 1 for i in range(10)}))
         check("at most nine" in str(exits(mesh.main, base + ["--mod-jar", str(both), "--kit", str(tmp / "big-kit.json")])), "a kit of ten items is refused: the hotbar has nine slots")
@@ -364,14 +479,33 @@ def test_payload():
         check("has no buildBox, kitRefillSeconds" in err.getvalue(), "a key the jar's loadAccounts does not have is named, whatever the key")
         equal(config()["loadAccounts"]["buildBox"], {"above": 16, "below": 8, "insideGrid": True}, "and is written all the same")
         # --cluster-json: one feature off to see what it costs; null leaves a key out; run.json keeps what was written.
-        equal(exits(mesh.main, base + ["--mod-jar", str(old), "--cluster-json", '{"redstone": false, "presenceBlocks": 8, "relay": null}']), None, "--cluster-json is taken")
+        equal(exits(mesh.main, base + ["--mod-jar", str(old), "--session-mode", "home", "--cluster-json", '{"redstone": false, "presenceBlocks": 8, "relay": null}']), None, "--cluster-json is taken")
         equal(config()["cluster"], {"spawnWhereJoined": True, "presenceBlocks": 8, "redstone": False, "blockMirror": True, "sessionAtHome": True},
               "the cluster's switches with the object laid over them last")
         equal(mesh.run_record(run)["cluster"]["redstone"], False, "and run.json says what the servers were given")
         (tmp / "list.json").write_text("[1]")
-        check("one JSON object" in str(exits(mesh.main, base + ["--mod-jar", str(old), "--cluster-json", str(tmp / "list.json")])), "--cluster-json that is not an object is refused")
+        check("one JSON object" in str(exits(mesh.main, base + ["--mod-jar", str(old), "--session-mode", "home", "--cluster-json", str(tmp / "list.json")])), "--cluster-json that is not an object is refused")
         (tmp / "bad-kit.json").write_text(json.dumps({"minecraft:cobblestone": "many"}))
         check("a kit is one object" in str(exits(mesh.main, base + ["--mod-jar", str(both), "--kit", str(tmp / "bad-kit.json")])), "a kit that is not item id to count is refused")
+        # The 3 x 3 rung's recipe: fleet sessions without being asked, and the locator bar off unless a flag turns it on.
+        base = base[:-2]
+        rung = fake_jar(tmp / "rung.jar", fleet_config=True, fake_fleet=True, locator=True)
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(rung)])
+        equal((config()["cluster"]["fleetSession"], config()["cluster"]["sessionAtHome"], config()["cluster"]["locatorBar"]), (True, False, "off"),
+              "the default payload: fleet sessions, and cluster.locatorBar off")
+        check("sessions: fleet; locator bar off;" in out.getvalue() and err.getvalue() == "", f"and it says so: {out.getvalue()}")
+        equal((mesh.run_record(run)["sessionMode"], mesh.run_record(run)["cluster"]["locatorBar"], mesh.run_record(run)["modJar"]["locatorBar"]), ("fleet", "off", True),
+              "run.json: the mode, the bar, and that the jar has the switch")
+        equal(exits(mesh.main, base + ["--mod-jar", str(rung), "--locator-bar", "on"]), None, "--locator-bar on")
+        equal(config()["cluster"]["locatorBar"], "on", "the flag turns it on")
+        equal(exits(mesh.main, base + ["--mod-jar", str(rung), "--locator-bar", "rule"]), None, "--locator-bar rule")
+        check("locatorBar" not in config()["cluster"], "rule writes nothing: the world's own game rule stands")
+        equal(exits(mesh.main, base + ["--mod-jar", str(rung), "--cluster-json", '{"locatorBar": "on"}']), None, "--cluster-json over it")
+        equal(config()["cluster"]["locatorBar"], "on", "--cluster-json is still laid over the switches last")
+        with quiet() as (_, err):
+            mesh.main(base + ["--mod-jar", str(both)])
+        check("has no cluster.locatorBar" in err.getvalue() and "locatorBar" not in config()["cluster"], "a jar without the switch is given a file without it, and that is said")
 
 
 def test_hosts():
@@ -408,12 +542,56 @@ def test_hosts():
               "a client's control port, service and journal come from its row")
         (run / "generators.txt").write_text("lg-1 192.0.2.9 100.64.0.9\n")
         equal([(g["port"], g["unit"], g["journal"]) for g in mesh.generators(run, grid)], [(mesh.CONTROL_PORT, "ck-mc-load", "bots.journal")], "a row with no port is as before")
+        # Nine game machines and three generators: nine clients in all, three a generator, the default beside the first.
+        (tmp / "game9.json").write_text(json.dumps({"vms": [{"name": f"g-{i}", "ip": f"192.0.2.{i}", "tailnetIp": f"100.64.0.{i}"} for i in range(1, 10)]}))
+        (tmp / "lg3.json").write_text(json.dumps({"vms": [{"name": f"lg-{i}", "ip": f"192.0.2.{20 + i}", "tailnetIp": f"100.64.1.{i}"} for i in range(1, 4)]}))
+        nine = tmp / "nine"
+        with quiet():
+            mesh.main(["hosts", "--run", str(nine), "--game-state", str(tmp / "game9.json"), "--loadgen-state", str(tmp / "lg3.json"), "--default-on-generator",
+                       "--clients-in-all", "9"])
+        rows = [line.split() for line in (nine / "generators.txt").read_text().splitlines()]
+        equal([row[0] for row in rows], ["lg-1-c0", "lg-1-c1", "lg-1-c2", "lg-2-c3", "lg-2-c4", "lg-2-c5", "lg-3-c6", "lg-3-c7", "lg-3-c8"],
+              "--clients-in-all 9 over three generators: three each, numbered in all")
+        equal([row[2] for row in rows[2:5]], [f"100.64.1.1:{mesh.CONTROL_PORT + 2}", f"100.64.1.2:{mesh.CONTROL_PORT}", f"100.64.1.2:{mesh.CONTROL_PORT + 1}"],
+              "each machine's clients on its own ports, from the first")
+        equal((nine / "hosts.txt").read_text().splitlines()[0], "lg-1 192.0.2.21 100.64.1.1", "the default's row is the first generator's machine")
+        with quiet():
+            mesh.main(["plan", "--run", str(nine), "--cols", "3", "--rows", "3", "--hosts", str(nine / "hosts.txt")])
+        planned = mesh.load(nine)
+        equal([(s["id"], s["vm"]) for s in planned["servers"]][:4] + [(planned["servers"][-1]["id"], planned["servers"][-1]["vm"])],
+              [("out", "lg-1"), ("s0000", "g-1"), ("s0001", "g-2"), ("s0002", "g-3"), ("s0202", "g-9")], "a 3 x 3 on nine game machines, the default on the generator")
+        equal(sorted({(s["port"], s["link"]) for s in planned["servers"]}), [(mesh.GAME_PORT, mesh.LINK_PORT)], "a machine a server: every one on the game's own ports")
+        # A 2 x 2 grown into the 3 x 3: its four servers stay on the machines that hold their worlds, the five new ones take the rest.
+        (tmp / "four.txt").write_text("lg-1 a a\ng-1 a a\ng-2 a a\ng-3 a a\ng-4 a a\n")
+        with quiet():
+            mesh.main(["plan", "--run", str(tmp / "old"), "--cols", "2", "--rows", "2", "--hosts", str(tmp / "four.txt")])
+            mesh.main(["plan", "--run", str(nine), "--cols", "3", "--rows", "3", "--hosts", str(nine / "hosts.txt"), "--keep-machines-of", str(tmp / "old" / "mesh.json")])
+        equal({s["id"]: s["vm"] for s in mesh.load(nine)["servers"]},
+              {"out": "lg-1", "s0000": "g-1", "s0001": "g-2", "s0002": "g-5", "s0100": "g-3", "s0101": "g-4", "s0102": "g-6", "s0200": "g-7", "s0201": "g-8", "s0202": "g-9"},
+              "--keep-machines-of: s0100 and s0101 keep g-3 and g-4; the third column and the third row take g-5 to g-9")
+        moved = str(exits(mesh.main, ["plan", "--run", str(nine), "--cols", "3", "--rows", "3", "--origin-chunk-x", "12", "--hosts", str(nine / "hosts.txt"),
+                                      "--keep-machines-of", str(tmp / "old" / "mesh.json")]))
+        check("holds another cell's world" in moved, f"a grid whose cells moved is refused: {moved}")
+        (tmp / "few.txt").write_text("lg-1 a a\ng-1 a a\ng-2 a a\n" + "".join(f"x-{i} a a\n" for i in range(7)))
+        check("does not name" in str(exits(mesh.main, ["plan", "--run", str(nine), "--cols", "3", "--rows", "3", "--hosts", str(tmp / "few.txt"), "--keep-machines-of",
+                                                       str(tmp / "old" / "mesh.json")])), "a kept machine that is not among the hosts is refused")
+        with quiet():
+            mesh.main(["plan", "--run", str(nine), "--cols", "3", "--rows", "3", "--hosts", str(nine / "hosts.txt")])
+        gens = mesh.generators(nine, planned)
+        equal([gens[k]["id"] for k in (0, 4, 8)], ["lg-1-c0", "lg-2-c4", "lg-3-c8"], "client k is the k-th in generators.txt: `bots` gives it the k-th grid server's bots")
+        with quiet():
+            mesh.main(["hosts", "--run", str(nine), "--game-state", str(tmp / "game9.json"), "--loadgen-state", str(tmp / "lg.json") + "," + str(tmp / "lg3.json"),
+                       "--clients-in-all", "9"])
+        equal([line.split()[0].rsplit("-c", 1)[0] for line in (nine / "generators.txt").read_text().splitlines()], ["lg-1"] * 3 + ["lg-1"] * 2 + ["lg-2"] * 2 + ["lg-3"] * 2,
+              "nine over four machines: three, two, two, two")
+        check("one or the other" in str(exits(mesh.main, ["hosts", "--run", str(nine), "--loadgen-state", str(tmp / "lg3.json"), "--clients", "2", "--clients-in-all", "9"])),
+              "--clients and --clients-in-all together are refused")
 
 
 def test_bots():
     with tempfile.TemporaryDirectory() as tmp:
         run, grid = local_mesh(tmp)
-        bots = Bots()
+        bots = Bots(play=0)
         mesh.CONTROL_PORT, kept = bots.port, mesh.CONTROL_PORT
         try:
             with quiet() as (out, _):
@@ -425,7 +603,7 @@ def test_bots():
             with quiet():
                 mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "5", "--wave-seconds", "0", "--check-seconds", "0", "--ground", "--activity", "blocks=3,fluids=1", "--activity-rate", "6",
                            "--activity-points", "redstone=2001,70,-900;2003,70,-900"])
-            order = [line for line in bots.lines if not line.startswith("add ") and line != "list closed"]
+            order = [line for line in bots.lines if not line.startswith("add ") and line not in ("list closed", "stats")]
             equal(order, ["grid 1808 -1056 192 2 1", "altitude off", "activity-points redstone 2001,70,-900;2003,70,-900", "activity-rate 6", "activity blocks=3,fluids=1"],
                   "ground bots: no altitude; then the places, the rate and the mix, after the adds")
             check(bots.lines.index("activity blocks=3,fluids=1") > max(i for i, line in enumerate(bots.lines) if line.startswith("add ")), "the activity is set once the bots are added")
@@ -438,6 +616,15 @@ def test_bots():
                   "--process-box: no box of a bot's own, the grid's box as the load client's bounds")
             check(bots.lines.index("bounds 1832 -1032 2167 -889") < bots.lines.index(adds[0]), "the bounds are set before the first bot is added")
             check("goes with --roam" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--process-box"])), "--process-box without --roam is refused")
+            bots.lines.clear()
+            started = time.time()
+            with quiet() as (out, _):
+                mesh.main(["bots", "--run", str(run), "--count", "4", "--first", "20", "--wave", "2", "--wave-seconds", "0", "--per-minute", "600", "--check-seconds", "0",
+                           "--ground", "--hazards", "off"])
+            check("waves of 2 on 1 generator(s) every 0.2 s: 600 joins a minute at most" in out.getvalue(), f"--per-minute sets the pause between waves: {out.getvalue()}")
+            check(time.time() - started >= 0.4, "and the waves wait for it")
+            check("hazards off" in bots.lines and bots.lines.index("hazards off") < next(i for i, line in enumerate(bots.lines) if line.startswith("add ")),
+                  "--hazards off is told before the first bot is added")
             bots.turn_away = {"Load7", "Load8"}
             with quiet() as (_, err):
                 mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "7", "--wave-seconds", "0", "--check-seconds", "0"])
@@ -447,6 +634,7 @@ def test_bots():
             with quiet() as (_, err):
                 mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "7", "--wave-seconds", "0", "--check-seconds", "0"])
             check("closed already" not in err.getvalue(), "an earlier closing of the same name is not counted again")
+            bots.play, bots.asked = 100, 0
             with quiet() as (out, _):
                 mesh.main(["botctl", "--run", str(run), "--sum", "stats"])
             check("act_blocks_ok=10" in out.getvalue() and "act_skipped_no_item=1" in out.getvalue() and "play=100" in out.getvalue(), "botctl --sum stats adds the act_ keys up")
@@ -455,13 +643,62 @@ def test_bots():
             with quiet() as (out, _):
                 mesh.main(["botctl", "--run", str(run), "--only", "local", "bounds", "1", "2", "3", "4"])
             check(bots.lines == ["bounds 1 2 3 4"] and "local" in out.getvalue(), "botctl --only sends the line to the named client")
-            old = Bots(old=True)
+            # Never twice: a join that finds bots in play adds nothing, unless told they are there to stay.
+            bots.lines.clear()
+            said = str(exits(mesh.main, ["bots", "--run", str(run), "--count", "2", "--first", "30", "--wave-seconds", "0", "--check-seconds", "0"]))
+            check("hold 100 bot(s)" in said and "nothing added" in said and not any(line.startswith("add ") for line in bots.lines),
+                  f"a join while 100 bots are in play adds nothing: {said[:120]}")
+            said = str(exits(mesh.main, ["bots", "--run", str(run), "--count", "2", "--first", "30", "--wave-seconds", "0", "--check-seconds", "0", "--beside", "50"]))
+            check("expects 50" in said and not any(line.startswith("add ") for line in bots.lines), "nor when it expects another number than there are")
+            with quiet():
+                mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "30", "--wave-seconds", "0", "--check-seconds", "0", "--beside", "100"])
+            equal(len([line for line in bots.lines if line.startswith("add ")]), 2, "a join in parts says how many are there to stay (--beside)")
+            # A role with a rate of its own: its share of the load clients hold it alone.
+            many = [{"id": f"c{k}"} for k in range(39)]
+            equal(mesh.apart_clients(many, 0.2), ["c0", "c4", "c9", "c14", "c19", "c24", "c29", "c34"], "a fifth of 39 clients, spread over the list")
+            lines = mesh.activity_by_client(many, "blocks=0.2,fluids=0.2,redstone=0.2,mobs=0.2,items=0.2", 12, 0.1, {"redstone": ["1,2,3"]}, ("fluids", 1.5))
+            equal((lines["c4"], lines["c5"]),
+                  (["activity-points redstone 1,2,3", "activity-rate 1.5", "activity-flow 0.1", "activity fluids=1"],
+                   ["activity-points redstone 1,2,3", "activity-rate 12", "activity-flow 0.1", "activity blocks=0.25,redstone=0.25,mobs=0.25,items=0.25"]),
+                  "the role's clients at its rate, the others share the other roles out at the general rate")
+            check("two load clients" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--first", "40", "--wave-seconds", "0", "--check-seconds", "0", "--beside", "100",
+                                                              "--activity", "blocks=0.5,fluids=0.5", "--activity-apart", "fluids=1"])), "a role apart on one load client is refused")
+            old = Bots(old=True, play=0)
             mesh.CONTROL_PORT = old.port
             equal(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--wave-seconds", "0", "--check-seconds", "0", "--activity", "blocks=1"]), 1, "a load client without activities is an error, not silence")
             old.close()
         finally:
             mesh.CONTROL_PORT = kept
             bots.close()
+
+
+def test_boxes():
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp, cols=3, rows=3, origin_x=-37, origin_z=157)
+        boxes = mesh.home_boxes(grid, 96, 24)
+        equal((boxes["s0101"], boxes["s0000"], boxes["s0001"], boxes["s0202"]),
+              ((-496, 2608, -113, 2991), (-568, 2536, -305, 2799), (-496, 2536, -113, 2799), (-304, 2800, -41, 3063)),
+              "a cell grown 96 blocks over each of its lines and kept 24 inside the grid's edge: the centre on four sides, an edge on three, a corner on two")
+        clients = [Bots() for _ in range(9)]
+        try:
+            # A load client a grid server, as on machines: generators.txt names them in the grid's order.
+            grid["local"] = False
+            (run / "mesh.json").write_text(json.dumps(grid))
+            (run / "generators.txt").write_text("".join(f"lg-c{k} 127.0.0.1 127.0.0.1:{bot.port}\n" for k, bot in enumerate(clients)))
+            with quiet() as (out, _):
+                mesh.main(["boxes", "--run", str(run), "--near", "96"])
+            equal((clients[4].lines, clients[0].lines, clients[8].lines), (["bounds -496 2608 -113 2991"], ["bounds -568 2536 -305 2799"], ["bounds -304 2800 -41 3063"]),
+                  "--near: client k is told the box of the k-th grid server")
+            check("lg-c4            s0101 bounds -496 2608 -113 2991: ok" in out.getvalue() and "boxes: 9 of 9 load client(s) took the box of their own server, 96 blocks over its lines" in out.getvalue(),
+                  f"and each is printed: {out.getvalue()}")
+            with quiet() as (out, _):
+                mesh.main(["boxes", "--run", str(run)])
+            equal({bot.lines[-1] for bot in clients}, {"bounds -568 2536 -41 3063"}, "without --near: the whole grid for every client")
+            (run / "generators.txt").write_text(f"lg-c0 127.0.0.1 127.0.0.1:{clients[0].port}\n")
+            check("one a server" in str(exits(mesh.main, ["boxes", "--run", str(run), "--near", "96"])), "--near with fewer clients than servers is refused")
+        finally:
+            for bot in clients:
+                bot.close()
 
 
 def test_watch():
@@ -524,6 +761,56 @@ def test_watch():
         finally:
             mesh.CONTROL_PORT = kept
             bots.close()
+
+
+def test_watch_places():
+    """A 3 x 3: the centre apart from the edges and the corners, a slow line with what it is put down to, the reads."""
+    with tempfile.TemporaryDirectory() as tmp:
+        slot = "[10:00:00] [Server thread/INFO]: Crowded Kingdoms server: saves the world {0} s into every 300 s of the clock, apart from the cluster's other servers\n"
+        logs = {"out": meter(players=0)}
+        for index, sid in enumerate(f"s{row:02d}{col:02d}" for row in range(3) for col in range(3)):
+            logs[sid] = slot.format(30 * index) + meter(tps=20.0, p95=10 + index, players=40, fleet=dict(FLEET, here=40, uncarried=0, idle=0, up=1, left=3), feat=late())
+        run, grid = local_mesh(tmp, cols=3, rows=3, logs=logs)
+        sampler = mesh.Sampler(run, grid)
+        first = sampler.sample()
+        equal((sampler.slots["s0101"], sampler.slots["s0000"], sampler.slots["out"]), ((120, 300), (0, 300), None), "each server's save slot, from the line it wrote as it started")
+        equal([row["place"] for row in first["servers"]][:6], ["default", "corner", "edge", "corner", "edge", "centre"], "every row has its place")
+        equal(first["summary"]["places"]["centre"], {"servers": ["s0101"], "players": 40, "tpsMin": 20.0, "tpsMinServer": "s0101", "avgMean": 7.0, "p95Worst": 14, "p95WorstServer": "s0101",
+                                                     "busyMean": 9.1}, "the centre by itself: its pace, its mean tick and its thread's work")
+        equal((first["summary"]["places"]["edge"]["servers"], first["summary"]["places"]["corner"]["p95WorstServer"]), (["s0001", "s0100", "s0102", "s0201"], "s0202"), "the edges and the corners")
+        equal((first["summary"]["fleet"]["here"]["now"], first["summary"]["fleet"]["uncarried"]["now"], first["summary"]["fleet"]["left"]["sum"]), (360, 0, 27),
+              "here and uncarried are players now, added up; left is a count")
+        check("slow" not in first["summary"] and "editReads" not in first["summary"], "nothing slow, and a first reading counts no log lines")
+        with open(run / "local" / "s0101" / "server.log", "a") as file:
+            # 14:02:00 is 120 s into its five minutes (the centre's own save); s0100 saves 90 s into them, at 14:01:30.
+            file.write("\n".join([meter(tps=19.3, p95=30, players=41, at="14:01:20", feat=late(cache={"cacheOnMaxUs": 163000})),
+                                  meter(tps=19.4, p95=28, players=41, at="14:01:40", feat=late(seam={"seamLetGos": 1})),
+                                  meter(tps=19.2, p95=33, players=41, at="14:02:08", feat=late()),
+                                  "[14:02:13] [Server thread/INFO]: Crowded Kingdoms: Loaded 6000 block edits in area a-3,21 (since the last read): 40 new to this server, 31 put in, "
+                                  "5 waiting for their chunks, 4 sent to the servers that run them",
+                                  meter(tps=20.0, p95=12, players=41, at="14:02:22", fleet=dict(FLEET, here=41, uncarried=1, idle=0, up=1, left=3), feat=late())]) + "\n")
+        second = sampler.sample()
+        slow = second["summary"]["slow"]
+        equal([(one["server"], one["at"], one["causes"]) for one in slow],
+              [("s0101", "14:01:20", ["cache write"]), ("s0101", "14:01:40", ["neighbour's save", "let-go"]), ("s0101", "14:02:08", ["save"])],
+              "each line under 19.5 with what it is put down to: a cache write; a let-go as s0100 saved; the centre's own save")
+        equal(second["summary"]["editReads"], {"new": 40, "putIn": 31, "reads": 1, "rows": 6000, "sent": 4, "waiting": 5, "whole": 0}, "the reads the logs name since the reading before")
+        with quiet() as (out, _):
+            mesh.print_watch(second, type("A", (), {"every": 0, "all": True, "worst": 12})())
+        text = out.getvalue()
+        check("-- by place: centre (s0101): tps min 20.0, tick mean 6.0, busy " in text and ", p95 worst 12.0, players 41 | edge (4): tps min 20.0 (s0001), tick mean 7.0, p95 worst 17.0, players 160 | corner (4)" in text,
+              f"the centre's own line, then the edges and the corners:\n{text}")
+        check("-- under 19.5: s0101 14:01:20 19.3 tps, p95 30.0, longest 60.0 ms: cache write 163 ms" in text and ": s0100 saves; 1 let-go(s)" in text and ": own save" in text,
+              f"the slow lines, each with its cause:\n{text}")
+        check("-- stored-edit reads the logs name since the reading before: 1 (0 whole), 6,000 rows, 40 new, 31 put in, 5 waiting, 4 sent on" in text, "the reads")
+        check("-- fleet sessions since the servers started: carried=270 carries=900" in text and "here=361" in text and "uncarried=1" in text, f"the fleet line has the gauges:\n{text}")
+        with open(run / "local" / "s0000" / "server.log", "a") as file:
+            file.write("[14:03:00] [Server thread/ERROR]: Encountered an unexpected exception\njava.lang.StackOverflowError\n")
+        third = sampler.sample()
+        equal(third["summary"]["ended"], {"s0000": {"crashed": 1, "stopping": 0, "started": 0}}, "a server that ended by itself is seen in the reading it happened in")
+        with quiet() as (out, _):
+            mesh.print_watch(third, type("A", (), {"every": 0, "all": True, "worst": 12})())
+        check("-- s0000: crash lines 1" in out.getvalue(), "and said")
 
 
 def test_down():
@@ -642,6 +929,20 @@ def test_stage():
     equal(scenario.shift("?near minecraft:cow 1998 -216 1", 192, -448, []), "?near minecraft:cow 2190 -664 1", "x z after a word")
     equal(scenario.shift("console forceload remove 1984 -224 2015 -209", 192, -448, []), "console forceload remove 2176 -672 2207 -657", "x z twice")
     equal(scenario.shift_z("console setblock 1996 70 -184 minecraft:lever", 100, []), "console setblock 1996 70 -84 minecraft:lever", "shift_z moves only z")
+    # A stage closed in a box: each side walls its own half of the stage's room, roofs it and clears it once more.
+    room = [1984, 60, -224, 2015, 80, -209]
+    equal(mesh.box_steps(room, "west", "minecraft:glass"),
+          ["console fill 1984 70 -224 1999 73 -224 minecraft:glass", "console fill 1984 70 -209 1999 73 -209 minecraft:glass", "console fill 1984 70 -224 1984 73 -209 minecraft:glass",
+           "console fill 1984 73 -224 1999 73 -209 minecraft:glass", "console fill 1985 70 -223 1999 72 -210 minecraft:air"], "west's half: two long walls, the far end, the roof, the air inside")
+    equal(mesh.box_steps(room, "east", "minecraft:glass")[2:],
+          ["console fill 2015 70 -224 2015 73 -209 minecraft:glass", "console fill 2000 73 -224 2015 73 -209 minecraft:glass", "console fill 2000 70 -223 2014 72 -210 minecraft:air"],
+          "east's half ends at the room's far side and is open at the line")
+    half = ["console forceload add 1984 -224 2015 -209", "?seam", "console fill 1984 60 -224 1999 68 -209 minecraft:stone", "console fill 1984 70 -224 1999 80 -209 minecraft:air",
+            "wait 2", "console setblock 1997 69 -216 minecraft:redstone_lamp"]
+    built = mesh.boxed(half, room, "west", "minecraft:glass")
+    equal((built[:4], built[4:9], built[9:]), (half[:4], mesh.box_steps(room, "west", "minecraft:glass"), half[4:]),
+          "the box goes up once the floor is laid and the room cleared, before anything of the stage is set")
+    equal(scenario.shift(built[6], 704, -80, [], True), "console fill -304 70 2688 -289 73 2688 minecraft:glass", "and is moved and turned like the stage's own steps")
     unknown = []
     scenario.shift("frobnicate 2000 70 5", 16, 16, unknown)
     equal(unknown, ["frobnicate 2000 70 5"], "a step it cannot read is left and listed")
@@ -705,6 +1006,12 @@ def test_stage():
         check("(moved +192 x, -528 z)" in out.getvalue() and ": activity-points " not in out.getvalue() and "8 guard points" in out.getvalue(),
               f"the next stage on the pair: one chunk on; it has no points to click, and its floor is guarded: {out.getvalue()[:300]}")
         with quiet() as (out, _):
+            mesh.main(base + ["--stage", "clock", "--west", "s0201", "--east", "s0202", "--no-wait", "--box", "glass"])
+        boxed_west = (run / "local" / "s0201" / "steps.txt").read_text().splitlines()
+        entry = [e for e in json.loads((run / "stages" / "clock.json").read_text())["pairs"] if e["west"] == "s0201"][0]
+        check(sum("minecraft:glass" in line for line in boxed_west) == 4 and entry.get("box") == "glass" and len(entry.get("room") or []) == 6,
+              f"--box: four fills of glass on each side, and the record says the stage is boxed: {entry.get('box')} {entry.get('room')}")
+        with quiet() as (out, _):
             mesh.main(base + ["--stage", "plain", "--west", "s0101", "--east", "s0102", "--no-wait", "--points", "fluids=^minecraft:(water|lava)$"])
         text = out.getvalue()
         check("(moved +192 x, -672 z)" in text, f"a stage that says nothing of itself is placed by the places its steps name: {text[:160]}")
@@ -730,6 +1037,42 @@ def test_stage():
                              "console setblock 2188 70 -772 minecraft:air", "wait 3", "console forceload remove 2176 -784 2207 -769"],
               "a stage with no removal of its own: what is not floor is set to air, last built first, and the floor stays")
         check("not neighbours" in str(exits(mesh.main, base + ["--stage", "levers", "--west", "s0101", "--east", "s0103", "--dry-run"])), "two servers that share no line are refused")
+        # A line that runs east-west: the stage turned, x and z changed places, its west side on the server to the north.
+        equal(scenario.shift("console setblock 1995 70 -214 minecraft:repeater[facing=east,delay=4]", 704, -184, [], True),
+              "console setblock -398 70 2699 minecraft:repeater[facing=south,delay=4]", "turned: the place, and the way the block faces")
+        equal(scenario.shift("console setblock 1994 70 -215 minecraft:redstone_wall_torch[facing=north,lit=true]", 704, -184, [], True),
+              "console setblock -399 70 2698 minecraft:redstone_wall_torch[facing=west,lit=true]", "north becomes west")
+        equal(scenario.shift("console forceload add 1984 -224 2015 -209", 704, -184, [], True), "console forceload add -408 2688 -393 2719", "x z twice, turned")
+        equal(scenario.shift("console kill @e[type=minecraft:item,x=2000,y=70,z=-216,distance=..24]", 704, -184, [], True),
+              "console kill @e[type=minecraft:item,z=2704,y=70,x=-400,distance=..24]", "a selector's x and z trade names")
+        equal(scenario.turn_words("minecraft:oak_log[axis=x] minecraft:redstone_wire[east=side,north=up] @e[dx=3,dz=1]"),
+              "minecraft:oak_log[axis=z] minecraft:redstone_wire[south=side,west=up] @e[dz=3,dx=1]", "an axis, a wire's sides and a selector's box")
+        listed = []
+        scenario.shift("console setblock 1996 70 -214 minecraft:rail[shape=north_south]", 0, 0, listed, True)
+        equal(len(listed), 1, "a block state this does not know how to turn is listed")
+        before = len((run / "local" / "s0001" / "steps.txt").read_text().splitlines())
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "levers", "--north", "s0001", "--south", "s0101", "--no-wait"])
+        text = out.getvalue()
+        # s0001|s0101: the line is at chunk -54, z -864 (-2864 from 2000); the column is x 2000..2191, its middle 2096; the box's middle is -216: +2304 in whole chunks, to x 2080..2095.
+        north = (run / "local" / "s0001" / "steps.txt").read_text().splitlines()[before:]
+        check("s0001|s0101: line at z -864, s0001 to the north (turned: moved -2864 across, +2304 along)" in text, f"a turned pair: {text[:200]}")
+        equal(north[0], "console forceload add 2080 -880 2095 -849", "the forceload, moved and turned")
+        equal(north[6], "console setblock 2082 70 -868 minecraft:lever[face=floor,facing=south,powered=false]", "the lever, four blocks north of the line, facing it")
+        check("s0001|s0101: activity-points redstone 2082,70,-868;2084,70,-861" in text, f"the stage's own points, turned: {text}")
+        entry = next(entry for entry in json.loads((run / "stages" / "levers.json").read_text())["pairs"] if entry["west"] == "s0001" and entry["east"] == "s0101")
+        equal((entry["turned"], entry["lineZ"], entry["lineX"], entry["x"], entry["z"], entry["guard"][0], len(entry["guard"])), (True, -864, None, [2080, 2095], None, "2084,70,-876", 8),
+              "the record: turned, the line's z, where along it, and guard points over its floor")
+        check("to the north" in str(exits(mesh.main, base + ["--stage", "levers", "--north", "s0001", "--south", "s0201", "--dry-run"])), "two servers that share no east-west line are refused")
+        # Every line of one server: the middle of this grid's second row has four.
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "clock", "--around", "s0101", "--no-wait"])
+        text = out.getvalue()
+        laid = {(entry["west"], entry["east"]): entry for entry in json.loads((run / "stages" / "clock.json").read_text())["pairs"]}
+        equal(sorted((pair, entry["turned"]) for pair, entry in laid.items() if "s0101" in pair),
+              [(("s0001", "s0101"), True), (("s0100", "s0101"), False), (("s0101", "s0102"), False), (("s0101", "s0201"), True)], "--around: the stage on all four lines, two of them turned")
+        check(laid[("s0001", "s0101")]["x"] != entry["x"], f"and beside the stage that pair already has, not on it: {laid[('s0001', 's0101')]['x']} and {entry['x']}")
+        check("is not one" in str(exits(mesh.main, base + ["--stage", "clock", "--around", "out", "--dry-run"])), "--around the default server is refused")
         # With servers that play their step files, the stage is seen laid; a step that fails makes it an error.
         servers = [ScriptServer(run / "local" / name) for name in ("s0201", "s0202")]
         try:
@@ -737,6 +1080,48 @@ def test_stage():
             (stages / "bad.west").write_text("boom 2000 70 -100\n")
             (stages / "bad.east").write_text("console setblock 2001 70 -100 minecraft:stone\n")
             equal(exits(mesh.main, base + ["--stage", "bad", "--west", "s0201", "--east", "s0202", "--seconds", "10"]), 1, "a stage step that failed is an error")
+            # --check: the stage's own waits asked again; a ring that runs meets them, one that stands still does not.
+            ring = "# stage: ring\n# box: 1984,60,-224 2015,80,-209\n# points:\nconsole setblock 1997 69 -216 minecraft:redstone_lamp\n"
+            (stages / "ring.west").write_text(ring + "?state 1997 69 -216 minecraft:redstone_lamp[lit=true]\n?state 1997 69 -216 minecraft:redstone_lamp[lit=false]\nnote done\n")
+            (stages / "ring.east").write_text(ring.replace("1997 69", "2000 69") + "?state 2000 69 -214 minecraft:redstone_lamp[lit=true]\nnote done\n")
+            equal(exits(mesh.main, base + ["--stage", "ring", "--west", "s0201", "--east", "s0202", "--seconds", "10"]), None, "a ring laid")
+            before = len(servers[0].played)
+            with quiet() as (out, _):
+                code = None
+                try:
+                    mesh.main(base + ["--stage", "ring", "--check", "--seconds", "10", "--check-seconds", "20"])
+                except SystemExit as e:
+                    code = e.code
+            asked = servers[0].played[before:]
+            equal((code, asked[0], asked[-2], [line.split()[0] for line in asked[1:-2]]), (None, "waitlimit 20", "waitlimit 120", ["?state", "?state"]),
+                  "--check with no pair named: every pair of the record, only the stage's waits, each given --check-seconds")
+            check("s0201|s0202 ring: runs" in out.getvalue() and "stage: ring runs on 1 of 1 pair(s)" in out.getvalue(), f"a ring that runs: {out.getvalue()}")
+            equal(len(json.loads((run / "stages" / "ring.json").read_text())["pairs"]), 1, "a check leaves the record as it was")
+            servers[1].miss = ("?never", "?state")
+            with quiet() as (out, _):
+                try:
+                    mesh.main(base + ["--stage", "ring", "--west", "s0201", "--east", "s0202", "--check", "--seconds", "10"])
+                except SystemExit as e:
+                    code = e.code
+            equal(code, 1, "a ring that stands still is an error")
+            check("s0201|s0202 ring: STANDS STILL" in out.getvalue() and "not met after" in out.getvalue(), f"and is named: {out.getvalue()}")
+            # A server on two pairs (the centre of a 3 x 3 is on four) plays both pairs' waits one after the other: a
+            # wait of one pair that runs out is that pair's, not the other's.
+            servers[1].miss = ("?never",)
+            servers.append(ScriptServer(run / "local" / "s0200"))
+            equal(exits(mesh.main, base + ["--stage", "ring", "--west", "s0200", "--east", "s0201", "--seconds", "10"]), None, "the ring on a second pair of the same server")
+            its = next(entry for entry in json.loads((run / "stages" / "ring.json").read_text())["pairs"] if entry["west"] == "s0201")
+            servers[0].miss = ("?never", f"?state {1997 + its['dx']} 69 {-216 + its['dz']} minecraft:redstone_lamp[lit=false]")
+            with quiet() as (out, _):
+                try:
+                    mesh.main(base + ["--stage", "ring", "--check", "--seconds", "10"])
+                except SystemExit as e:
+                    code = e.code
+            check("s0200|s0201 ring: runs" in out.getvalue() and "s0201|s0202 ring: STANDS STILL" in out.getvalue() and "runs on 1 of 2 pair(s)" in out.getvalue(),
+                  f"a wait that ran out on a server of two pairs is counted for its own pair only: {out.getvalue()}")
+            servers[0].miss = ("?never",)
+            check("laid on none" in str(exits(mesh.main, base + ["--stage", "bad", "--check"])) or "no `?state` step" in str(exits(mesh.main, base + ["--stage", "bad", "--check"])),
+                  "a stage with nothing to ask is refused")
         finally:
             for server in servers:
                 server.close()
@@ -853,12 +1238,14 @@ def test_remote_commands():
         mesh.REMOTE_DIR, mesh.ssh = tmp, here
         try:
             log = Path(tmp, "server.log")
-            log.write_bytes(b"\xff not utf-8\n" + ("\n".join([meter(tps=19.0, feat=feat(seamWaits=1000)), meter(tps=20.0, players=7, feat=feat(seamWaits=5))]) + "\n").encode())
+            said = "[10:49:07] [Server thread/INFO]: Crowded Kingdoms server: saves the world 185 s into every 300 s of the clock, apart from the cluster's other servers"
+            log.write_bytes(b"\xff not utf-8\n" + ("\n".join([said] + ["filler"] * 9000 + [meter(tps=19.0, feat=feat(seamWaits=1000)), meter(tps=20.0, players=7, feat=feat(seamWaits=5))]) + "\n").encode())
             sampler = mesh.Sampler(tmp, {"local": False, "servers": [{"id": "far", "ssh": "not-used"}]})
             row = sampler.rows()[0]
             equal((row["tps"], row["players"], row["interval"]["lines"], row["interval"]["groups"]["feat2"]["seamWaits"], sampler.at["far"]),
                   (20.0, 7, 1, 5, log.stat().st_size), "the first reading: the log's end, its last line counted, and where it ended kept")
             check(re.fullmatch(r"\d+\.\d+", row["load"]), f"the machine's load: {row['load']!r}")
+            equal(sampler.slots["far"], (185, 300), "the second it saves in, from the line it wrote as it started, far above the end that was read")
             with open(log, "a") as file:
                 file.write("\n".join([meter(tps=18.0, p95=70, feat=feat(seamWaits=7)), "Can't keep up! Is the server overloaded?", meter(tps=20.0, feat=feat(seamWaits=3))]) + "\n")
             row = sampler.rows()[0]
@@ -1059,8 +1446,8 @@ def test_managed_players():
 
 # ----- ladder.py -----
 
-def reading(t, rows, bots):
-    servers = [mesh.server_row({"id": name}, text) for name, text in rows.items()]
+def reading(t, rows, bots, context=None):
+    servers = [mesh.server_row({"id": name}, text, context=(context or {}).get(name)) for name, text in rows.items()]
     return {"t": t, "servers": servers, "summary": mesh.summarize(servers), "bots": bots}
 
 
@@ -1093,12 +1480,12 @@ def test_ladder_rows():
     equal((row["playersInPlay"], row["crossings"], row["rejoins"], row["bots"], row["disconnectedMostPct"]), ({"least": 1000, "most": 1000}, 300, 0, 1000, 0.0), "the bots")
     equal(row["actions"], {"blocks": {"sent": 180, "ok": 150, "refused": 30}, "_other": {"act_skipped_no_item": 3}}, "the actions the step added")
     equal(row["fleet"]["carries"], {"sum": 600, "worst": 300, "worstServer": "a"}, "a count since the server started: what the step added, over servers")
-    equal(row["fleet"]["carried"], {"now": 70}, "carried is what is carried now")
+    equal(row["fleet"]["carried"], {"now": 70, "most": 70}, "carried is what is carried now, and the most it was at a reading")
     equal(row["fleet"]["carryMsP99"], {"median": 24, "worst": 24, "worstServer": "b"}, "a percentile: the median at the end, the worst of any reading")
     equal(row["feat"]["seamWaits"], {"sum": 450, "worst": 360, "worstServer": "b"}, "a feature's count: the meter lines after the first reading, added up")
     equal(row["feat"]["seamWaitUs"]["sum"], 800 * 3 * 3 * 2, "a time the same")
     equal(row["feat"]["seamWaitMaxUs"], {"median": 400, "worst": 400, "worstServer": "a"}, "a longest: each server's longest of any line of the step (a 400, b 50)")
-    equal(row["feat"]["entitiesNow"], {"now": 250}, "what is there now: the last reading")
+    equal(row["feat"]["entitiesNow"], {"now": 250, "most": 250}, "what is there now: the last reading")
     check("feat2" not in row and "boxPass" in row["feat"], "the three feature groups are one list")
     equal(row["signin"]["sent"]["sum"], 0, "sign-ins the step added")
     # A server that started again counts from 0: its count is not subtracted from the one before.
@@ -1130,6 +1517,77 @@ def test_ladder_rows():
     check("| mobs | | | | | | | | | | | | | not run |" in text and "sessions: fleet; mod jar sha256 `abc`" in text, "a step not run yet, and what was measured")
     check("| **rolled: run again** |" in text and "**changed during redstone**" in text, "a step the platform was rolled under is marked, and the page says which")
     check("- blocks: between the readings, in the 18 meter lines read, a server was as low as 18.0 TPS" in text, "a dip between the readings is said under the table")
+
+
+def test_ladder_places():
+    """A 3 x 3's row: every server's own numbers, the centre apart, the slow lines by cause, and what fails a step
+    that the three old lines do not see."""
+    def bots(n, stuck=0):
+        return {"total": 360, "closed": 0, "play": 360, "crossings": 100 * n, "rejoins": 0, "deaths": 0, "tick_ms_max": 4, "generators": 9, "stuck_now": stuck,
+                "stuck_total": 2 * n, "connect_retries": 0, "haz_avoided_lava": 30 * n, "haz_retreats": n}
+
+    place = {"c": {"place": "centre", "slot": (120, 300), "near": {"e": (90, 300)}}, "e": {"place": "edge", "slot": (90, 300)}, "k": {"place": "corner"}}
+
+    def fleet(n, uncarried=0):
+        return dict(FLEET, carries=100 * n, here=40, uncarried=uncarried, idle=0, up=1, left=n)
+
+    def lines(n, slow=None):
+        """Three meter lines a server between two readings; `slow` makes the middle one a line under the pace."""
+        out = [meter(tps=20.0, p95=20, players=40, fleet=fleet(n), feat=late(), at=f"14:0{n}:50") for _ in range(3)]
+        if slow:
+            out[1] = meter(players=40, fleet=fleet(n), **slow)
+            # Two players arriving as the reading is taken: here and not carried yet.
+            out[2] = meter(tps=20.0, p95=20, players=40, fleet=fleet(n, uncarried=2 if n == 2 else 0), feat=late(), at=f"14:0{n}:50")
+        return "\n".join(out)
+
+    samples = [reading(f"2026-11-30T14:0{n}:55Z",
+                       {"c": lines(n, {"tps": 19.3, "p95": 30, "at": "14:02:08", "feat": late()} if n == 2 else
+                                   {"tps": 19.4, "p95": 31, "at": "14:03:40", "feat": late(cache={"cacheOnMaxUs": 163000}, seam={"seamLetGos": 1})} if n == 3 else None),
+                        "e": lines(n) + "\n" + seam_line("c", 1, slips=10 + n) + "\n" + seam_line("k", 0 if n == 3 else 1, need=640 if n == 3 else 80) + ("\n[14:03:01] [Server thread/INFO]: Loaded 311000 block edits in area a-2,21 (whole): 120 new to this server, 100 put in, 0 waiting for their chunks, "
+                                         "20 sent to the servers that run them" if n == 3 else ""),
+                        "k": lines(n)}, bots(n), place) for n in range(1, 5)]
+    row = ladder.summarize_step({"name": "soak"}, samples)
+    equal(row["pass"]["all"], True, "judged on the readings, as before: a dip between them does not fail the step")
+    equal((row["servers"]["c"]["place"], row["servers"]["c"]["lines"], row["servers"]["c"]["tickMs"], row["servers"]["c"]["busyMs"], row["servers"]["c"]["lowestTps"],
+           row["servers"]["c"]["linesUnder"], row["servers"]["c"]["causes"]),
+          ("centre", 9, 11.17, 13.27, 19.3, 2, {"save": 1, "cache write": 1, "let-go": 1}), "the centre's own row: its tick, its thread's work, its lowest line, and what its slow lines are put down to")
+    equal((row["servers"]["e"]["linesUnder"], row["servers"]["k"]["place"], row["servers"]["k"]["playersMost"]), (0, "corner", 40), "the others'")
+    equal((row["servers"]["c"]["playersMean"], row["places"]["centre"]["playersMean"]), (40.0, 40.0), "the players each server held, on average over the readings: is the load the same?")
+    equal((row["places"]["centre"]["servers"], row["places"]["centre"]["lowestTps"], row["places"]["centre"]["linesUnder"], row["places"]["edge"]["tickMs"], row["places"]["edge"]["busyMs"]),
+          (["c"], 19.3, 2, 10.0, 12.1), "the places apart: the centre against an edge")
+    equal((row["linesUnderTps"], row["slow"]["causes"], [(one["server"], one["at"]) for one in row["slow"]["list"]]),
+          (2, {"save": 1, "cache write": 1, "let-go": 1}, [("c", "14:02:08"), ("c", "14:03:40")]), "every line under the pace, with its server and its time")
+    equal(row["editReads"], {"reads": 1, "whole": 1, "rows": 311000, "new": 120, "putIn": 100, "waiting": 0, "sent": 20}, "the stored-edit reads the logs name in the hold")
+    equal((row["fleet"]["uncarried"], row["fleet"]["here"]), ({"now": 0, "most": 2}, {"now": 120, "most": 120}), "a gauge: what it is at the end, and the most it was at any reading")
+    equal(row["fleet"]["left"]["sum"], 9, "left is a count: what the step added")
+    equal((row["seam"]["pairs"]["e>c"], row["seam"]["pairs"]["e>k"]), ({"samples": 3, "inStepPct": 100.0, "needMost": 80, "slips": 2}, {"samples": 3, "inStepPct": 66.7, "needMost": 640, "slips": 0}),
+          "the seam pair by pair: the share of its samples in step, the most a neighbour was asked to keep up for, the slips the step added")
+    equal((row["seam"]["leastPair"], row["seam"]["leastPct"], row["seam"]["medianPct"], row["seam"]["centre"]), ("e>k", 66.7, 100.0, {"e>c": 100.0}), "the pair least in step, and the centre's own")
+    equal((row["stuckMost"], row["botCounters"]), (0, {"connect_retries": 0, "haz_avoided_lava": 90, "haz_retreats": 3, "stuck_total": 6}), "the load client's own counters: what the step added")
+    judged = ladder.summarize_step({"name": "soak"}, samples, {"judge": "lines"})
+    equal((judged["pass"]["all"], judged["pass"]["tps"]), (False, False), "--judge lines: a meter line under the pace fails the step")
+    check("2 meter line(s) under 19.5 TPS between the readings (lowest 19.3)" in judged["pass"]["why"][0], f"and says how many: {judged['pass']['why']}")
+    ended = samples[:3] + [reading("2026-11-30T14:04:55Z", {"c": lines(4), "e": lines(4), "k": "[14:04:10] [Server thread/ERROR]: Encountered an unexpected exception\n"
+                                                           "[14:04:40] [Server thread/INFO]: Done (9.1s)! For help\n" + lines(4)}, bots(4), place)]
+    stopped = ladder.summarize_step({"name": "items"}, ended)
+    equal((stopped["pass"]["all"], stopped["pass"]["servers"], stopped["ended"]), (False, False, {"k": {"crashed": 1, "stopping": 0, "started": 1}}), "a server that ended and started in the hold fails it")
+    check("k crash lines 1, started 1: a server stopped or started during the hold" in stopped["pass"]["why"][-1], f"and is named: {stopped['pass']['why']}")
+    held = [dict(one, bots=bots(n + 1, stuck=3 if n == 2 else 0)) for n, one in enumerate(samples)]
+    equal(ladder.summarize_step({"name": "x"}, held)["pass"]["all"], True, "stuck bots are counted, and not judged unless asked")
+    stuck = ladder.summarize_step({"name": "x"}, held, {"maxStuck": 0})
+    equal((stuck["stuckMost"], stuck["pass"]["all"], stuck["pass"]["stuck"]), (3, False, False), "--max-stuck 0: a reading with bots held where they stood fails the step")
+    text = ladder.markdown({"name": "n", "run": {}, "lines": dict(ladder.LINES, judge="lines"), "mesh": {"cols": 3, "rows": 3, "servers": 10}, "versions": None, "steps": [judged, stopped]})
+    check("## By place, and the lines under the pace" in text and "| Step | Centre: players a server, tick / busy, lowest line, lines under | Edges: players a server, tick / busy, lowest line, lines under | Corners: players a server, tick / busy, lowest line, lines under |" in text,
+          f"the second table's head:\n{text}")
+    check("| soak | 40, 11.2 / 13.3 ms, 19.3, 2 | 40, 10.0 / 12.1 ms, 20.0, 0 | 40, 10.0 / 12.1 ms, 20.0, 0 | 2: " in text and "save 1" in text and "cache write 1" in text and "let-go 1" in text,
+          f"a step's places and its slow lines by cause:\n{text}")
+    check("| 100%, 67% (e>k); the centre's 100 to 100% | 1 (1 whole), 311,000 rows, 120 new | 120 (120), 0 (2), 0 (0) |" in text, f"its seam, its reads and the fleet session's gauges:\n{text}")
+    args = type("A", (), {"fly_y": None, "share": 0.2, "rate": 12.0, "flow": None, "hazards": "on"})()
+    equal(ladder.step_lines({"name": "a", "altitude": "off", "roles": []}, args, {}, {})[0], ["altitude off", "hazards on", "activity off"], "--hazards: every step says the walk")
+    equal(ladder.step_lines({"name": "a", "altitude": "off", "roles": [], "hazards": "off"}, args, {}, {})[0], ["altitude off", "hazards off", "activity off"],
+          "a step's own `hazards` wins: the walk of the rungs before, for a step compared with one of them")
+    args.hazards = None
+    equal(ladder.step_lines({"name": "a", "altitude": "off", "roles": []}, args, {}, {})[0], ["altitude off", "activity off"], "neither: the walk is left as it is")
 
 
 def test_ladder_lock():
@@ -1264,10 +1722,11 @@ def test_ladder_walk():
 
 
 SECTIONS = {
-    "mesh": [test_meter, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_watch, test_down, test_remote_stop, test_stage],
+    "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_boxes, test_watch, test_watch_places, test_down,
+             test_remote_stop, test_stage],
     "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
     "managed_players": [test_managed_players],
-    "ladder": [test_ladder_rows, test_ladder_lock, test_ladder_walk],
+    "ladder": [test_ladder_rows, test_ladder_places, test_ladder_lock, test_ladder_walk],
 }
 
 

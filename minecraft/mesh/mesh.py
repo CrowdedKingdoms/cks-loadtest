@@ -5,6 +5,7 @@ One run folder (--run) holds everything about a mesh: mesh.json (the plan), clus
 server loads), payload/ (the files every server gets) and, for a local mesh, one folder per server.
 
   plan     write mesh.json and cluster.json for a grid of cols x rows servers and a default server
+  layout   the plan as a table: every server's cell, machine and ports, the server across each of its lines and at each corner
   payload  collect the files every server needs (mod, launcher, whitelist, ages, config)
   up       start the servers (this machine for a local plan, the plan's hosts otherwise)
   down     stop them
@@ -12,6 +13,7 @@ server loads), payload/ (the files every server gets) and, for a local mesh, one
   say      run a console command on some or all servers
   stage    lay a persistent build (the mod's tools/mesh-stages) across the line of one or more pairs of servers
   bots     start the load client where it runs and add the bots, spread over the grid's servers
+  boxes    where the bots wander: the whole grid, or each load client's bots near the server they joined
   botctl   send one control line to every load client and print the replies (stats, rally, activity, ...)
 
 ladder.py beside this walks the measurement steps on a mesh that is up; scenario.py plays one of the mod's
@@ -118,12 +120,28 @@ def cmd_hosts(args):
         for path in state.split(","):
             vms += json.loads(Path(path).read_text())["vms"]
         lines = []
+        ready = [vm for vm in vms if vm.get("ip") and vm.get("tailnetIp")]
+        if out == "generators.txt" and args.clients_in_all:
+            if args.clients > 1:
+                sys.exit("hosts: --clients is so many a generator and --clients-in-all so many over all of them: one or the other")
+            if not ready:
+                sys.exit("hosts: --clients-in-all needs --loadgen-state with a machine that has its addresses")
+        # --clients-in-all: the clients go to the machines in runs, the first machine the first run, as evenly as
+        # they divide: nine over three machines is one row of a 3 x 3 a machine. A client is named by its number in
+        # all (-c0, -c1, ...), which is its place in generators.txt and so the grid server whose bots `bots` gives it.
+        share = [len(range(k, args.clients_in_all, len(ready))) for k in range(len(ready))] if out == "generators.txt" and args.clients_in_all else []
+        numbered = 0
         for vm in vms:
             if not vm.get("ip") or not vm.get("tailnetIp"):
                 print(f"{vm['name']} has no address yet; left out")
                 continue
             # name, the address servers and bots use (public, or the tailnet's with --tailnet), the address this machine uses
             row = f"{vm['name']} {vm['tailnetIp'] if args.tailnet else vm['ip']} {vm['tailnetIp']}"
+            if share:
+                count = share[ready.index(vm)]
+                lines += [f"{vm['name']}-c{numbered + k} {row.split()[1]} {vm['tailnetIp']}:{CONTROL_PORT + k}" for k in range(count)]
+                numbered += count
+                continue
             if out == "generators.txt" and args.clients > 1:
                 # Several load clients on one machine, each on a control port of its own: with as many clients as the
                 # grid has servers, `bots` gives each client the bots of one server, so a `bounds` sent to one client
@@ -140,7 +158,7 @@ def cmd_hosts(args):
         if not gens:
             sys.exit("hosts: --default-on-generator needs --loadgen-state with a machine in it")
         # A generator's row may name a client and a control port (--clients): the server's row is the machine's.
-        first = f"{re.sub(r'-c[0-9]+$', '', gens[0][0]) if args.clients > 1 else gens[0][0]} {gens[0][1]} {gens[0][2].split(':')[0]}"
+        first = f"{re.sub(r'-c[0-9]+$', '', gens[0][0]) if args.clients > 1 or args.clients_in_all else gens[0][0]} {gens[0][1]} {gens[0][2].split(':')[0]}"
         rest = [line for line in (run / "hosts.txt").read_text().splitlines() if line.strip() and line != first]
         (run / "hosts.txt").write_text("\n".join([first] + rest) + "\n")
         print(f"hosts.txt: the default server goes on {first.split()[0]}, beside its load client ({len(rest)} machines for the grid)")
@@ -224,12 +242,35 @@ def cmd_plan(args):
         if len(hosts) < need:
             sys.exit(f"{args.hosts} names {len(hosts)} hosts; a {args.cols}x{args.rows} grid and its default need {need}")
     servers = []
+    # A grid grown from an earlier one (a 2 x 2 made a 3 x 3): a server that plan had keeps its machine, which holds
+    # its world and its block cache; the others take the machines left, in order.
+    kept, ranges = {}, {}
+    if args.keep_machines_of:
+        if hosts is None:
+            sys.exit("plan: --keep-machines-of goes with --hosts")
+        for server in json.loads(Path(args.keep_machines_of).read_text())["servers"]:
+            if server.get("vm"):
+                kept[server["id"]] = server["vm"]
+                ranges[server["id"]] = tuple(server.get(key) for key in ("minChunkX", "maxChunkX", "minChunkZ", "maxChunkZ"))
+        named = {row[0] for row in hosts}
+        gone = sorted(f"{sid} ({vm})" for sid, vm in kept.items() if vm not in named)
+        if gone:
+            sys.exit(f"plan: {args.keep_machines_of} has {', '.join(gone)}, and {args.hosts} does not name {'that machine' if len(gone) == 1 else 'those machines'}")
+    free = [row for row in hosts or [] if row[0] not in kept.values()]
 
     def place(index, sid):
         if hosts is None:
             return {"id": sid, "host": "127.0.0.1", "bind": "127.0.0.1", "port": args.local_port + index, "link": args.local_port + 1000 + index,
                     "ssh": None}
-        row = hosts[index]
+        if args.keep_machines_of:
+            if sid in kept:
+                row = next(row for row in hosts if row[0] == kept[sid])
+            elif free:
+                row = free.pop(0)
+            else:
+                sys.exit(f"plan: no machine left for {sid}: {args.hosts} names {len(hosts)} and the kept ones take {len(kept)}")
+        else:
+            row = hosts[index]
         # name, the address the servers and the bots use, and the address this machine reaches it by (ssh, a watching client)
         return {"id": sid, "host": row[1], "bind": "0.0.0.0", "port": GAME_PORT, "link": LINK_PORT, "ssh": row[2] if len(row) > 2 else row[1],
                 "vm": row[0]}
@@ -247,6 +288,10 @@ def cmd_plan(args):
                           minChunkZ=args.origin_chunk_z + row * args.cell, maxChunkZ=args.origin_chunk_z + (row + 1) * args.cell - 1)
             servers.append(server)
             index += 1
+            was = ranges.get(server["id"])
+            if was and was != (server["minChunkX"], server["maxChunkX"], server["minChunkZ"], server["maxChunkZ"]):
+                sys.exit(f"plan: {server['id']} was chunks x {was[0]}..{was[1]}, z {was[2]}..{was[3]} in {args.keep_machines_of} and would be x {server['minChunkX']}..{server['maxChunkX']}, "
+                         f"z {server['minChunkZ']}..{server['maxChunkZ']}: its machine holds another cell's world. Keep the origin and the cell, or plan without --keep-machines-of")
     mesh = {"name": args.name, "cols": args.cols, "rows": args.rows, "cell": args.cell, "originChunkX": args.origin_chunk_x,
             "originChunkZ": args.origin_chunk_z, "margin": args.margin, "local": hosts is None, "servers": servers}
     (run / "mesh.json").write_text(json.dumps(mesh, indent=1))
@@ -264,12 +309,76 @@ def cmd_plan(args):
     x0, z0, x1, z1 = bounds(mesh)
     print(f"{args.name}: {args.cols}x{args.rows} servers of {args.cell} chunks ({args.cell * 16} blocks), blocks x {x0}..{x1}, z {z0}..{z1}, "
           f"and a default; {'local' if hosts is None else 'on ' + args.hosts}")
+    print("plan: " + "; ".join(f"{place}: {', '.join(ids)}" for place, ids in places(mesh).items()) + " (`layout` prints every server's lines and neighbours)")
 
 
 def bounds(mesh):
     x0 = mesh["originChunkX"] * 16
     z0 = mesh["originChunkZ"] * 16
     return x0, z0, x0 + mesh["cols"] * mesh["cell"] * 16 - 1, z0 + mesh["rows"] * mesh["cell"] * 16 - 1
+
+
+# A server's four lines, by the side its neighbour is on: (side, columns east, rows south). North is the lower z.
+SIDES = (("west", -1, 0), ("east", 1, 0), ("north", 0, -1), ("south", 0, 1))
+# What a server is called by the lines it has: one on every side, on three, on two that meet, and on a grid one
+# cell wide two that face each other, one, or none.
+PLACES = ("centre", "edge", "corner", "strip", "end", "alone")
+
+
+def neighbours(mesh):
+    """{id: ...} for every grid server: the server across each of its four lines (None where the grid ends and the
+    default server's ground begins), the servers it meets at a corner only, how many lines it has, and its place:
+    centre (a neighbour on every side), edge (on three), corner (on two that meet). The middle cell of a 3 x 3 is
+    the first server with four line neighbours and four corners; on a 2 x 2 every server is a corner."""
+    by = {(s["col"], s["row"]): s["id"] for s in grid_servers(mesh) if "col" in s and "row" in s}
+    out = {}
+    for (col, row), sid in by.items():
+        sides = {side: by.get((col + dc, row + dr)) for side, dc, dr in SIDES}
+        corners = [by[(col + dc, row + dr)] for dr in (-1, 1) for dc in (-1, 1) if (col + dc, row + dr) in by]
+        lines = sum(1 for other in sides.values() if other)
+        across = bool(sides["west"] and sides["east"]) + bool(sides["north"] and sides["south"])
+        place = {4: "centre", 3: "edge", 1: "end", 0: "alone"}.get(lines) or ("strip" if across else "corner")
+        out[sid] = dict(sides, corners=corners, lines=lines, place=place)
+    return out
+
+
+def places(mesh):
+    """{place: [ids]} of the grid's servers, in PLACES' order: the centre apart from the edges and the corners."""
+    near = neighbours(mesh)
+    return {place: [sid for sid, one in near.items() if one["place"] == place] for place in PLACES if any(one["place"] == place for one in near.values())}
+
+
+def cmd_layout(args):
+    """The plan as a table: every server's cell, its blocks, where it runs and its ports, the server across each of
+    its lines and at each corner; then the lines themselves. --json prints the same as one object."""
+    mesh = load(args.run)
+    near = neighbours(mesh)
+    x0, z0, x1, z1 = bounds(mesh)
+    rows = []
+    for server in mesh["servers"]:
+        if server.get("default"):
+            rows.append({"id": server["id"], "place": "default", "vm": server.get("vm", "local"), "host": server["host"], "port": server["port"], "link": server["link"]})
+            continue
+        one = near[server["id"]]
+        rows.append({"id": server["id"], "col": server["col"], "row": server["row"], "place": one["place"], "lines": one["lines"],
+                     "x": [server["minChunkX"] * 16, server["maxChunkX"] * 16 + 15], "z": [server["minChunkZ"] * 16, server["maxChunkZ"] * 16 + 15],
+                     "vm": server.get("vm", "local"), "host": server["host"], "port": server["port"], "link": server["link"],
+                     **{side: one[side] for side, _, _ in SIDES}, "corners": one["corners"]})
+    lines = {"x": [x0 + col * mesh["cell"] * 16 for col in range(1, mesh["cols"])], "z": [z0 + row * mesh["cell"] * 16 for row in range(1, mesh["rows"])]}
+    if args.json:
+        print(json.dumps({"name": mesh["name"], "cols": mesh["cols"], "rows": mesh["rows"], "cellBlocks": mesh["cell"] * 16, "x": [x0, x1], "z": [z0, z1],
+                          "lines": lines, "places": places(mesh), "servers": rows}))
+        return
+    print(f"{mesh['name']}: {mesh['cols']} x {mesh['rows']} servers of {mesh['cell'] * 16} blocks, x {x0}..{x1}, z {z0}..{z1}; lines at x "
+          f"{', '.join(str(v) for v in lines['x']) or 'none'} and z {', '.join(str(v) for v in lines['z']) or 'none'}")
+    print(f"{'id':8} {'place':7} {'x':>15} {'z':>15} {'machine':16} {'game':>21} {'link':>6}  {'west':6} {'east':6} {'north':6} {'south':6} corners")
+    for row in rows:
+        if row["place"] == "default":
+            print(f"{row['id']:8} {'default':7} {'the ground around':>31} {row['vm']:16} {row['host'] + ':' + str(row['port']):>21} {row['link']:>6}  (every edge of the grid)")
+            continue
+        print(f"{row['id']:8} {row['place']:7} {str(row['x'][0]) + '..' + str(row['x'][1]):>15} {str(row['z'][0]) + '..' + str(row['z'][1]):>15} {row['vm']:16} "
+              f"{row['host'] + ':' + str(row['port']):>21} {row['link']:>6}  " + " ".join(f"{row[side] or '-':6}" for side, _, _ in SIDES) + " " + (",".join(row["corners"]) or "-"))
+    print("-- " + "; ".join(f"{place}: {', '.join(ids)}" for place, ids in places(mesh).items()))
 
 
 # ----- payload -----
@@ -306,12 +415,14 @@ def jar_support(jar):
     """What a server jar knows of the switches this writes, read from its classes' names for things: whether its
     config has cluster.fleetSession, whether its in-memory CK (a class named Fake...) speaks of a fleet at all, and
     the fields of loadAccounts. A reading of names, not a proof: --force-session-mode overrules it."""
-    out = {"fleetSession": False, "fakeFleetSession": False, "loadAccountsClass": None}
+    out = {"fleetSession": False, "fakeFleetSession": False, "locatorBar": False, "loadAccountsClass": None}
     try:
         for name, data in jar_classes(jar):
             base = name.rsplit("/", 1)[-1]
             if base.startswith("ServerConfig") and b"fleetSession" in data:
                 out["fleetSession"] = True
+            if base.startswith("ServerConfig") and b"locatorBar" in data:
+                out["locatorBar"] = True
             if base.startswith("Fake") and b"fleet" in data.lower():
                 out["fakeFleetSession"] = True
             if base == "ServerConfig$LoadAccounts.class":
@@ -362,7 +473,9 @@ def tooling_commit():
 def session_mode(args):
     if args.session_everywhere and args.session_mode not in (None, "everywhere"):
         sys.exit(f"--session-everywhere is --session-mode everywhere; --session-mode {args.session_mode} was asked too")
-    return args.session_mode or ("everywhere" if args.session_everywhere else "home")
+    # Fleet sessions are what a mesh runs on (cks-minecraft-mod PR 42, on its dev since 2026-11-30); home and everywhere
+    # are asked for by name, as the controls they now are.
+    return args.session_mode or ("everywhere" if args.session_everywhere else "fleet")
 
 
 def cmd_payload(args):
@@ -376,10 +489,10 @@ def cmd_payload(args):
         # that says "fleet" and measured something else.
         if not support["fleetSession"]:
             sys.exit(f"{args.mod_jar} has no cluster.fleetSession in its config: it would run as --session-mode everywhere. "
-                     "Build the mod with fleet sessions, or pass --force-session-mode")
+                     "Build the mod with fleet sessions, ask for --session-mode home or everywhere, or pass --force-session-mode")
         if args.fake and not support["fakeFleetSession"]:
             sys.exit(f"{args.mod_jar}'s in-memory CK does not look like it has fleet sessions (no Fake... class names one): "
-                     "--session-mode fleet with --fake is refused. Pass --force-session-mode if this jar does support it")
+                     "--session-mode fleet with --fake is refused. Ask for --session-mode home, or pass --force-session-mode if this jar does support it")
     if support.get("loadAccountsClass"):
         # A field of the class is a name in its bytes: a key this writes that is not there is one the servers ignore.
         unknown = sorted(key for key in accounts if key.encode() not in support["loadAccountsClass"])
@@ -410,6 +523,14 @@ def cmd_payload(args):
         # As before fleet sessions: a jar without the switch is given a file without it.
         del sessions["fleetSession"]
     cluster.update(sessions)
+    # The locator bar (the game's bar of where other players are): CK's own mesh runs with it off (2026-11-30); the
+    # mod's switch has no default, so the recipe says it. `rule` writes nothing and the world's own game rule stands.
+    # A jar without the switch is given a file without it, and that is said.
+    if args.locator_bar != "rule":
+        if support["locatorBar"] or support.get("unread"):
+            cluster["locatorBar"] = args.locator_bar
+        else:
+            print(f"payload: this jar has no cluster.locatorBar: --locator-bar {args.locator_bar} is left out and the world's own game rule decides", file=sys.stderr)
     if args.cluster_json:
         # Laid over the cluster's switches last, as --load-accounts-json is over loadAccounts: a run that turns one
         # feature off to see what it costs (redstone, blockMirror, presenceBlocks). run.json keeps what was written.
@@ -458,7 +579,7 @@ def cmd_payload(args):
     record = {"label": args.label or "", "at": utc(), "sessionMode": mode, "fake": bool(args.fake),
               "modJar": {"file": Path(args.mod_jar).name, "sha256": sha256_file(args.mod_jar), "bytes": Path(args.mod_jar).stat().st_size,
                          "fleetSession": support["fleetSession"], "fakeFleetSession": support["fakeFleetSession"],
-                         "forced": bool(args.force_session_mode)},
+                         "locatorBar": support["locatorBar"], "forced": bool(args.force_session_mode)},
               "cluster": cluster, "loadAccounts": accounts, "viewDistanceBlocks": args.ck_view,
               "mesh": {"name": mesh["name"], "cols": mesh["cols"], "rows": mesh["rows"], "cell": mesh["cell"], "servers": len(mesh["servers"]),
                        "local": bool(mesh.get("local"))},
@@ -470,6 +591,7 @@ def cmd_payload(args):
         file.write(json.dumps(record) + "\n")
     subprocess.run(["tar", "-cf", str(run / "payload.tar"), "-C", str(payload), "."], check=True)
     print(f"payload: {len(names)} whitelisted, {len(ops)} operators, {'in-memory CK' if args.fake else 'live CK'}; sessions: {mode}; "
+          f"locator bar {cluster.get('locatorBar', 'as the world has it')}; "
           f"load accounts {'on the ground' if accounts.get('ground') else 'flying at y ' + str(accounts.get('flyAtY', 0))}"
           f"{', can be hurt' if accounts.get('invulnerable') is False else ''}{', with a kit' if accounts.get('kit') else ''}; "
           f"jar sha256 {record['modJar']['sha256'][:12]}{'; label ' + args.label if args.label else ''}; {run / 'payload.tar'}")
@@ -784,12 +906,35 @@ PER_LINE = re.compile(r"^feat\d*$")
 # In the other groups, a key that is a reading rather than a count: a percentile, a most, a mean.
 READING = re.compile(r"(P\d+|Max|Avg|Mean)$")
 # In the other groups, counts that are "now", not "since the start": added up over servers, never subtracted over time.
-NOW = {"fleet": {"carried"}}
+# The fleet session's: the players it carries, the players here whose session is this server's to hold, those of them
+# not carried just now, those of the uncarried CK let go for idleness, and whether the session is up. (`left` beside
+# them counts carries let go because a player left the game, since the server started.)
+NOW = {"fleet": {"carried", "here", "uncarried", "idle", "up"}}
 # A server whose log has had no meter line for this long is not reporting.
 SILENT_AFTER = 45.0
 # A meter line is written every so many ticks, however long they took: ten seconds on a server that keeps up, longer
 # on one that is behind. A time added up over lines is divided by this for the time a tick.
 METER_TICKS = 200
+# A meter line under this pace is one to explain (the ladder's line: 19.5 ticks a second).
+SLOW_TPS = 19.5
+# A single piece of work on the server thread this long is a tick's whole time gone: named as what made a line slow.
+SLOW_PIECE_US = 50_000
+# The mod's line as a server starts, with cluster.autosaveApart: the second of every five minutes it saves the world in.
+SAVE_SLOT = re.compile(r"saves the world (\d+) s into every (\d+) s")
+# A read of the app's stored edits that brought news (cks-minecraft-mod PR 51), and the line before it (one a cell).
+EDIT_READ = re.compile(r"Loaded (\d+) block edits in area a(-?\d+),(-?\d+) \((whole|since the last read)\): (\d+) new to this server, (\d+) put in, "
+                       r"(\d+) waiting for their chunks, (\d+) sent to the servers that run them")
+EDIT_READ_OLD = re.compile(r"Loaded (\d+) block edits around cell (\S+)")
+# The seam's own line for one neighbour, written every ten seconds or so: whether this server's ticks wait for that
+# neighbour now (held=1: the two are in step; 0: it was let go), the ticks it must keep up for to be taken back
+# (need), and the slips counted since the server started.
+# Jars from 2026-12-01 end the line with stepTicks=, freeTicks= and letGos=, totals since the server started: the ticks
+# with something timed crossing that neighbour's line that waited for it, and those that did not.
+SEAM_PEER = re.compile(r"redstone seam: (\S+) tick=\d+ .*?\bslips=(\d+) .*?\bheld=(\d+) kept=\d+ need=(\d+)(?:[^\n]*?\bstepTicks=(\d+) freeTicks=(\d+) letGos=(\d+))?")
+# A server that ended by itself, and one that finished starting.
+CRASHED = re.compile(r"Exception in server tick loop|This crash report has been saved to|A single server tick took|Encountered an unexpected exception")
+STOPPING = re.compile(r"\]: Stopping server")
+STARTED = re.compile(r"\]: Done \(\d")
 
 
 def kind(group, key):
@@ -837,9 +982,114 @@ def parse_meter(line):
     if not match:
         return None
     text = {name: body for name, body in GROUP.findall(match.group(8))}
+    # The time of day the server wrote it at, when the line still has its head: [HH:MM:SS].
+    at = re.match(r"\s*\[(\d\d):(\d\d):(\d\d)\]", line)
     return {"tps": float(match.group(1)), "avg": float(match.group(2)), "p95": float(match.group(3)), "max": float(match.group(4)),
             "players": int(match.group(5)), "links": int(match.group(6)), "heap": int(match.group(7)), "text": text,
-            "groups": {name: numbers(body) for name, body in text.items()}}
+            "groups": {name: numbers(body) for name, body in text.items()},
+            "at": f"{at.group(1)}:{at.group(2)}:{at.group(3)}" if at else None}
+
+
+def save_slot(text):
+    """(second, of every so many) a server says it saves the world in, from the last such line of a piece of log; None
+    when it has none (a jar without cluster.autosaveApart, or the switch off: the game's own count of ticks then)."""
+    found = SAVE_SLOT.findall(text or "")
+    return (int(found[-1][0]), int(found[-1][1])) if found else None
+
+
+def saved_in(line, slot):
+    """Whether the ten seconds a meter line covers hold the second a server saves in: the line's own time back to
+    200 ticks before it, at the pace it reports."""
+    if not slot or not line.get("at") or not slot[1]:
+        return False
+    hours, minutes, seconds = (int(v) for v in line["at"].split(":"))
+    end = hours * 3600 + minutes * 60 + seconds
+    span = int(METER_TICKS / max(line["tps"], 1.0)) + 1
+    return any((second - slot[0]) % slot[1] == 0 for second in range(end - span, end + 1))
+
+
+def causes(line, slot=None, near=None):
+    """What a meter line itself says could have made it slow, as [(cause, words)], the cause one of: cache write (the
+    block cache's longest hand-over on the server thread, feat7 cacheOnMaxUs), edit read (stored edits put in,
+    feat7 editApplyMaxUs, or a whole read in the line), kept write (feat5 keptWriteMaxUs), save (this server's save
+    slot falls in the line), neighbour's save (a neighbour's does: `near` is {id: slot}), let-go (the seam let a
+    neighbour go, feat6 seamLetGos), seam wait (one wait at the seam of a tick's length or more, feat2
+    seamWaitMaxUs). Empty when the line names none of them."""
+    groups = line.get("groups") or {}
+
+    def of(group, key):
+        return (groups.get(group) or {}).get(key, 0)
+
+    out = []
+    if of("feat7", "cacheOnMaxUs") >= SLOW_PIECE_US:
+        out.append(("cache write", f"cache write {show(round(of('feat7', 'cacheOnMaxUs') / 1000, 1))} ms"))
+    if of("feat7", "editApplyMaxUs") >= SLOW_PIECE_US:
+        out.append(("edit read", f"edit read {show(round(of('feat7', 'editApplyMaxUs') / 1000, 1))} ms"))
+    elif of("feat7", "editWhole"):
+        out.append(("edit read", f"whole edit read ({show(of('feat7', 'editRows'))} rows, {show(of('feat7', 'editSet'))} set)"))
+    if of("feat5", "keptWriteMaxUs") >= SLOW_PIECE_US:
+        out.append(("kept write", f"kept write {show(round(of('feat5', 'keptWriteMaxUs') / 1000, 1))} ms"))
+    if saved_in(line, slot):
+        out.append(("save", "own save"))
+    saving = sorted(sid for sid, other in (near or {}).items() if saved_in(line, other))
+    if saving:
+        out.append(("neighbour's save", f"{', '.join(saving)} save{'s' if len(saving) == 1 else ''}"))
+    if of("feat6", "seamLetGos"):
+        out.append(("let-go", f"{show(of('feat6', 'seamLetGos'))} let-go(s)"))
+    if of("feat2", "seamWaitMaxUs") >= SLOW_PIECE_US:
+        out.append(("seam wait", f"seam wait {show(round(of('feat2', 'seamWaitMaxUs') / 1000, 1))} ms"))
+    return out
+
+
+def slow_lines(lines, slot=None, near=None, under=SLOW_TPS):
+    """The meter lines under the pace, each with what it can be put down to: [{at, tps, p95, max, causes, why}].
+    A line that names nothing is `unattributed`, with its longest tick."""
+    out = []
+    for line in lines:
+        if line["tps"] >= under:
+            continue
+        found = causes(line, slot, near)
+        out.append({"at": line.get("at"), "tps": line["tps"], "p95": line["p95"], "max": line["max"],
+                    "causes": [cause for cause, _ in found] or ["unattributed"],
+                    "why": "; ".join(words for _, words in found) or f"unattributed (longest tick {show(line['max'])} ms)"})
+    return out
+
+
+def seam_peers(text):
+    """{neighbour: {lines, held, needMost, slips}} from the seam's per-neighbour lines of a piece of log: how many
+    there were, in how many this server's ticks waited for that neighbour (the pair in step), the most ticks it
+    was asked to keep up for, and the slips counted since the server started as the last line has them. A jar that
+    writes them adds stepTicks, freeTicks and letGos, since the server started, as the first and the last line of
+    the piece have them (stepFirst, stepLast and so on): the share of the ticks in step is what was added between."""
+    out = {}
+    for peer, slips, held, need, step, free, let_gos in SEAM_PEER.findall(text or ""):
+        into = out.setdefault(peer, {"lines": 0, "held": 0, "needMost": 0, "slips": 0})
+        into["lines"] += 1
+        into["held"] += int(held)
+        into["needMost"] = max(into["needMost"], int(need))
+        into["slips"] = int(slips)
+        if step:
+            for key, value in (("step", step), ("free", free), ("letGos", let_gos)):
+                into.setdefault(key + "First", int(value))
+                into[key + "Last"] = int(value)
+    return out
+
+
+def edit_reads(text):
+    """The reads of stored edits a piece of log names: how many, how many of them whole, and the rows, the news, what
+    was put in, what waits for its chunks and what went to the servers that run it, added up. The line of jars before
+    PR 51 (one a cell) counts as a read with its rows. None when the piece has none."""
+    new = EDIT_READ.findall(text or "")
+    old = EDIT_READ_OLD.findall(text or "")
+    if not new and not old:
+        return None
+    out = {"reads": len(new) + len(old), "whole": sum(1 for row in new if row[3] == "whole"), "rows": sum(int(row[0]) for row in new) + sum(int(row[0]) for row in old)}
+    if new:
+        out.update(new=sum(int(row[4]) for row in new), putIn=sum(int(row[5]) for row in new), waiting=sum(int(row[6]) for row in new),
+                   sent=sum(int(row[7]) for row in new))
+    if old:
+        out["oldLines"] = len(old)
+    return out
 
 
 def meter_lines(text):
@@ -880,13 +1130,30 @@ def fold(lines):
     return out
 
 
-def server_row(server, text, lines=None, meter=None):
+def server_row(server, text, lines=None, meter=None, context=None):
     """What `watch` knows of one server from a piece of its log: the last meter line's numbers (the columns), and
     `interval`, what the meter lines of that piece say together. `lines` are the meter lines that count toward the
-    interval when they are not all of the text's; `meter` stands in when the text has no meter line."""
+    interval when they are not all of the text's; `meter` stands in when the text has no meter line. `context` is
+    what the mesh knows of the server beside its log: its place in the grid, its save slot and its neighbours'."""
     found = meter_lines(text)
     lines = found if lines is None else lines
     meter = (found[-1] if found else meter) or {}
+    context = context or {}
+    interval = fold(lines)
+    slow = slow_lines(lines, context.get("slot"), context.get("near"))
+    if slow:
+        interval["slow"] = slow
+    # Of the log itself, when it is this reading's own piece and not the end of a log read for the first time.
+    if context.get("counted", True):
+        reads = edit_reads(text)
+        if reads:
+            interval["editReads"] = reads
+        ended = {"crashed": len(CRASHED.findall(text)), "stopping": len(STOPPING.findall(text)), "started": len(STARTED.findall(text))}
+        if any(ended.values()):
+            interval["ended"] = ended
+        peers = seam_peers(text)
+        if peers:
+            interval["seam"] = peers
     load_avg = re.search(r"LOAD (\S+)", text)
     seam = [float(v) for v in re.findall(r"redstone seam: \S+ tick=.* tps=(\S+)", text)[-8:]]
     groups = meter.get("text", {})
@@ -894,7 +1161,7 @@ def server_row(server, text, lines=None, meter=None):
             "players": meter.get("players"), "links": meter.get("links"), "heap": meter.get("heap"), "parts": groups.get("parts", ""),
             "sent": groups.get("sent", ""), "link": groups.get("link", ""), "load": load_avg.group(1) if load_avg else "",
             "behind": len(re.findall(r"Can't keep up", text)), "seamTps": min(seam) if seam else None, "signin": groups.get("signin", ""),
-            "groups": meter.get("groups", {}), "interval": fold(lines)}
+            "groups": meter.get("groups", {}), "interval": interval, "place": "default" if server.get("default") else context.get("place")}
 
 
 class Sampler:
@@ -906,6 +1173,10 @@ class Sampler:
     def __init__(self, run, mesh):
         self.run, self.mesh = Path(run), mesh
         self.at, self.known, self.heard = {}, {}, {}
+        # The second each server saves the world in (it says so once, as it starts), and who is beside whom: what a
+        # slow meter line is put down to besides its own numbers.
+        self.slots = {}
+        self.near = neighbours(mesh)
 
     def piece(self, server):
         """(the log's text since the last reading, whether this is the first reading of it)"""
@@ -921,12 +1192,22 @@ class Sampler:
                     file.seek(start)
                     text = file.read(size - start).decode(errors="replace")
             self.at[server["id"]] = size
+            if first and path.exists():
+                # Said once, as the server started: looked for in the whole log, the first time it is read.
+                slot = None
+                with open(path, "rb") as file:
+                    for raw in file:
+                        if b"saves the world" in raw:
+                            slot = save_slot(raw.decode(errors="replace")) or slot
+                self.slots[server["id"]] = slot
             return text, first
         log = f"{REMOTE_DIR}/server.log"
         # The size first, then exactly the bytes up to it: what is written meanwhile belongs to the next reading.
         script = (f"s=$(stat -c %s {log} 2>/dev/null || echo 0); a={-1 if before is None else before}; first=0; "
                   f"if [ \"$a\" -lt 0 ] || [ \"$a\" -gt \"$s\" ]; then first=1; a=$((s - 60000)); if [ \"$a\" -lt 0 ]; then a=0; fi; fi; "
                   f"echo \"AT $s $first\"; tail -c +$((a + 1)) {log} 2>/dev/null | head -c $((s - a)) | tail -c 2000000; echo; "
+                  # Said once, as the server started: looked for in the whole log, the first time it is read.
+                  f"if [ $first = 1 ]; then echo \"SLOT $(grep -a 'saves the world' {log} 2>/dev/null | tail -1)\"; fi; "
                   f"echo LOAD $(cut -d' ' -f1 /proc/loadavg)")
         text = ssh(server, script, timeout=40)
         head, _, rest = text.partition("\n")
@@ -934,6 +1215,10 @@ class Sampler:
         if not found:
             return text, before is None
         self.at[server["id"]] = int(found.group(1))
+        if found.group(2) == "1":
+            said = re.search(r"^SLOT (.*)$", rest, re.M)
+            self.slots[server["id"]] = save_slot(said.group(1)) if said else None
+            rest = re.sub(r"^SLOT .*\n?", "", rest, flags=re.M)
         return rest, found.group(2) == "1"
 
     def rows(self):
@@ -943,12 +1228,21 @@ class Sampler:
         rows = []
         for server in servers:
             text, first = pieces.get(server["id"], ("", True))
+            if not first and save_slot(text):
+                # A server that started again while it was watched says its slot again.
+                self.slots[server["id"]] = save_slot(text)
+        for server in servers:
+            text, first = pieces.get(server["id"], ("", True))
             lines = meter_lines(text)
             if lines:
                 self.known[server["id"]], self.heard[server["id"]] = lines[-1], now
             # Between two meter lines a server has nothing new to say: its last line stands, for a while.
             standing = self.known.get(server["id"]) if now - self.heard.get(server["id"], 0) <= SILENT_AFTER else None
-            rows.append(server_row(server, text, lines[-1:] if first else lines, None if server["id"] not in pieces else standing))
+            beside = self.near.get(server["id"]) or {}
+            around = [beside.get(side) for side, _, _ in SIDES] + list(beside.get("corners", []))
+            context = {"place": beside.get("place"), "slot": self.slots.get(server["id"]), "counted": not first,
+                       "near": {sid: self.slots[sid] for sid in around if sid and self.slots.get(sid)}}
+            rows.append(server_row(server, text, lines[-1:] if first else lines, None if server["id"] not in pieces else standing, context))
         return rows
 
     def sample(self, with_bots=False):
@@ -1033,6 +1327,30 @@ def summarize(rows):
             out[name] = group_totals(live, name)
     if features:
         out["feat"] = features
+    # The centre apart from the edges and the corners: a server with four lines against those with three and two.
+    by_place = {}
+    for place in PLACES:
+        some = [r for r in live if r.get("place") == place]
+        if some:
+            low = min(some, key=lambda r: r["tps"])
+            long_ = max(some, key=lambda r: r["p95"])
+            by_place[place] = {"servers": [r["id"] for r in some], "players": sum(r["players"] for r in some), "tpsMin": low["tps"], "tpsMinServer": low["id"],
+                               "avgMean": round(sum(r["avg"] for r in some) / len(some), 2), "p95Worst": long_["p95"], "p95WorstServer": long_["id"]}
+            busy = [r["interval"]["busy"] for r in some if "busy" in (r.get("interval") or {})]
+            if len(busy) == len(some):
+                by_place[place]["busyMean"] = round(sum(busy) / len(busy), 2)
+    if by_place:
+        out["places"] = by_place
+    # What the lines since the reading before were slow for, where a line or the log says.
+    slow = [dict(line, server=r["id"]) for r in live for line in (r.get("interval") or {}).get("slow", [])]
+    if slow:
+        out["slow"] = slow
+    reads = [r["interval"]["editReads"] for r in live if (r.get("interval") or {}).get("editReads")]
+    if reads:
+        out["editReads"] = {key: sum(one.get(key, 0) for one in reads) for key in sorted({key for one in reads for key in one})}
+    ended = {r["id"]: r["interval"]["ended"] for r in rows if (r.get("interval") or {}).get("ended")}
+    if ended:
+        out["ended"] = ended
     return out
 
 
@@ -1117,9 +1435,24 @@ def print_watch(one, args):
             print("-- fleet sessions since the servers started: " + totals_line(summary["fleet"]))
         if summary.get("feat"):
             print(f"-- features, in the last {summary.get('meterLines', 1)} meter line(s) a server, sum(server with the most): " + (features_line(summary["feat"]) or "all 0"))
-        for name in sorted(set(summary) - {"fleet", "feat"}):
+        for name in sorted(set(summary) - {"fleet", "feat", "places", "editReads", "ended"}):
             if isinstance(summary[name], dict):
                 print(f"-- {name}[...] since the servers started: " + totals_line(summary[name]))
+        if len(summary.get("places", {})) > 1:
+            print("-- by place: " + " | ".join(
+                f"{place} ({', '.join(one['servers']) if len(one['servers']) == 1 else len(one['servers'])}): tps min {one['tpsMin']:.1f}"
+                f"{' (' + one['tpsMinServer'] + ')' if len(one['servers']) > 1 else ''}, tick mean {one['avgMean']:.1f}"
+                + (f", busy {one['busyMean']:.1f}" if "busyMean" in one else "") + f", p95 worst {one['p95Worst']:.1f}, players {one['players']}"
+                for place, one in summary["places"].items()))
+        for line in summary.get("slow", [])[:12]:
+            print(f"-- under {SLOW_TPS:g}: {line['server']} {line['at'] or ''} {line['tps']:.1f} tps, p95 {line['p95']:.1f}, longest {line['max']:.1f} ms: {line['why']}")
+        if summary.get("editReads"):
+            reads = summary["editReads"]
+            print(f"-- stored-edit reads the logs name since the reading before: {reads['reads']} ({reads['whole']} whole), {show(reads['rows'], True)} rows"
+                  + (f", {show(reads['new'], True)} new, {show(reads['putIn'], True)} put in, {show(reads['waiting'], True)} waiting, {show(reads['sent'], True)} sent on" if "new" in reads else ""))
+        for sid, ended in (summary.get("ended") or {}).items():
+            print(f"-- {sid}: " + ", ".join(f"{words} {count}" for words, count in (("crash lines", ended["crashed"]), ("`Stopping server`", ended["stopping"]),
+                                                                              ("started (`Done`)", ended["started"])) if count))
     if one["bots"] is not None:
         print("-- bots: " + " ".join(f"{k}={show(v)}" for k, v in one["bots"].items()))
 
@@ -1390,6 +1723,41 @@ def stage_points(lines, patterns):
     return {role: spots for role, spots in out.items() if spots}
 
 
+def box_steps(box, side, block):
+    """The steps that close one side's half of a stage's room in a box of `block` (glass): the wall along each of its
+    two long sides, the wall at its far end and a roof three blocks over the floor it is built on, each on the room's
+    own outermost blocks, so the chunks are the stage's and every block is this side's server's; then the air inside
+    once more, for whatever ran in before the walls stood. Written for the reference line, like the stage's own
+    steps, and moved and turned with them. Nothing a bot pours outside flows in, and no bot walks in."""
+    x1, y1, z1, x2, y2, z2 = box
+    (x1, x2), (y1, y2), (z1, z2) = sorted((x1, x2)), sorted((y1, y2)), sorted((z1, z2))
+    import scenario
+    level, line = (y1 + y2) // 2, scenario.REFERENCE_LINE_X
+    top = level + 3
+    near, far, end = (x1, line - 1, x1) if side == "west" else (line, x2, x2)
+    inside = (near + 1, far) if side == "west" else (near, far - 1)
+    return [f"console fill {near} {level} {z1} {far} {top} {z1} {block}",
+            f"console fill {near} {level} {z2} {far} {top} {z2} {block}",
+            f"console fill {end} {level} {z1} {end} {top} {z2} {block}",
+            f"console fill {near} {top} {z1} {far} {top} {z2} {block}",
+            f"console fill {inside[0]} {level} {z1 + 1} {inside[1]} {top - 1} {z2 - 1} minecraft:air"]
+
+
+def boxed(lines, box, side, block):
+    """A side's steps with its half of the box built once the floor is laid and the room cleared, before anything
+    of the stage itself is set."""
+    at = 0
+    for at, line in enumerate(lines):
+        words = line.split()
+        ground = (words[:2] == ["console", "fill"] and len(words) > 8 and FLOOR.search(words[8].split("[")[0])) or words[:2] == ["console", "forceload"] \
+            or words[0] == "?seam"
+        if not ground:
+            break
+    else:
+        at = len(lines)
+    return lines[:at] + box_steps(box, side, block) + lines[at:]
+
+
 def removal_steps(lines):
     """Steps that take back what a stage's steps built, where the step language can say it: every block set or filled
     that is not floor is set to air, last built first, with the stage's chunks loaded meanwhile. What cannot be taken
@@ -1435,18 +1803,46 @@ def cmd_stage(args):
         if not path.exists():
             sys.exit(f"stage: no {path}")
     by_id = {s["id"]: s for s in mesh["servers"]}
+    record_path = run / "stages" / f"{args.stage}.json"
+    record = read_json(record_path, {"stage": args.stage, "pairs": []})
+    # A pair is its two servers and whether the stage is turned: laid across a line that runs east-west, between a
+    # server and the one south of it, with the first of the two (the stage's west side) to the north.
     if args.west or args.east:
         if not (args.west and args.east) or args.west not in by_id or args.east not in by_id:
             sys.exit("stage: --west and --east name the two servers of one pair, by id")
-        pairs = [(by_id[args.west], by_id[args.east])]
+        pairs = [(by_id[args.west], by_id[args.east], False)]
+    elif args.north or args.south:
+        if not (args.north and args.south) or args.north not in by_id or args.south not in by_id:
+            sys.exit("stage: --north and --south name the two servers of one pair, by id")
+        pairs = [(by_id[args.north], by_id[args.south], True)]
+    elif args.around:
+        # Every line of one server: the centre of a 3 x 3 has four.
+        pairs = []
+        for centre in args.around.split(","):
+            beside = neighbours(mesh).get(centre)
+            if beside is None:
+                sys.exit(f"stage: --around names servers of the grid, by id; {centre} is not one")
+            pairs += [pair for pair in ((beside["west"], centre, False), (centre, beside["east"], False), (beside["north"], centre, True),
+                                        (centre, beside["south"], True)) if pair[0] and pair[1] and pair not in pairs]
+        pairs = [(by_id[first], by_id[second], turned) for first, second, turned in pairs]
     elif args.pairs:
-        pairs = spread_pairs(mesh, args.pairs)
+        pairs = [(west, east, False) for west, east in spread_pairs(mesh, args.pairs)]
         if len(pairs) < args.pairs:
             print(f"stage: this grid has {len(pairs)} pair(s) with a north-south line", file=sys.stderr)
+    elif args.check and record["pairs"]:
+        # Every pair the stage is laid on, as the record has them.
+        pairs = [(by_id[entry["west"]], by_id[entry["east"]], bool(entry.get("turned"))) for entry in record["pairs"] if entry["west"] in by_id and entry["east"] in by_id]
     else:
-        sys.exit("stage: name a pair (--west, --east) or how many (--pairs)")
+        sys.exit("stage: name a pair (--west and --east, or --north and --south), a server whose every line gets it (--around) or how many pairs (--pairs)"
+                 + ("; --check alone checks every pair the stage is laid on, and it is laid on none" if args.check else ""))
     token = time.strftime("s%H%M%S")
     raw = {side: [line for line in scenario.steps_of(files[side], token) if line.split()[0] != "note"] for side in files}
+    if args.box:
+        # A closed box around the stage (the bots' water and lava ran over open rings on 2026-12-01): each side builds its own half.
+        room = stage_header(files["west"])["box"] or stage_box(raw["west"] + raw["east"])
+        if room is None:
+            sys.exit(f"stage: --box needs the room {args.stage} takes, and its steps name no place")
+        raw = {side: boxed(lines, room, side, args.box if ":" in args.box else "minecraft:" + args.box) for side, lines in raw.items()}
     # The stage's own way down: <name>.remove.west and .east, as the mod names them.
     removal = {side: next((path for path in (stages / f"{args.stage}.remove.{side}", stages / f"{args.stage}.{side}-remove") if path.exists()), None)
                for side in files}
@@ -1460,20 +1856,20 @@ def cmd_stage(args):
         role, _, pattern = item.partition("=")
         patterns[role] = pattern
     reach = scenario.Reach(run, mesh)
-    record_path = run / "stages" / f"{args.stage}.json"
-    record = read_json(record_path, {"stage": args.stage, "pairs": []})
     others = [entry for path in sorted((run / "stages").glob("*.json")) if path != record_path for entry in read_json(path, {}).get("pairs", [])]
-    done, word = [], "unstaged" if args.remove else "staged"
+    done, word = [], "checked" if args.check else "unstaged" if args.remove else "staged"
 
-    def place(west, z0, z1):
-        """How far the stage's z moves on this pair: where it already is, else the free place nearest the middle of
-        the pair's row, in whole chunks, clear of the row's own lines and of the other stages laid on the pair."""
+    def place(west, east, z0, z1, turned=False):
+        """How far the stage moves along the pair's line (its z; on a turned pair, what becomes its x): where it
+        already is, else the free place nearest the middle of the pair's row (a turned pair's column), in whole
+        chunks, clear of the row's own lines and of the other stages laid on the pair."""
         if args.shift_z is not None or extent is None:
             return args.shift_z or 0
         for entry in record["pairs"]:
-            if entry["west"] == west["id"]:
+            if entry["west"] == west["id"] and entry["east"] == east["id"]:
                 return entry["dz"]
-        taken = [entry["z"] for entry in others if entry["west"] == west["id"] and entry.get("z")]
+        along = "x" if turned else "z"
+        taken = [entry[along] for entry in others if entry["west"] == west["id"] and entry["east"] == east["id"] and entry.get(along)]
         step = -(-int(extent[1] - extent[0] + 1) // 16) * 16
         middle = round(((z0 + z1 + 1) / 2 - (extent[0] + extent[1] + 1) / 2) / 16) * 16
         edge = 16 if z1 - z0 + 1 >= step + 64 else 0
@@ -1482,47 +1878,66 @@ def cmd_stage(args):
             low, high = extent[0] + dz, extent[1] + dz
             if z0 + edge <= low and high <= z1 - edge and not any(low <= other[1] and other[0] <= high for other in taken):
                 return dz
-        sys.exit(f"stage: no room left for {args.stage} in {west['id']}'s row (z {z0} to {z1}): {len(taken)} stage(s) are laid there")
+        sys.exit(f"stage: no room left for {args.stage} in {west['id']}'s {'column (x' if turned else 'row (z'} {z0} to {z1}): {len(taken)} stage(s) are laid there")
 
-    def plan(west, east):
-        if west.get("default") or east.get("default") or west["row"] != east["row"] or east["col"] != west["col"] + 1:
-            sys.exit(f"stage: {west['id']} and {east['id']} are not neighbours with {west['id']} to the west")
-        line_x = (west["maxChunkX"] + 1) * 16
-        dx = line_x - scenario.REFERENCE_LINE_X
-        z0, z1 = west["minChunkZ"] * 16, west["maxChunkZ"] * 16 + 15
-        dz = place(west, z0, z1)
+    def plan(west, east, turned=False):
+        if turned:
+            # `west` is the server north of the line and takes the stage's west side; the line is at a z.
+            if west.get("default") or east.get("default") or west["col"] != east["col"] or east["row"] != west["row"] + 1:
+                sys.exit(f"stage: {west['id']} and {east['id']} are not neighbours with {west['id']} to the north")
+            line_at = (west["maxChunkZ"] + 1) * 16
+            z0, z1 = west["minChunkX"] * 16, west["maxChunkX"] * 16 + 15
+        else:
+            if west.get("default") or east.get("default") or west["row"] != east["row"] or east["col"] != west["col"] + 1:
+                sys.exit(f"stage: {west['id']} and {east['id']} are not neighbours with {west['id']} to the west")
+            line_at = (west["maxChunkX"] + 1) * 16
+            z0, z1 = west["minChunkZ"] * 16, west["maxChunkZ"] * 16 + 15
+        # In the stage's own terms: dx is how far its line is from the reference line, dz how far along the line it sits.
+        dx = line_at - scenario.REFERENCE_LINE_X
+        dz = place(west, east, z0, z1, turned)
         if extent is not None and not (z0 <= extent[0] + dz and extent[1] + dz <= z1):
-            sys.exit(f"stage: {args.stage} spans z {extent[0] + dz:g} to {extent[1] + dz:g} there, and {west['id']}'s row is z {z0} to {z1}")
+            sys.exit(f"stage: {args.stage} spans {'x' if turned else 'z'} {extent[0] + dz:g} to {extent[1] + dz:g} there, and {west['id']}'s "
+                     f"{'column is x' if turned else 'row is z'} {z0} to {z1}")
         unshifted = []
-        steps = {side: [scenario.shift(line, dx, dz, unshifted) for line in raw[side]] for side in raw}
+        steps = {side: [scenario.shift(line, dx, dz, unshifted, turned) for line in raw[side]] for side in raw}
         points = stage_points(steps["west"] + steps["east"], patterns)
         if header["points"]:
             moved = []
             for spot in header["points"]:
                 x, y, z = (int(v) for v in spot.split(","))
-                moved.append(f"{x + dx},{y},{z + dz}")
+                moved.append(f"{z + dz},{y},{x + dx}" if turned else f"{x + dx},{y},{z + dz}")
             points[args.points_role] = moved + [spot for spot in points.get(args.points_role, []) if spot not in moved]
         left = []
-        if args.remove:
+        if args.check:
+            # The stage's own proof that it runs: the states its steps wait for (a lamp lit, then dark; a block
+            # pushed over the line, then pulled back), asked for again, each within --check-seconds.
+            steps = {side: [line for line in lines if line.startswith("?state ")] for side, lines in steps.items()}
+            steps = {side: ([f"waitlimit {int(args.check_seconds)}"] + lines + ["waitlimit 120"] if lines else []) for side, lines in steps.items()}
+        elif args.remove:
             if own_removal:
-                steps = {side: [scenario.shift(line, dx, dz, unshifted) for line in scenario.steps_of(removal[side], token) if line.split()[0] != "note"]
+                steps = {side: [scenario.shift(line, dx, dz, unshifted, turned) for line in scenario.steps_of(removal[side], token) if line.split()[0] != "note"]
                          for side in removal}
             else:
                 for side in steps:
                     steps[side], kept = removal_steps(steps[side])
                     left += kept
         box = header["box"] or stage_box(raw["west"] + raw["east"])
-        guard = [] if box is None else guard_points([box[0] + dx, box[1], box[2] + dz, box[3] + dx, box[4], box[5] + dz])
-        return {"west": west["id"], "east": east["id"], "lineX": line_x, "dx": dx, "dz": dz,
-                "z": None if extent is None else [int(extent[0] + dz), int(extent[1] + dz)], "steps": steps, "points": points,
-                "guard": guard, "unshifted": unshifted, "left": left}
+        if box is not None:
+            box = [box[2] + dz, box[1], box[0] + dx, box[5] + dz, box[4], box[3] + dx] if turned else [box[0] + dx, box[1], box[2] + dz, box[3] + dx, box[4], box[5] + dz]
+        guard = [] if box is None else guard_points(box)
+        span = None if extent is None else [int(extent[0] + dz), int(extent[1] + dz)]
+        return {"west": west["id"], "east": east["id"], "turned": turned, "lineX": None if turned else line_at, "lineZ": line_at if turned else None, "dx": dx, "dz": dz,
+                "z": None if turned else span, "x": span if turned else None, "steps": steps, "points": points,
+                "guard": guard, "unshifted": unshifted, "left": left} | ({"box": args.box, "room": box} if args.box and not (args.check or args.remove) else {})
 
-    plans = [plan(west, east) for west, east in pairs]
+    plans = [plan(west, east, turned) for west, east, turned in pairs]
     for one in plans:
-        print(f"{one['west']}|{one['east']}: line at x {one['lineX']} (moved {one['dx']:+d} x, {one['dz']:+d} z), "
-              f"{len(one['steps']['west'])} + {len(one['steps']['east'])} steps to {'remove' if args.remove else 'lay'} {args.stage}")
+        where = (f"line at z {one['lineZ']}, {one['west']} to the north (turned: moved {one['dx']:+d} across, {one['dz']:+d} along)" if one["turned"]
+                 else f"line at x {one['lineX']} (moved {one['dx']:+d} x, {one['dz']:+d} z)")
+        print(f"{one['west']}|{one['east']}: {where}, "
+              f"{len(one['steps']['west'])} + {len(one['steps']['east'])} steps to {'check' if args.check else 'remove' if args.remove else 'lay'} {args.stage}")
         for line in one["unshifted"][:5]:
-            print(f"  not moved (a place this does not know how to read): {line}")
+            print(f"  not moved{' or not turned' if one['turned'] else ''} (a place or a block state this does not know how to read): {line}")
         for line in one["left"][:5]:
             print(f"  not taken back (the step language has no undo for it): {line}")
         if args.dry_run:
@@ -1542,12 +1957,62 @@ def cmd_stage(args):
             seen = scenario.follow(reach, server, offsets[side], f"note {word} {args.stage} {token}", args.seconds)
             result["laid"] = (result["laid"] is not False) and seen is not None
             text = reach.log_from(server, offsets[side], 8_000_000).decode(errors="replace")
-            result["failed"] += [f"{side}: {line[-200:]}" for line in text.splitlines() if scenario.classify(line)]
+            # A server on several of the pairs (the centre of a 3 x 3 is on four) plays every pair's steps one after
+            # the other, and this pair's piece of its log holds the others' too: a step that failed is this pair's
+            # when the line names one of its own steps, or names no step of any pair.
+            own = [step for step in one["steps"][side] if len(step) > 8]
+            foreign = [step for other in plans if other is not one for part in ("west", "east") if other[part] == server["id"]
+                       for step in other["steps"][part] if len(step) > 8 and step not in own]
+            # A check counts only its own waits: the log may still hold another stage's check, played just before.
+            result["failed"] += [f"{side}: {line[-200:]}" for line in text.splitlines() if scenario.classify(line)
+                                 and (any(step in line for step in own) or not (args.check or any(step in line for step in foreign)))]
         return result
 
-    if not args.dry_run:
+    if args.check:
+        # Nothing is laid and the record stands: each pair's stage is asked whether it still runs.
+        if not any(one["steps"]["west"] or one["steps"]["east"] for one in plans):
+            sys.exit(f"stage: {args.stage} has no `?state` step: nothing says whether it runs")
+        if args.dry_run or args.no_wait:
+            return
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(16, len(plans)))) as pool:
             results = list(pool.map(lay, plans))
+        running = 0
+        for one, result in zip(plans, results):
+            still = [text for text in result["failed"] if "not met after" in text]
+            if result["laid"] and not result["failed"]:
+                running += 1
+                state = "runs"
+            elif still:
+                state = f"STANDS STILL ({still[0][-150:]})"
+            else:
+                state = f"NOT checked: {result['failed'][0] if result['failed'] else 'the servers did not play the steps in ' + str(args.seconds) + ' s'}"
+            print(f"{one['west']}|{one['east']} {args.stage}: {state}")
+        print(f"stage: {args.stage} runs on {running} of {len(plans)} pair(s)")
+        if running < len(plans):
+            sys.exit(1)
+        return
+    if not args.dry_run:
+        # A server on several of the pairs plays their steps one after the other, and a ring's two halves must be built
+        # together (a half built minutes after the other never starts: seen on 2026-12-01, the centre of a 3 x 3). So
+        # the pairs are laid in rounds: a round holds pairs that share no server and is laid at once, and a pair that
+        # shares a server with one of a round waits for the next. Four lines of one server are four rounds; the four
+        # lines of nine servers that are not neighbours are four rounds too.
+        rounds = []
+        for one in plans:
+            for group in rounds:
+                if not any({one["west"], one["east"]} & {other["west"], other["east"]} for other in group):
+                    group.append(one)
+                    break
+            else:
+                rounds.append([one])
+        if args.no_wait:
+            rounds = [plans]
+        by_plan = {}
+        for group in rounds:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(16, len(group)))) as pool:
+                for one, result in zip(group, pool.map(lay, group)):
+                    by_plan[id(one)] = result
+        results = [by_plan[id(one)] for one in plans]
         for one, result in zip(plans, results):
             one.update(result)
             state = "sent" if result["laid"] is None else ("done" if result["laid"] else f"NOT seen done in {args.seconds} s")
@@ -1678,6 +2143,67 @@ def activity_lines(activity=None, rate=None, points=None, flow=None):
     return lines
 
 
+def live_bots(run, mesh):
+    """{load client: the bots it holds that are not closed (in play, or on their way in)}; None for a client that
+    did not answer."""
+    gens = generators(run, mesh)
+    replies = each(gens, lambda gen: control(gen["ssh"], gen["port"], ["stats"])[0], "bots", workers=max(1, len(gens)))
+    out = {}
+    for gen in gens:
+        totals = sum_stats([replies[gen["id"]]]) if gen["id"] in replies else None
+        out[gen["id"]] = None if totals is None else int(totals.get("total", 0) - totals.get("closed", 0))
+    return out
+
+
+def apart_clients(gens, share):
+    """The load clients that hold a role kept apart: its share of them, spread evenly over the list (so over the
+    machines), one at least."""
+    count = max(1, round(share * len(gens)))
+    return [gens[int(k * len(gens) / count)]["id"] for k in range(count)]
+
+
+def activity_by_client(gens, activity, rate, flow, points, apart):
+    """{load client: its control lines} when one role has a rate of its own. The load client has one rate for all
+    its bots, so the role is kept apart: its share of the clients (`apart_clients`) give every bot of theirs that
+    role alone, at the role's rate, and the other clients share the other roles out among their bots, each role's
+    share made larger by as much as the role apart leaves, at the general rate. `apart` is (role, rate)."""
+    role, own_rate = apart
+    shares = {name: float(value) for name, _, value in (item.partition("=") for item in activity.split(","))}
+    if role not in shares:
+        sys.exit(f"activity: {role} is kept apart and is not among the roles ({activity})")
+    if len(gens) < 2:
+        sys.exit(f"activity: a role apart needs two load clients at least, and there is {len(gens)}")
+    own = set(apart_clients(gens, shares[role]))
+    # Among the other clients' bots each other role keeps its share of the bots that are not the role's.
+    rest = max(1e-9, 1 - shares[role])
+    others = ",".join(f"{name}={min(1.0, value / rest):.4g}" for name, value in shares.items() if name != role)
+    return {gen["id"]: (activity_lines(f"{role}=1", own_rate, points, flow) if gen["id"] in own else activity_lines(others or "off", rate, points, flow)) for gen in gens}
+
+
+def tell_bots_each(run, mesh, by_client, what="bots"):
+    """Sends each load client its own control lines; returns what was not taken, as `client: line: reply`."""
+    gens = [gen for gen in generators(run, mesh) if by_client.get(gen["id"])]
+    replies = each(gens, lambda gen: control(gen["ssh"], gen["port"], by_client[gen["id"]]), what, workers=max(1, len(gens)))
+    bad = []
+    for gen in gens:
+        got = replies.get(gen["id"])
+        for i, line in enumerate(by_client[gen["id"]]):
+            reply = "no reply" if got is None or i >= len(got) else got[i]
+            if not reply.startswith("ok"):
+                bad.append(f"{gen['id']}: {line[:60]}: {reply}")
+    return bad
+
+
+def apart_of(text):
+    """--activity-apart ROLE=RATE as (role, rate), or None."""
+    if not text:
+        return None
+    role, _, rate = text.partition("=")
+    if role not in ROLES or not re.fullmatch(r"\d+(\.\d+)?", rate):
+        sys.exit(f"--activity-apart {text}: wanted role=rate, a role of {', '.join(ROLES)} and its actions a bot a minute")
+    return role, float(rate)
+
+
 def points_of(args_points, files, guards=True):
     """{role: ["x,y,z", ...]} from --activity-points role=x,y,z;x,y,z (as often as needed) and the files `stage`
     writes: a stage's points by role, and its guard points (its floor, so that no bot takes it apart), which go
@@ -1756,6 +2282,15 @@ def cmd_bots(args):
                                            f"{server['maxChunkX'] * 16 + 15 - inset},{server['maxChunkZ'] * 16 + 15 - inset}")
         per[gen["id"]].append(f"add {settings['botPrefix']}{i} {server['host']} {server['port']} wander {args.bps} {args.clearance} {args.seconds} {waypoints} /dev/null")
 
+    # Every generator sends its waves at once, so the mesh is asked for (generators with bots) x wave joins in every
+    # pause. --per-minute sets the pause from that: so many joins a minute over all of them at most (an organization
+    # makes so many new managed players a minute, and a player nobody has been is made at their first join).
+    busy = sum(1 for lines in per.values() if lines)
+    turn = {name: k for k, name in enumerate(name for name, lines in per.items() if lines)}
+    pause = max(args.wave_seconds, args.wave * busy * 60.0 / args.per_minute) if args.per_minute else args.wave_seconds
+    if args.per_minute:
+        print(f"bots: waves of {args.wave} on {busy} generator(s) every {pause:.1f} s: {args.wave * busy * 60.0 / pause:.0f} joins a minute at most")
+
     def add(gen):
         lines = per[gen["id"]]
         if not lines:
@@ -1763,9 +2298,17 @@ def cmd_bots(args):
         host, port = gen["ssh"], gen["port"]
         if args.start:
             start_client(run, mesh, gen, args.threads)
-        for reply in control(host, port, [f"grid {grid}", f"altitude {altitude}"] + ([f"bounds {box.replace(',', ' ')}"] if args.process_box else [])):
+        if args.per_minute and busy > 1:
+            # Each client's waves start a part of the pause after the one before it: the joins come evenly, not
+            # every client's at the same moment.
+            time.sleep(pause * turn[gen["id"]] / busy)
+        first_lines = [f"grid {grid}", f"altitude {altitude}"] + ([f"bounds {box.replace(',', ' ')}"] if args.process_box else [])
+        if args.hazards:
+            # The walk of 2026-11-30 keeps off lava, fire, cactus, deep water and drops; `off` is the walk the rungs before it had.
+            first_lines.append(f"hazards {args.hazards}")
+        for line, reply in zip(first_lines, control(host, port, first_lines)):
             if not reply.startswith("ok"):
-                print(f"{gen['id']}: {reply}")
+                print(f"{gen['id']}: `{line}` was answered {reply}")
         added = 0
         # In waves, so a server signs in a few players at a time: CK takes so many a minute.
         for at in range(0, len(lines), args.wave):
@@ -1774,9 +2317,22 @@ def cmd_bots(args):
             bad = [r for r in replies if not r.startswith("ok")]
             if bad:
                 print(f"{gen['id']}: {bad[0]}")
-            time.sleep(args.wave_seconds)
+            time.sleep(pause)
         return added
 
+    # Never twice: a name that joins while it is in play puts itself out, and each of the two joins again for good
+    # (2026-12-01: 360 bots joined twice made 2,748 rejoins in three minutes). So the load clients are asked what
+    # they hold before anything is added or started, and a join that does not find what it expects adds nothing.
+    held = live_bots(run, mesh)
+    silent = [name for name, count in held.items() if count is None]
+    live = sum(count for count in held.values() if count)
+    if silent and not args.start:
+        sys.exit(f"bots: {len(silent)} load client(s) did not answer ({', '.join(silent[:4])}): nothing added. --start starts them.")
+    if live != args.beside or (live and args.start):
+        most = ", ".join(f"{name} {count}" for name, count in sorted(held.items(), key=lambda item: -(item[1] or 0))[:4] if count)
+        sys.exit(f"bots: the load clients hold {live} bot(s) in play or on their way in ({most}), and this join " +
+                 ("would restart them (--start)" if live == args.beside else f"expects {args.beside} (--beside)") + ": nothing added. A name joined twice puts "
+                 "itself out again and again. Stop them (`botctl stop-all`), or say how many are there to stay (--beside N) and add other names.")
     before = {} if args.start else closed_bots(run, mesh)
     done = each(gens, add, "bots", workers=len(gens))
     print(f"bots: added {sum(done.values())} of {args.count} ({settings['botPrefix']}{first}..{settings['botPrefix']}{last}) over {len(gens)} generator(s), "
@@ -1795,6 +2351,16 @@ def cmd_bots(args):
               + ", ".join(f"{reason}: {count}" for reason, count in sorted(reasons.items(), key=lambda item: -item[1]))
               + f"): {', '.join(sorted(gone)[:8])}{', ...' if len(gone) > 8 else ''}. Were the servers ready? Add them again with --first/--count.", file=sys.stderr)
     # What they do besides moving, once they are all asked to join: the ramp is not loaded with it.
+    apart = apart_of(args.activity_apart)
+    if apart and args.activity:
+        by_client = activity_by_client(gens, args.activity, args.activity_rate, args.activity_flow, points, apart)
+        bad = tell_bots_each(run, mesh, by_client, "bots")
+        own = apart_clients(gens, float(dict(item.split("=") for item in args.activity.split(","))[apart[0]]))
+        print(f"bots: {apart[0]} apart on {len(own)} of {len(gens)} load client(s) at {apart[1]:g} a bot a minute ({', '.join(own[:12])}{', ...' if len(own) > 12 else ''}); "
+              f"the others: {by_client[next(g['id'] for g in gens if g['id'] not in own)][-1]}" + ("" if not bad else "; not taken: " + "; ".join(bad[:4])))
+        if bad:
+            sys.exit(1)
+        return
     lines = activity_lines(args.activity, args.activity_rate, points, args.activity_flow)
     if lines:
         bad = refused(tell_bots(run, mesh, lines, "bots"))
@@ -1840,6 +2406,47 @@ def cmd_botctl(args):
         print(json.dumps({"t": utc(), "line": line, "generators": len(replies), "sum": totals}))
 
 
+def home_boxes(mesh, near, inset):
+    """{server id: (minX, minZ, maxX, maxZ)}: each grid server's cell grown by `near` blocks over every line it has,
+    and kept `inset` blocks inside the grid's own edge. With `near` 0 a bot stays in the cell it joined and crosses
+    no line. Boxes grown over the lines overlap most in the middle of the grid, so they put more players on a centre
+    server than on a corner; the whole grid's one box spreads the bots evenly (their wander turns at the box's edge),
+    less the inset, which takes room from the outer cells."""
+    x0, z0, x1, z1 = bounds(mesh)
+    out = {}
+    for server in grid_servers(mesh):
+        out[server["id"]] = (max(x0 + inset, server["minChunkX"] * 16 - near), max(z0 + inset, server["minChunkZ"] * 16 - near),
+                             min(x1 - inset, server["maxChunkX"] * 16 + 15 + near), min(z1 - inset, server["maxChunkZ"] * 16 + 15 + near))
+    return out
+
+
+def cmd_boxes(args):
+    """Where the bots wander, for bots added with --roam --process-box (no box of their own): --grid, the whole grid
+    for every load client; --near N, each client's bots within N blocks of the server they joined (a load client a
+    grid server, as `hosts --clients-in-all` lays them out). Changes take at each bot's next waypoint."""
+    run = Path(args.run)
+    mesh = load(run)
+    gens = generators(run, mesh)
+    x0, z0, x1, z1 = bounds(mesh)
+    if args.near is None:
+        lines = {gen["id"]: f"bounds {x0 + args.inset} {z0 + args.inset} {x1 - args.inset} {z1 - args.inset}" for gen in gens}
+    else:
+        servers = grid_servers(mesh)
+        if len(gens) != len(servers):
+            sys.exit(f"boxes: --near gives each load client the box of one grid server, and there are {len(gens)} client(s) for {len(servers)} servers "
+                     "(hosts --clients-in-all lays out one a server)")
+        boxes = home_boxes(mesh, args.near, args.inset)
+        lines = {gen["id"]: "bounds " + " ".join(str(v) for v in boxes[server["id"]]) for gen, server in zip(gens, servers)}
+    replies = each(gens, lambda gen: control(gen["ssh"], gen["port"], [lines[gen["id"]]])[0], "boxes", workers=max(1, len(gens)))
+    taken = sum(1 for reply in replies.values() if reply.startswith("ok"))
+    for index, gen in enumerate(gens):
+        if args.near is not None or index == 0:
+            print(f"{gen['id']:16} {(grid_servers(mesh)[index]['id'] + ' ') if args.near is not None else ''}{lines[gen['id']]}: {replies.get(gen['id'], 'no reply')}")
+    print(f"boxes: {taken} of {len(gens)} load client(s) took {'the whole grid' if args.near is None else 'the box of their own server, ' + str(args.near) + ' blocks over its lines'}")
+    if taken < len(gens):
+        sys.exit(1)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1857,11 +2464,17 @@ def main(argv=None):
     p.add_argument("--clients", type=int, default=1,
                    help="load clients a generator, each on a control port of its own (9100, 9101, ...): with as many as the grid has servers, "
                         "each client holds one server's bots and `botctl --only` moves one cell's")
+    p.add_argument("--clients-in-all", type=int, default=0,
+                   help="so many load clients over all the generators, in runs (nine over three machines: three each, one row of a 3 x 3 a "
+                        "machine), named -c0, -c1, ... in the grid's order: client k holds the k-th grid server's bots")
     p.add_argument("--default-on-generator", action="store_true",
                    help="the default server (no players) runs on the first generator, beside its load client: one game machine a cell")
 
     p = add("gen-install", cmd_gen_install)
     p.add_argument("--threads", type=int, default=3)
+
+    p = add("layout", cmd_layout)
+    p.add_argument("--json", action="store_true", help="the same as one JSON object")
 
     p = add("plan", cmd_plan)
     p.add_argument("--name", default="mesh")
@@ -1872,6 +2485,8 @@ def main(argv=None):
     p.add_argument("--origin-chunk-z", type=int, default=0)
     p.add_argument("--margin", type=int, default=8)
     p.add_argument("--hosts", help="lines of: name, the address servers and bots use, the address this machine uses; none for a local mesh")
+    p.add_argument("--keep-machines-of", help="an earlier plan's mesh.json: a server that plan had keeps its machine (its world and block cache are "
+                                              "there) and must have the same chunks; the new servers take the machines left, in order")
     p.add_argument("--local-port", type=int, default=25700)
     p.add_argument("--name-cell", action="append", help="COL,ROW=id names that cell's server (west and east for the mod's scenarios)")
 
@@ -1887,8 +2502,11 @@ def main(argv=None):
     p.add_argument("--presence", type=int, default=32)
     p.add_argument("--ck-view", type=int, default=64, help="blocks around a player within which CK tells them of other players (viewDistanceBlocks)")
     p.add_argument("--session-mode", choices=SESSION_MODES,
-                   help="fleet: one realtime session a game server, carrying its players (cluster.fleetSession); home (the default): the server "
+                   help="fleet (the default): one realtime session a game server, carrying its players (cluster.fleetSession); home: the server "
                         "a load account joined keeps its session (cluster.sessionAtHome); everywhere: a session on each server that plays them")
+    p.add_argument("--locator-bar", choices=("off", "on", "rule"), default="off",
+                   help="cluster.locatorBar: off (the default: CK's own mesh runs without the game's bar of where other players are), on, or "
+                        "rule (nothing is written and the world's own game rule decides)")
     p.add_argument("--session-everywhere", action="store_true", help="the same as --session-mode everywhere")
     p.add_argument("--force-session-mode", action="store_true",
                    help="take --session-mode fleet though the jar does not look like it supports it (on --fake: its in-memory CK)")
@@ -1946,9 +2564,19 @@ def main(argv=None):
     p.add_argument("--list", action="store_true", help="name the stages in the folder and stop")
     p.add_argument("--west", help="the id of the server west of the line")
     p.add_argument("--east", help="the id of its neighbour to the east")
+    p.add_argument("--north", help="the id of the server north of a line that runs east-west: the stage is laid turned, its west side there")
+    p.add_argument("--south", help="the id of its neighbour to the south")
+    p.add_argument("--around", help="the id of a server, or several with commas: the stage on every line each has (four for a server with a neighbour on "
+                   "every side), turned where the line runs east-west")
     p.add_argument("--pairs", type=int, help="lay it on so many pairs spread over the grid, instead of one named pair")
+    p.add_argument("--check", action="store_true",
+                   help="lay nothing: ask each pair whether the stage still runs, by the states its own steps wait for (a clock's lamp lit and dark, "
+                        "a piston's block over the line and back); with no pair named, every pair it is laid on. Exits 1 when one stands still")
+    p.add_argument("--check-seconds", type=float, default=30.0, help="with --check: how long each state may take to come")
     p.add_argument("--shift-z", type=int, help="move every z by so many blocks (default: the free place nearest the middle of the pair's row, in "
                                                "whole chunks, clear of the other stages laid on the pair)")
+    p.add_argument("--box", help="close the stage in a box of this block (glass): walls and a roof on its room's outermost blocks, each server "
+                   "filling its own half, so that nothing poured outside flows in and no bot walks in; the stage's own removal takes it down")
     p.add_argument("--remove", action="store_true",
                    help="take the stage back: its own <name>.remove.west and .remove.east steps, or else every block it set that is not floor, set to air")
     p.add_argument("--points-role", default="redstone", help="the role the stage's own `# points:` are for (default: redstone)")
@@ -1976,6 +2604,12 @@ def main(argv=None):
                         "`botctl bounds minX minZ maxX maxZ` changes for all of them at once")
     p.add_argument("--wave", type=int, default=20)
     p.add_argument("--wave-seconds", type=float, default=2.0)
+    p.add_argument("--per-minute", type=float,
+                   help="joins a minute at most over all the generators together: the pause between waves is made long enough for it "
+                        "(a player nobody has been is made at their first join, and an organization makes so many a minute)")
+    p.add_argument("--hazards", choices=("on", "off"),
+                   help="the load client's `hazards`: on, the walk that keeps off lava, fire, cactus, deep water and drops (its own default); off, "
+                        "the walk of the rungs before 2026-11-30, for a step that is compared with one of them")
     p.add_argument("--start", action="store_true", help="start (or restart) the load client first")
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--check-seconds", type=float, default=5.0, help="how long after the last wave to ask which of the bots are closed already")
@@ -1984,9 +2618,18 @@ def main(argv=None):
     p.add_argument("--activity", help="what the bots do besides moving, once added: role=share,... (the share of the bots given each role, "
                                       "1 in all at most) as the load client's `activity` takes it, or off")
     p.add_argument("--activity-rate", type=float, help="actions a bot a minute (`activity-rate`)")
+    p.add_argument("--activity-apart", help="ROLE=RATE: that role at a rate of its own. The load client has one rate, so the role's share of the load clients "
+                   "give all their bots that role at RATE, and the other clients share out the other roles at --activity-rate")
+    p.add_argument("--beside", type=int, default=0, help="how many bots the load clients hold already, in play or on their way in, that are to stay "
+                   "(a join in parts). The join adds nothing when they hold another number: a name joined twice puts itself out again and again")
     p.add_argument("--activity-flow", type=float, help="the share of the fluids a bot pours that it leaves to flow (`activity-flow`)")
     p.add_argument("--activity-points", action="append", help="role=x,y,z;x,y,z: places for a role's actions (`activity-points`); as often as needed")
     p.add_argument("--activity-points-file", action="append", help="a file `stage` wrote (<run>/stages/<name>.json): its points, by role")
+
+    p = add("boxes", cmd_boxes)
+    p.add_argument("--near", type=int, help="each load client's bots wander within so many blocks of the server they joined (a client a grid server); "
+                                            "without it, the whole grid for every client")
+    p.add_argument("--inset", type=int, default=24, help="blocks the bots keep from the grid's edge")
 
     p = add("botctl", cmd_botctl)
     p.add_argument("--sum", action="store_true", help="print only the sum of every key=number in the replies (a key ending _max: the most)")

@@ -167,10 +167,31 @@ def coordinate_groups(words):
     return spans, seen and not step
 
 
-def shift(line, dx, dz, unshifted):
+# What a direction, an axis or a side becomes when x and z change places (see `shift`'s `turned`).
+TURNED = {"east": "south", "south": "east", "west": "north", "north": "west", "x": "z", "z": "x"}
+# Block states that name a direction this does not turn: a step with one is listed, not guessed at.
+NOT_TURNED = re.compile(r"\b(rotation|shape|hinge)=")
+
+
+def turn_words(line):
+    """A step's directions with x and z changed places: `facing=east` is `facing=south`, `axis=x` is `axis=z`, a side
+    named as a state (`east=side`) is the side it becomes, and a selector's `x=`, `z=`, `dx=`, `dz=` trade names."""
+    line = re.sub(r"\bfacing=(east|south|west|north)\b", lambda m: "facing=" + TURNED[m.group(1)], line)
+    line = re.sub(r"\baxis=([xz])\b", lambda m: "axis=" + TURNED[m.group(1)], line)
+    line = re.sub(r"\b(east|south|west|north)=", lambda m: TURNED[m.group(1)] + "=", line)
+    return re.sub(r"\b(d?)([xz])=", lambda m: m.group(1) + TURNED[m.group(2)] + "=", line)
+
+
+def shift(line, dx, dz, unshifted, turned=False):
     """A step with every x moved by dx blocks and every z by dz: a stage written for the line at x = 2000 played at
     another line (dx) and in another row of the mesh (dz). A step with an x that is not part of a known x y z or x z
-    is left as it is and listed."""
+    is left as it is and listed.
+
+    `turned` lays the stage across a line that runs east-west (between a server and the one south of it): after the
+    move, x and z change places in every place the step names, and so do the directions its blocks face. That is
+    the stage seen in a mirror along the diagonal, which a circuit of dust, torches, repeaters, pistons and lamps
+    does not mind; dx is then how far the line's z is from 2000 and dz how far along the line the stage sits. A
+    step with a block state this does not know how to turn (a rail's shape, a sign's rotation) is listed."""
     def moved(text, by):
         value = float(text) + by
         return str(int(value)) if "." not in text else f"{value:.1f}"
@@ -186,9 +207,11 @@ def shift(line, dx, dz, unshifted):
             words[first] = moved(words[first], dx)
         if dz:
             words[last] = moved(words[last], dz)
-    if loose:
+        if turned:
+            words[first], words[last] = words[last], words[first]
+    if loose or (turned and NOT_TURNED.search(line)):
         unshifted.append(line)
-    return " ".join(words)
+    return turn_words(" ".join(words)) if turned else " ".join(words)
 
 
 def shift_z(line, dz, unshifted):

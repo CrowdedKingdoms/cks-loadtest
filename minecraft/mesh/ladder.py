@@ -29,8 +29,13 @@ and the stages' floors, which keeps the bots from taking a stage apart.
 
 --steps-file is a JSON list of other steps: each {"name", "what", "altitude" ("fly", "off" or a height), "roles"
 (each gets --share) or "activity" (as the load client takes it: "off" or role=share,...), "rate", "flow", "points"
-(roles the step cannot do without places for: `mesh.py stage` names them), "hold", "settle", "lines" (more
-control lines)}.
+(roles the step cannot do without places for: `mesh.py stage` names them), "hold", "settle", "hazards" ("on" or "off":
+the load client's walk), "lines" (more control lines)}.
+
+A row also says what each server did (ladder.json's `servers`) and the places apart (`places`: the centre, the edges
+and the corners of the grid), every meter line under the pace with what it is put down to (`slow`: a cache write, an
+edit read, a save, a let-go at the seam), the stored-edit reads the logs name, and any server that stopped or started
+in the hold, which fails the step. --judge lines judges the pace on every meter line rather than on the readings.
 
 Dev only, one load at a time. The platform may be rolled while a ladder runs: --versions-cmd reads its versions
 at every step's start and end, a step whose two readings differ is marked rolled, does not count and is run again.
@@ -138,8 +143,17 @@ def group_change(samples, name):
            longest of an interval: each server's longest of any line after the first reading, as the median over
            servers and the worst"""
     per_line = bool(meshlib.PER_LINE.match(name))
-    first, last, worst_seen, longest, tallies, keys = {}, {}, {}, {}, {}, []
+    first, last, worst_seen, longest, tallies, keys, most_now = {}, {}, {}, {}, {}, [], {}
     for index, one in enumerate(samples):
+        # What is there now, added up over the servers of one reading: the most it was at any reading of the step
+        # (players a session does not carry just now are 0 at the end and may not have been all along).
+        at_once = {}
+        for row in one["servers"]:
+            for key, value in ((row.get("groups") or {}).get(name) or {}).items():
+                if meshlib.kind(name, key) == "now":
+                    at_once[key] = at_once.get(key, 0) + value
+        for key, value in at_once.items():
+            most_now[key] = max(most_now.get(key, 0), value)
         for row in one["servers"]:
             values = (row.get("groups") or {}).get(name)
             if values:
@@ -172,7 +186,7 @@ def group_change(samples, name):
             worst = worst_seen.get(key, (0, ""))
             out[key] = {"median": meshlib.median(values) if values else 0, "worst": worst[0], "worstServer": worst[1]}
         elif how == "now":
-            out[key] = {"now": sum(values.get(key, 0) for values in last.values())}
+            out[key] = {"now": sum(values.get(key, 0) for values in last.values()), "most": most_now.get(key, 0)}
         else:
             grew = tallies.get(key, {}) if how == "tally" else {server: delta(first[server].get(key, 0), values.get(key, 0)) for server, values in last.items()}
             most = max(grew.items(), key=lambda item: item[1]) if grew else ("", 0)
@@ -246,6 +260,7 @@ def summarize_step(step, samples, lines=None):
             row[name] = group_change(samples, name)
     if features:
         row["feat"] = features
+    by_server(row, samples, lines)
     # The bots, as the load clients count them.
     bots = [one["bots"] for one in samples if isinstance(one.get("bots"), dict) and "error" not in one["bots"]]
     row["botReadings"] = len(bots)
@@ -262,6 +277,11 @@ def summarize_step(step, samples, lines=None):
                    closed=delta(first.get("closed", 0), last.get("closed", 0)),
                    deaths=delta(first.get("deaths", 0), last.get("deaths", 0)),
                    disconnectedMostPct=round(disconnected, 3), tickMsMax=max(b.get("tick_ms_max", 0) for b in bots))
+        if any("stuck_now" in b for b in bots):
+            # The load client's own: bots held where they stood (they ask to be moved), hazards kept off, first connects tried again.
+            row["stuckMost"] = max(b.get("stuck_now", 0) for b in bots)
+            row["botCounters"] = {key: delta(first.get(key, 0), last[key]) for key in sorted(last)
+                                  if key in ("stuck_total", "connect_retries", "haz_retreats") or key.startswith("haz_avoided_")}
         actions = {}
         for key in last:
             found = re.fullmatch(r"act_(.+)_(sent|ok|refused)", key)
@@ -286,8 +306,130 @@ def summarize_step(step, samples, lines=None):
     if len(samples) < 2:
         why.append("fewer than two readings: nothing to subtract")
     row["pass"] = {"tps": lowest is not None and not under and not silent, "p95": lowest is not None and not over,
-                   "disconnected": disconnected is not None and disconnected < lines["maxDisconnectedPct"], "all": not why, "why": why}
+                   "disconnected": disconnected is not None and disconnected < lines["maxDisconnectedPct"]}
+    if lines.get("judge") == "lines" and row.get("meterLines"):
+        # Judged on every ten-second meter line of the step, not only the one each reading ended on.
+        slow = row.get("linesUnderTps", 0)
+        if slow and not under:
+            why.append(f"{slow} meter line(s) under {lines['minTps']:g} TPS between the readings (lowest {row['lowestTpsAnyLine']:g})")
+        if row["p95WorstAnyLine"] >= lines["maxP95Ms"] and not over:
+            why.append(f"a meter line at or over {lines['maxP95Ms']:g} ms p95 between the readings (worst {row['p95WorstAnyLine']:g})")
+        row["pass"]["tps"] = row["pass"]["tps"] and not slow
+        row["pass"]["p95"] = row["pass"]["p95"] and row["p95WorstAnyLine"] < lines["maxP95Ms"]
+    ended = row.get("ended") or {}
+    if ended:
+        # A server that stopped or started in the hold: what came before is not what came after.
+        why.append("; ".join(f"{sid} " + ", ".join(f"{words} {count}" for words, count in (("crash lines", one["crashed"]), ("`Stopping server`", one["stopping"]),
+                                                                                        ("started", one["started"])) if count) for sid, one in ended.items())
+                   + ": a server stopped or started during the hold")
+        row["pass"]["servers"] = False
+    if lines.get("maxStuck") is not None and row.get("stuckMost", 0) > lines["maxStuck"]:
+        why.append(f"{row['stuckMost']} bot(s) held where they stood at the worst reading (more than {lines['maxStuck']})")
+        row["pass"]["stuck"] = False
+    row["pass"].update(all=not why, why=why)
     return row
+
+
+def by_server(row, samples, lines):
+    """Adds to a step's row what each server did in it and the places apart (the centre, the edges, the corners):
+    its mean tick and thread work, its lowest and longest meter line, how many of its lines were under the pace and
+    what each was put down to; the stored-edit reads the logs name; and any server that stopped or started."""
+    per, slow, reads, ended, pairs = {}, [], {}, {}, {}
+    for one in samples[1:]:
+        for r in one["servers"]:
+            interval = r.get("interval") or {}
+            for peer, seen in (interval.get("seam") or {}).items():
+                into = pairs.setdefault(f"{r['id']}>{peer}", {"lines": 0, "held": 0, "needMost": 0, "first": seen["slips"], "last": seen["slips"]})
+                into["lines"] += seen["lines"]
+                into["held"] += seen["held"]
+                into["needMost"] = max(into["needMost"], seen["needMost"])
+                into["last"] = seen["slips"]
+                for key in ("step", "free", "letGos"):
+                    if key + "Last" in seen:
+                        into.setdefault(key + "First", seen[key + "First"])
+                        into[key + "Last"] = seen[key + "Last"]
+            if interval.get("ended"):
+                into = ended.setdefault(r["id"], {"crashed": 0, "stopping": 0, "started": 0})
+                for key in into:
+                    into[key] += interval["ended"].get(key, 0)
+            for key, value in (interval.get("editReads") or {}).items():
+                reads[key] = reads.get(key, 0) + value
+            if not interval.get("lines"):
+                continue
+            into = per.setdefault(r["id"], {"place": r.get("place"), "lines": 0, "avg": 0.0, "busy": 0.0, "busyLines": 0, "lowestTps": None, "p95Worst": 0.0, "longestTickMs": 0.0,
+                                            "players": 0, "playersSum": 0, "readings": 0, "linesUnder": 0, "causes": {}})
+            into["lines"] += interval["lines"]
+            into["avg"] += interval["avg"] * interval["lines"]
+            if "busy" in interval:
+                into["busy"] += interval["busy"] * interval["lines"]
+                into["busyLines"] += interval["lines"]
+            into["lowestTps"] = interval["tpsMin"] if into["lowestTps"] is None else min(into["lowestTps"], interval["tpsMin"])
+            into["p95Worst"] = max(into["p95Worst"], interval["p95Max"])
+            into["longestTickMs"] = max(into["longestTickMs"], interval["msptMax"])
+            into["players"] = max(into["players"], r.get("players") or 0)
+            into["playersSum"] += r.get("players") or 0
+            into["readings"] += 1
+            for line in interval.get("slow", []):
+                if line["tps"] >= lines["minTps"]:
+                    continue
+                into["linesUnder"] += 1
+                for cause in line["causes"]:
+                    into["causes"][cause] = into["causes"].get(cause, 0) + 1
+                slow.append(dict(line, server=r["id"]))
+    if not per:
+        return
+    servers = {}
+    for sid, one in per.items():
+        servers[sid] = {"place": one["place"], "lines": one["lines"], "tickMs": round(one["avg"] / one["lines"], 2),
+                        "busyMs": round(one["busy"] / one["busyLines"], 2) if one["busyLines"] == one["lines"] else None,
+                        "lowestTps": one["lowestTps"], "p95Worst": one["p95Worst"], "longestTickMs": one["longestTickMs"], "playersMost": one["players"],
+                        "playersMean": round(one["playersSum"] / one["readings"], 1), "linesUnder": one["linesUnder"], "causes": one["causes"]}
+    row["servers"] = servers
+    row["linesUnderTps"] = len(slow)
+    causes = {}
+    for line in slow:
+        for cause in line["causes"]:
+            causes[cause] = causes.get(cause, 0) + 1
+    row["slow"] = {"lines": len(slow), "causes": causes, "list": slow[:200]}
+    by_place = {}
+    for place in meshlib.PLACES + ("default",):
+        some = {sid: one for sid, one in servers.items() if one["place"] == place}
+        if not some:
+            continue
+        busy = [one["busyMs"] for one in some.values() if one["busyMs"] is not None]
+        low = min(some, key=lambda sid: some[sid]["lowestTps"])
+        by_place[place] = {"servers": sorted(some), "tickMs": round(sum(one["tickMs"] for one in some.values()) / len(some), 2),
+                           "busyMs": round(sum(busy) / len(busy), 2) if len(busy) == len(some) else None,
+                           "lowestTps": some[low]["lowestTps"], "lowestTpsServer": low, "p95Worst": max(one["p95Worst"] for one in some.values()),
+                           "linesUnder": sum(one["linesUnder"] for one in some.values()), "playersMost": sum(one["playersMost"] for one in some.values()),
+                           "playersMean": round(sum(one["playersMean"] for one in some.values()) / len(some), 1)}
+    row["places"] = by_place
+    if pairs:
+        # The seam, pair by pair and each way: the share of its ten-second samples in which this server's ticks
+        # waited for that neighbour (the two in step), from the seam's own per-neighbour lines.
+        shares = {name: {"samples": one["lines"], "inStepPct": round(100.0 * one["held"] / one["lines"], 1), "needMost": one["needMost"],
+                         "slips": delta(one["first"], one["last"])} for name, one in pairs.items() if one["lines"]}
+        # A jar whose seam line counts them: the share of the ticks with something timed crossing the line that
+        # waited for the neighbour (exact), between the hold's first sample of the pair and its last.
+        for name, one in pairs.items():
+            if name in shares and "stepLast" in one:
+                step, free = delta(one["stepFirst"], one["stepLast"]), delta(one["freeFirst"], one["freeLast"])
+                shares[name].update(stepTicks=step, freeTicks=free, letGos=delta(one["letGosFirst"], one["letGosLast"]),
+                                    stepTicksPct=round(100.0 * step / (step + free), 1) if step + free else None)
+        grid = {name: one for name, one in shares.items() if all(side in servers and servers[side]["place"] != "default" for side in name.split(">"))}
+        if grid:
+            least = min(grid, key=lambda name: grid[name]["inStepPct"])
+            row["seam"] = {"pairs": shares, "gridPairs": len(grid), "medianPct": meshlib.median([one["inStepPct"] for one in grid.values()]),
+                           "leastPct": grid[least]["inStepPct"], "leastPair": least}
+            centre = [sid for sid, one in servers.items() if one["place"] == "centre"]
+            if centre:
+                row["seam"]["centre"] = {name: one["inStepPct"] for name, one in sorted(grid.items()) if name.split(">")[0] in centre or name.split(">")[1] in centre}
+        else:
+            row["seam"] = {"pairs": shares}
+    if reads:
+        row["editReads"] = reads
+    if ended:
+        row["ended"] = ended
 
 
 def with_scenario(row, record):
@@ -405,6 +547,43 @@ def markdown(ladder):
         measured = row.get("run") or {}
         if run and measured and (measured.get("sha256") != jar.get("sha256") or measured.get("sessionMode") != run.get("sessionMode")):
             notes.append(f"- {row['step']} was measured on another payload: sessions {measured.get('sessionMode')}, jar `{measured.get('sha256')}`, label {measured.get('label') or '(none)'}.")
+    placed = [row for row in ladder["steps"] if len(row.get("places") or {}) > 1 or (row.get("slow") or {}).get("lines")]
+    if placed:
+        order = [place for place in meshlib.PLACES if any(place in (row.get("places") or {}) for row in placed)]
+
+        def place_cell(one):
+            if not one:
+                return ""
+            busy = "" if one.get("busyMs") is None else f" / {one['busyMs']:.1f}"
+            who = f" ({one['lowestTpsServer']})" if len(one["servers"]) > 1 else ""
+            return f"{one['playersMean']:.0f}, {one['tickMs']:.1f}{busy} ms, {one['lowestTps']:.1f}{who}, {one['linesUnder']}"
+
+        def slow_cell(slow):
+            if not slow or not slow.get("lines"):
+                return "none"
+            return f"{slow['lines']}: " + ", ".join(f"{cause} {count}" for cause, count in sorted(slow["causes"].items(), key=lambda item: -item[1]))
+
+        out += ["", "## By place, and the lines under the pace", "",
+                "| Step | " + " | ".join(f"{place.capitalize()}{'' if place == 'centre' else 's'}: players a server, tick / busy, lowest line, lines under"
+                                         for place in order)
+                + f" | Meter lines under {ladder['lines']['minTps']:g} TPS, by what each is put down to | Seam: pairs in step, median and least | Stored-edit reads in the logs "
+                "| Fleet: here, uncarried, idle (most at a reading) |",
+                "| --- | " + " | ".join("---" for _ in order) + " | --- | --- | --- | --- |"]
+        for row in placed:
+            reads = row.get("editReads")
+            reads = "" if not reads else f"{reads['reads']} ({reads.get('whole', 0)} whole), {reads['rows']:,} rows" + (f", {reads['new']:,} new" if "new" in reads else "")
+            fleet = row.get("fleet") or {}
+            gauges = ", ".join(f"{fleet[key]['now']:,} ({fleet[key].get('most', fleet[key]['now']):,})" for key in ("here", "uncarried", "idle") if key in fleet)
+            seam = row.get("seam") or {}
+            seam = "" if "medianPct" not in seam else (f"{seam['medianPct']:.0f}%, {seam['leastPct']:.0f}% ({seam['leastPair']})"
+                                                       + (f"; the centre's {min(seam['centre'].values()):.0f} to {max(seam['centre'].values()):.0f}%" if seam.get("centre") else ""))
+            out.append(f"| {row['step']} | " + " | ".join(place_cell((row.get("places") or {}).get(place)) for place in order)
+                       + f" | {slow_cell(row.get('slow'))} | {seam} | {reads} | {gauges} |")
+        out += ["", "A server's place is by its lines: the centre has a neighbour on every side, an edge on three, a corner on two. A line under the pace is put down to "
+                "what the line itself names (a cache write or an edit read of a tick's length, a let-go at the seam, a seam wait) and to a save whose second falls in "
+                "it (this server's or a neighbour's); a line may name several, and one that names none is unattributed. A pair in step is one whose first server's ticks "
+                "waited for the second in a ten-second sample of the seam's own (each pair is counted both ways; every pair's share is in ladder.json's `seam`). Every "
+                "server's own row is in ladder.json."]
     if notes:
         out += [""] + notes
     out += ["", "Players in play, crossings and joined again are the load clients' counts. Sign-ins are the servers' to CK during the step. The fleet session's numbers are what the "
@@ -434,6 +613,10 @@ def step_lines(step, args, run_record, points):
     if altitude == "fly":
         altitude = str(args.fly_y if args.fly_y is not None else (run_record.get("loadAccounts") or {}).get("flyAtY") or 210)
     lines = [f"altitude {altitude}"]
+    # The walk: a step says it, or the ladder does for every step that does not (--hazards); else it stays as it is.
+    hazards = step.get("hazards", getattr(args, "hazards", None))
+    if hazards:
+        lines.append(f"hazards {hazards}")
     activity = step_activity(step, args.share)
     acting = activity != "off"
     # Every place there is goes with a step that acts: the stages' points to click, and their floors to keep off.
@@ -492,7 +675,9 @@ def walk(args, sleep=time.sleep):
             sys.exit(f"ladder: no step named {args.from_step}")
         redo |= set(names[names.index(args.from_step):])
     points = meshlib.points_of(args.activity_points, (args.activity_points_file or []) + ([] if args.no_stage_points else sorted(str(p) for p in (run / "stages").glob("*.json"))))
-    lines = {"minTps": args.min_tps, "maxP95Ms": args.max_p95, "maxDisconnectedPct": args.max_disconnected}
+    lines = {"minTps": args.min_tps, "maxP95Ms": args.max_p95, "maxDisconnectedPct": args.max_disconnected, "judge": args.judge}
+    if args.max_stuck is not None:
+        lines["maxStuck"] = args.max_stuck
     if args.scenario and not (args.scenario_pair and "," in args.scenario_pair):
         sys.exit("ladder: --scenario needs --scenario-pair WEST,EAST")
 
@@ -557,8 +742,18 @@ def walk(args, sleep=time.sleep):
                 print(f"ladder: step {step['name']} has no places for {', '.join(missing)}: lay a stage (mesh.py stage) or give --activity-points; "
                       "--allow-no-points runs it without", file=sys.stderr)
                 return None
-            answers = meshlib.tell_bots(run, grid, control, "ladder")
-            bad = [line for line in meshlib.refused(answers) if line != "activity off"]
+            apart = step.get("apart") or ({args.apart.partition("=")[0]: float(args.apart.partition("=")[2])} if args.apart else None)
+            activity = step_activity(step, args.share)
+            if apart and activity != "off" and next(iter(apart)) in activity:
+                # A role with a rate of its own: its share of the load clients hold it alone (mesh.activity_by_client).
+                role, own_rate = next(iter(apart.items()))
+                gens = meshlib.generators(run, grid)
+                first = [line for line in control if not line.startswith("activity")] + [line for line in control if line.startswith("activity-points")]
+                by_client = meshlib.activity_by_client(gens, activity, step.get("rate", args.rate), step.get("flow", args.flow), None, (role, float(own_rate)))
+                bad = meshlib.tell_bots_each(run, grid, {gen["id"]: first + by_client[gen["id"]] for gen in gens}, "ladder")
+            else:
+                answers = meshlib.tell_bots(run, grid, control, "ladder")
+                bad = [line for line in meshlib.refused(answers) if line != "activity off"]
             if bad:
                 # A load client that does not know a line would be measured doing something else. (`activity off` not
                 # taken is a load client with no activities, which does nothing besides moving anyway.)
@@ -668,6 +863,7 @@ def main(argv=None):
     p.add_argument("--share", type=float, default=0.2, help="the share of the bots given each role of a step (0.2: a fifth dig, a fifth pour, ..., and in "
                                                             "the last step all five at once)")
     p.add_argument("--rate", type=float, default=12.0, help="actions a bot with a role starts in a minute (`activity-rate`)")
+    p.add_argument("--apart", help="ROLE=RATE: that role at a rate of its own, on its share of the load clients (a step's \"apart\": {role: rate} says it too)")
     p.add_argument("--flow", type=float, help="the share of the fluids poured that are left to flow (`activity-flow`; the load client's own is 0.1)")
     p.add_argument("--fly-y", type=int, help="the height of the flying step (default: the payload's flyAtY, or 210)")
     p.add_argument("--from", dest="from_step", help="run again from this step on")
@@ -681,6 +877,13 @@ def main(argv=None):
     p.add_argument("--min-tps", type=float, default=LINES["minTps"])
     p.add_argument("--max-p95", type=float, default=LINES["maxP95Ms"])
     p.add_argument("--max-disconnected", type=float, default=LINES["maxDisconnectedPct"], help="percent of the bots out of play, at any reading")
+    p.add_argument("--judge", choices=("readings", "lines"), default="readings",
+                   help="what the two pace lines are judged on: the readings (every --every seconds, as on 2026-11-25) or every ten-second meter "
+                        "line of the step")
+    p.add_argument("--max-stuck", type=int, help="fail a step in which more bots than this were held where they stood at any reading (the load "
+                                                 "client's stuck_now); not judged when not given")
+    p.add_argument("--hazards", choices=("on", "off"), help="the load client's `hazards` for every step that does not name its own (a step's "
+                                                            "\"hazards\"): off is the walk of the rungs before 2026-11-30")
     p.add_argument("--versions-cmd", help="a command that prints the platform's versions: run at the walk's and at every step's start and end; "
                                           "a step whose two readings differ is marked rolled, does not count and is run again")
     p.add_argument("--roll-repeats", type=int, default=1, help="how often a step the platform was rolled under is run again at once")
