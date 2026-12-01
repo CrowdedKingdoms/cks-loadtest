@@ -591,7 +591,7 @@ def test_hosts():
 def test_bots():
     with tempfile.TemporaryDirectory() as tmp:
         run, grid = local_mesh(tmp)
-        bots = Bots()
+        bots = Bots(play=0)
         mesh.CONTROL_PORT, kept = bots.port, mesh.CONTROL_PORT
         try:
             with quiet() as (out, _):
@@ -603,7 +603,7 @@ def test_bots():
             with quiet():
                 mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "5", "--wave-seconds", "0", "--check-seconds", "0", "--ground", "--activity", "blocks=3,fluids=1", "--activity-rate", "6",
                            "--activity-points", "redstone=2001,70,-900;2003,70,-900"])
-            order = [line for line in bots.lines if not line.startswith("add ") and line != "list closed"]
+            order = [line for line in bots.lines if not line.startswith("add ") and line not in ("list closed", "stats")]
             equal(order, ["grid 1808 -1056 192 2 1", "altitude off", "activity-points redstone 2001,70,-900;2003,70,-900", "activity-rate 6", "activity blocks=3,fluids=1"],
                   "ground bots: no altitude; then the places, the rate and the mix, after the adds")
             check(bots.lines.index("activity blocks=3,fluids=1") > max(i for i, line in enumerate(bots.lines) if line.startswith("add ")), "the activity is set once the bots are added")
@@ -634,6 +634,7 @@ def test_bots():
             with quiet() as (_, err):
                 mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "7", "--wave-seconds", "0", "--check-seconds", "0"])
             check("closed already" not in err.getvalue(), "an earlier closing of the same name is not counted again")
+            bots.play, bots.asked = 100, 0
             with quiet() as (out, _):
                 mesh.main(["botctl", "--run", str(run), "--sum", "stats"])
             check("act_blocks_ok=10" in out.getvalue() and "act_skipped_no_item=1" in out.getvalue() and "play=100" in out.getvalue(), "botctl --sum stats adds the act_ keys up")
@@ -642,7 +643,27 @@ def test_bots():
             with quiet() as (out, _):
                 mesh.main(["botctl", "--run", str(run), "--only", "local", "bounds", "1", "2", "3", "4"])
             check(bots.lines == ["bounds 1 2 3 4"] and "local" in out.getvalue(), "botctl --only sends the line to the named client")
-            old = Bots(old=True)
+            # Never twice: a join that finds bots in play adds nothing, unless told they are there to stay.
+            bots.lines.clear()
+            said = str(exits(mesh.main, ["bots", "--run", str(run), "--count", "2", "--first", "30", "--wave-seconds", "0", "--check-seconds", "0"]))
+            check("hold 100 bot(s)" in said and "nothing added" in said and not any(line.startswith("add ") for line in bots.lines),
+                  f"a join while 100 bots are in play adds nothing: {said[:120]}")
+            said = str(exits(mesh.main, ["bots", "--run", str(run), "--count", "2", "--first", "30", "--wave-seconds", "0", "--check-seconds", "0", "--beside", "50"]))
+            check("expects 50" in said and not any(line.startswith("add ") for line in bots.lines), "nor when it expects another number than there are")
+            with quiet():
+                mesh.main(["bots", "--run", str(run), "--count", "2", "--first", "30", "--wave-seconds", "0", "--check-seconds", "0", "--beside", "100"])
+            equal(len([line for line in bots.lines if line.startswith("add ")]), 2, "a join in parts says how many are there to stay (--beside)")
+            # A role with a rate of its own: its share of the load clients hold it alone.
+            many = [{"id": f"c{k}"} for k in range(39)]
+            equal(mesh.apart_clients(many, 0.2), ["c0", "c4", "c9", "c14", "c19", "c24", "c29", "c34"], "a fifth of 39 clients, spread over the list")
+            lines = mesh.activity_by_client(many, "blocks=0.2,fluids=0.2,redstone=0.2,mobs=0.2,items=0.2", 12, 0.1, {"redstone": ["1,2,3"]}, ("fluids", 1.5))
+            equal((lines["c4"], lines["c5"]),
+                  (["activity-points redstone 1,2,3", "activity-rate 1.5", "activity-flow 0.1", "activity fluids=1"],
+                   ["activity-points redstone 1,2,3", "activity-rate 12", "activity-flow 0.1", "activity blocks=0.25,redstone=0.25,mobs=0.25,items=0.25"]),
+                  "the role's clients at its rate, the others share the other roles out at the general rate")
+            check("two load clients" in str(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--first", "40", "--wave-seconds", "0", "--check-seconds", "0", "--beside", "100",
+                                                              "--activity", "blocks=0.5,fluids=0.5", "--activity-apart", "fluids=1"])), "a role apart on one load client is refused")
+            old = Bots(old=True, play=0)
             mesh.CONTROL_PORT = old.port
             equal(exits(mesh.main, ["bots", "--run", str(run), "--count", "1", "--wave-seconds", "0", "--check-seconds", "0", "--activity", "blocks=1"]), 1, "a load client without activities is an error, not silence")
             old.close()
@@ -908,6 +929,20 @@ def test_stage():
     equal(scenario.shift("?near minecraft:cow 1998 -216 1", 192, -448, []), "?near minecraft:cow 2190 -664 1", "x z after a word")
     equal(scenario.shift("console forceload remove 1984 -224 2015 -209", 192, -448, []), "console forceload remove 2176 -672 2207 -657", "x z twice")
     equal(scenario.shift_z("console setblock 1996 70 -184 minecraft:lever", 100, []), "console setblock 1996 70 -84 minecraft:lever", "shift_z moves only z")
+    # A stage closed in a box: each side walls its own half of the stage's room, roofs it and clears it once more.
+    room = [1984, 60, -224, 2015, 80, -209]
+    equal(mesh.box_steps(room, "west", "minecraft:glass"),
+          ["console fill 1984 70 -224 1999 73 -224 minecraft:glass", "console fill 1984 70 -209 1999 73 -209 minecraft:glass", "console fill 1984 70 -224 1984 73 -209 minecraft:glass",
+           "console fill 1984 73 -224 1999 73 -209 minecraft:glass", "console fill 1985 70 -223 1999 72 -210 minecraft:air"], "west's half: two long walls, the far end, the roof, the air inside")
+    equal(mesh.box_steps(room, "east", "minecraft:glass")[2:],
+          ["console fill 2015 70 -224 2015 73 -209 minecraft:glass", "console fill 2000 73 -224 2015 73 -209 minecraft:glass", "console fill 2000 70 -223 2014 72 -210 minecraft:air"],
+          "east's half ends at the room's far side and is open at the line")
+    half = ["console forceload add 1984 -224 2015 -209", "?seam", "console fill 1984 60 -224 1999 68 -209 minecraft:stone", "console fill 1984 70 -224 1999 80 -209 minecraft:air",
+            "wait 2", "console setblock 1997 69 -216 minecraft:redstone_lamp"]
+    built = mesh.boxed(half, room, "west", "minecraft:glass")
+    equal((built[:4], built[4:9], built[9:]), (half[:4], mesh.box_steps(room, "west", "minecraft:glass"), half[4:]),
+          "the box goes up once the floor is laid and the room cleared, before anything of the stage is set")
+    equal(scenario.shift(built[6], 704, -80, [], True), "console fill -304 70 2688 -289 73 2688 minecraft:glass", "and is moved and turned like the stage's own steps")
     unknown = []
     scenario.shift("frobnicate 2000 70 5", 16, 16, unknown)
     equal(unknown, ["frobnicate 2000 70 5"], "a step it cannot read is left and listed")
@@ -970,6 +1005,12 @@ def test_stage():
             mesh.main(base + ["--stage", "clock", "--west", "s0101", "--east", "s0102", "--no-wait"])
         check("(moved +192 x, -528 z)" in out.getvalue() and ": activity-points " not in out.getvalue() and "8 guard points" in out.getvalue(),
               f"the next stage on the pair: one chunk on; it has no points to click, and its floor is guarded: {out.getvalue()[:300]}")
+        with quiet() as (out, _):
+            mesh.main(base + ["--stage", "clock", "--west", "s0201", "--east", "s0202", "--no-wait", "--box", "glass"])
+        boxed_west = (run / "local" / "s0201" / "steps.txt").read_text().splitlines()
+        entry = [e for e in json.loads((run / "stages" / "clock.json").read_text())["pairs"] if e["west"] == "s0201"][0]
+        check(sum("minecraft:glass" in line for line in boxed_west) == 4 and entry.get("box") == "glass" and len(entry.get("room") or []) == 6,
+              f"--box: four fills of glass on each side, and the record says the stage is boxed: {entry.get('box')} {entry.get('room')}")
         with quiet() as (out, _):
             mesh.main(base + ["--stage", "plain", "--west", "s0101", "--east", "s0102", "--no-wait", "--points", "fluids=^minecraft:(water|lava)$"])
         text = out.getvalue()

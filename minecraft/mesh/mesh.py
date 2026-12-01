@@ -1723,6 +1723,41 @@ def stage_points(lines, patterns):
     return {role: spots for role, spots in out.items() if spots}
 
 
+def box_steps(box, side, block):
+    """The steps that close one side's half of a stage's room in a box of `block` (glass): the wall along each of its
+    two long sides, the wall at its far end and a roof three blocks over the floor it is built on, each on the room's
+    own outermost blocks, so the chunks are the stage's and every block is this side's server's; then the air inside
+    once more, for whatever ran in before the walls stood. Written for the reference line, like the stage's own
+    steps, and moved and turned with them. Nothing a bot pours outside flows in, and no bot walks in."""
+    x1, y1, z1, x2, y2, z2 = box
+    (x1, x2), (y1, y2), (z1, z2) = sorted((x1, x2)), sorted((y1, y2)), sorted((z1, z2))
+    import scenario
+    level, line = (y1 + y2) // 2, scenario.REFERENCE_LINE_X
+    top = level + 3
+    near, far, end = (x1, line - 1, x1) if side == "west" else (line, x2, x2)
+    inside = (near + 1, far) if side == "west" else (near, far - 1)
+    return [f"console fill {near} {level} {z1} {far} {top} {z1} {block}",
+            f"console fill {near} {level} {z2} {far} {top} {z2} {block}",
+            f"console fill {end} {level} {z1} {end} {top} {z2} {block}",
+            f"console fill {near} {top} {z1} {far} {top} {z2} {block}",
+            f"console fill {inside[0]} {level} {z1 + 1} {inside[1]} {top - 1} {z2 - 1} minecraft:air"]
+
+
+def boxed(lines, box, side, block):
+    """A side's steps with its half of the box built once the floor is laid and the room cleared, before anything
+    of the stage itself is set."""
+    at = 0
+    for at, line in enumerate(lines):
+        words = line.split()
+        ground = (words[:2] == ["console", "fill"] and len(words) > 8 and FLOOR.search(words[8].split("[")[0])) or words[:2] == ["console", "forceload"] \
+            or words[0] == "?seam"
+        if not ground:
+            break
+    else:
+        at = len(lines)
+    return lines[:at] + box_steps(box, side, block) + lines[at:]
+
+
 def removal_steps(lines):
     """Steps that take back what a stage's steps built, where the step language can say it: every block set or filled
     that is not floor is set to air, last built first, with the stage's chunks loaded meanwhile. What cannot be taken
@@ -1782,11 +1817,13 @@ def cmd_stage(args):
         pairs = [(by_id[args.north], by_id[args.south], True)]
     elif args.around:
         # Every line of one server: the centre of a 3 x 3 has four.
-        beside = neighbours(mesh).get(args.around)
-        if beside is None:
-            sys.exit(f"stage: --around names a server of the grid, by id; {args.around} is not one")
-        pairs = [pair for pair in ((beside["west"], args.around, False), (args.around, beside["east"], False), (beside["north"], args.around, True),
-                                   (args.around, beside["south"], True)) if pair[0] and pair[1]]
+        pairs = []
+        for centre in args.around.split(","):
+            beside = neighbours(mesh).get(centre)
+            if beside is None:
+                sys.exit(f"stage: --around names servers of the grid, by id; {centre} is not one")
+            pairs += [pair for pair in ((beside["west"], centre, False), (centre, beside["east"], False), (beside["north"], centre, True),
+                                        (centre, beside["south"], True)) if pair[0] and pair[1] and pair not in pairs]
         pairs = [(by_id[first], by_id[second], turned) for first, second, turned in pairs]
     elif args.pairs:
         pairs = [(west, east, False) for west, east in spread_pairs(mesh, args.pairs)]
@@ -1800,6 +1837,12 @@ def cmd_stage(args):
                  + ("; --check alone checks every pair the stage is laid on, and it is laid on none" if args.check else ""))
     token = time.strftime("s%H%M%S")
     raw = {side: [line for line in scenario.steps_of(files[side], token) if line.split()[0] != "note"] for side in files}
+    if args.box:
+        # A closed box around the stage (the bots' water and lava ran over open rings on 2026-12-01): each side builds its own half.
+        room = stage_header(files["west"])["box"] or stage_box(raw["west"] + raw["east"])
+        if room is None:
+            sys.exit(f"stage: --box needs the room {args.stage} takes, and its steps name no place")
+        raw = {side: boxed(lines, room, side, args.box if ":" in args.box else "minecraft:" + args.box) for side, lines in raw.items()}
     # The stage's own way down: <name>.remove.west and .east, as the mod names them.
     removal = {side: next((path for path in (stages / f"{args.stage}.remove.{side}", stages / f"{args.stage}.{side}-remove") if path.exists()), None)
                for side in files}
@@ -1885,7 +1928,7 @@ def cmd_stage(args):
         span = None if extent is None else [int(extent[0] + dz), int(extent[1] + dz)]
         return {"west": west["id"], "east": east["id"], "turned": turned, "lineX": None if turned else line_at, "lineZ": line_at if turned else None, "dx": dx, "dz": dz,
                 "z": None if turned else span, "x": span if turned else None, "steps": steps, "points": points,
-                "guard": guard, "unshifted": unshifted, "left": left}
+                "guard": guard, "unshifted": unshifted, "left": left} | ({"box": args.box, "room": box} if args.box and not (args.check or args.remove) else {})
 
     plans = [plan(west, east, turned) for west, east, turned in pairs]
     for one in plans:
@@ -1950,12 +1993,26 @@ def cmd_stage(args):
         return
     if not args.dry_run:
         # A server on several of the pairs plays their steps one after the other, and a ring's two halves must be built
-        # together (a half built minutes after the other never starts: seen on 2026-12-01, the centre of a 3 x 3): such
-        # pairs are laid one at a time, each when the one before is done.
-        sides = [one[side] for one in plans for side in ("west", "east")]
-        workers = 1 if len(set(sides)) < len(sides) and not args.no_wait else max(1, min(16, len(plans)))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(lay, plans))
+        # together (a half built minutes after the other never starts: seen on 2026-12-01, the centre of a 3 x 3). So
+        # the pairs are laid in rounds: a round holds pairs that share no server and is laid at once, and a pair that
+        # shares a server with one of a round waits for the next. Four lines of one server are four rounds; the four
+        # lines of nine servers that are not neighbours are four rounds too.
+        rounds = []
+        for one in plans:
+            for group in rounds:
+                if not any({one["west"], one["east"]} & {other["west"], other["east"]} for other in group):
+                    group.append(one)
+                    break
+            else:
+                rounds.append([one])
+        if args.no_wait:
+            rounds = [plans]
+        by_plan = {}
+        for group in rounds:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(16, len(group)))) as pool:
+                for one, result in zip(group, pool.map(lay, group)):
+                    by_plan[id(one)] = result
+        results = [by_plan[id(one)] for one in plans]
         for one, result in zip(plans, results):
             one.update(result)
             state = "sent" if result["laid"] is None else ("done" if result["laid"] else f"NOT seen done in {args.seconds} s")
@@ -2086,6 +2143,67 @@ def activity_lines(activity=None, rate=None, points=None, flow=None):
     return lines
 
 
+def live_bots(run, mesh):
+    """{load client: the bots it holds that are not closed (in play, or on their way in)}; None for a client that
+    did not answer."""
+    gens = generators(run, mesh)
+    replies = each(gens, lambda gen: control(gen["ssh"], gen["port"], ["stats"])[0], "bots", workers=max(1, len(gens)))
+    out = {}
+    for gen in gens:
+        totals = sum_stats([replies[gen["id"]]]) if gen["id"] in replies else None
+        out[gen["id"]] = None if totals is None else int(totals.get("total", 0) - totals.get("closed", 0))
+    return out
+
+
+def apart_clients(gens, share):
+    """The load clients that hold a role kept apart: its share of them, spread evenly over the list (so over the
+    machines), one at least."""
+    count = max(1, round(share * len(gens)))
+    return [gens[int(k * len(gens) / count)]["id"] for k in range(count)]
+
+
+def activity_by_client(gens, activity, rate, flow, points, apart):
+    """{load client: its control lines} when one role has a rate of its own. The load client has one rate for all
+    its bots, so the role is kept apart: its share of the clients (`apart_clients`) give every bot of theirs that
+    role alone, at the role's rate, and the other clients share the other roles out among their bots, each role's
+    share made larger by as much as the role apart leaves, at the general rate. `apart` is (role, rate)."""
+    role, own_rate = apart
+    shares = {name: float(value) for name, _, value in (item.partition("=") for item in activity.split(","))}
+    if role not in shares:
+        sys.exit(f"activity: {role} is kept apart and is not among the roles ({activity})")
+    if len(gens) < 2:
+        sys.exit(f"activity: a role apart needs two load clients at least, and there is {len(gens)}")
+    own = set(apart_clients(gens, shares[role]))
+    # Among the other clients' bots each other role keeps its share of the bots that are not the role's.
+    rest = max(1e-9, 1 - shares[role])
+    others = ",".join(f"{name}={min(1.0, value / rest):.4g}" for name, value in shares.items() if name != role)
+    return {gen["id"]: (activity_lines(f"{role}=1", own_rate, points, flow) if gen["id"] in own else activity_lines(others or "off", rate, points, flow)) for gen in gens}
+
+
+def tell_bots_each(run, mesh, by_client, what="bots"):
+    """Sends each load client its own control lines; returns what was not taken, as `client: line: reply`."""
+    gens = [gen for gen in generators(run, mesh) if by_client.get(gen["id"])]
+    replies = each(gens, lambda gen: control(gen["ssh"], gen["port"], by_client[gen["id"]]), what, workers=max(1, len(gens)))
+    bad = []
+    for gen in gens:
+        got = replies.get(gen["id"])
+        for i, line in enumerate(by_client[gen["id"]]):
+            reply = "no reply" if got is None or i >= len(got) else got[i]
+            if not reply.startswith("ok"):
+                bad.append(f"{gen['id']}: {line[:60]}: {reply}")
+    return bad
+
+
+def apart_of(text):
+    """--activity-apart ROLE=RATE as (role, rate), or None."""
+    if not text:
+        return None
+    role, _, rate = text.partition("=")
+    if role not in ROLES or not re.fullmatch(r"\d+(\.\d+)?", rate):
+        sys.exit(f"--activity-apart {text}: wanted role=rate, a role of {', '.join(ROLES)} and its actions a bot a minute")
+    return role, float(rate)
+
+
 def points_of(args_points, files, guards=True):
     """{role: ["x,y,z", ...]} from --activity-points role=x,y,z;x,y,z (as often as needed) and the files `stage`
     writes: a stage's points by role, and its guard points (its floor, so that no bot takes it apart), which go
@@ -2168,6 +2286,7 @@ def cmd_bots(args):
     # pause. --per-minute sets the pause from that: so many joins a minute over all of them at most (an organization
     # makes so many new managed players a minute, and a player nobody has been is made at their first join).
     busy = sum(1 for lines in per.values() if lines)
+    turn = {name: k for k, name in enumerate(name for name, lines in per.items() if lines)}
     pause = max(args.wave_seconds, args.wave * busy * 60.0 / args.per_minute) if args.per_minute else args.wave_seconds
     if args.per_minute:
         print(f"bots: waves of {args.wave} on {busy} generator(s) every {pause:.1f} s: {args.wave * busy * 60.0 / pause:.0f} joins a minute at most")
@@ -2179,6 +2298,10 @@ def cmd_bots(args):
         host, port = gen["ssh"], gen["port"]
         if args.start:
             start_client(run, mesh, gen, args.threads)
+        if args.per_minute and busy > 1:
+            # Each client's waves start a part of the pause after the one before it: the joins come evenly, not
+            # every client's at the same moment.
+            time.sleep(pause * turn[gen["id"]] / busy)
         first_lines = [f"grid {grid}", f"altitude {altitude}"] + ([f"bounds {box.replace(',', ' ')}"] if args.process_box else [])
         if args.hazards:
             # The walk of 2026-11-30 keeps off lava, fire, cactus, deep water and drops; `off` is the walk the rungs before it had.
@@ -2197,6 +2320,19 @@ def cmd_bots(args):
             time.sleep(pause)
         return added
 
+    # Never twice: a name that joins while it is in play puts itself out, and each of the two joins again for good
+    # (2026-12-01: 360 bots joined twice made 2,748 rejoins in three minutes). So the load clients are asked what
+    # they hold before anything is added or started, and a join that does not find what it expects adds nothing.
+    held = live_bots(run, mesh)
+    silent = [name for name, count in held.items() if count is None]
+    live = sum(count for count in held.values() if count)
+    if silent and not args.start:
+        sys.exit(f"bots: {len(silent)} load client(s) did not answer ({', '.join(silent[:4])}): nothing added. --start starts them.")
+    if live != args.beside or (live and args.start):
+        most = ", ".join(f"{name} {count}" for name, count in sorted(held.items(), key=lambda item: -(item[1] or 0))[:4] if count)
+        sys.exit(f"bots: the load clients hold {live} bot(s) in play or on their way in ({most}), and this join " +
+                 ("would restart them (--start)" if live == args.beside else f"expects {args.beside} (--beside)") + ": nothing added. A name joined twice puts "
+                 "itself out again and again. Stop them (`botctl stop-all`), or say how many are there to stay (--beside N) and add other names.")
     before = {} if args.start else closed_bots(run, mesh)
     done = each(gens, add, "bots", workers=len(gens))
     print(f"bots: added {sum(done.values())} of {args.count} ({settings['botPrefix']}{first}..{settings['botPrefix']}{last}) over {len(gens)} generator(s), "
@@ -2215,6 +2351,16 @@ def cmd_bots(args):
               + ", ".join(f"{reason}: {count}" for reason, count in sorted(reasons.items(), key=lambda item: -item[1]))
               + f"): {', '.join(sorted(gone)[:8])}{', ...' if len(gone) > 8 else ''}. Were the servers ready? Add them again with --first/--count.", file=sys.stderr)
     # What they do besides moving, once they are all asked to join: the ramp is not loaded with it.
+    apart = apart_of(args.activity_apart)
+    if apart and args.activity:
+        by_client = activity_by_client(gens, args.activity, args.activity_rate, args.activity_flow, points, apart)
+        bad = tell_bots_each(run, mesh, by_client, "bots")
+        own = apart_clients(gens, float(dict(item.split("=") for item in args.activity.split(","))[apart[0]]))
+        print(f"bots: {apart[0]} apart on {len(own)} of {len(gens)} load client(s) at {apart[1]:g} a bot a minute ({', '.join(own[:12])}{', ...' if len(own) > 12 else ''}); "
+              f"the others: {by_client[next(g['id'] for g in gens if g['id'] not in own)][-1]}" + ("" if not bad else "; not taken: " + "; ".join(bad[:4])))
+        if bad:
+            sys.exit(1)
+        return
     lines = activity_lines(args.activity, args.activity_rate, points, args.activity_flow)
     if lines:
         bad = refused(tell_bots(run, mesh, lines, "bots"))
@@ -2420,7 +2566,8 @@ def main(argv=None):
     p.add_argument("--east", help="the id of its neighbour to the east")
     p.add_argument("--north", help="the id of the server north of a line that runs east-west: the stage is laid turned, its west side there")
     p.add_argument("--south", help="the id of its neighbour to the south")
-    p.add_argument("--around", help="the id of one server: the stage on every line it has (four at the centre of a 3 x 3), turned where the line runs east-west")
+    p.add_argument("--around", help="the id of a server, or several with commas: the stage on every line each has (four for a server with a neighbour on "
+                   "every side), turned where the line runs east-west")
     p.add_argument("--pairs", type=int, help="lay it on so many pairs spread over the grid, instead of one named pair")
     p.add_argument("--check", action="store_true",
                    help="lay nothing: ask each pair whether the stage still runs, by the states its own steps wait for (a clock's lamp lit and dark, "
@@ -2428,6 +2575,8 @@ def main(argv=None):
     p.add_argument("--check-seconds", type=float, default=30.0, help="with --check: how long each state may take to come")
     p.add_argument("--shift-z", type=int, help="move every z by so many blocks (default: the free place nearest the middle of the pair's row, in "
                                                "whole chunks, clear of the other stages laid on the pair)")
+    p.add_argument("--box", help="close the stage in a box of this block (glass): walls and a roof on its room's outermost blocks, each server "
+                   "filling its own half, so that nothing poured outside flows in and no bot walks in; the stage's own removal takes it down")
     p.add_argument("--remove", action="store_true",
                    help="take the stage back: its own <name>.remove.west and .remove.east steps, or else every block it set that is not floor, set to air")
     p.add_argument("--points-role", default="redstone", help="the role the stage's own `# points:` are for (default: redstone)")
@@ -2469,6 +2618,10 @@ def main(argv=None):
     p.add_argument("--activity", help="what the bots do besides moving, once added: role=share,... (the share of the bots given each role, "
                                       "1 in all at most) as the load client's `activity` takes it, or off")
     p.add_argument("--activity-rate", type=float, help="actions a bot a minute (`activity-rate`)")
+    p.add_argument("--activity-apart", help="ROLE=RATE: that role at a rate of its own. The load client has one rate, so the role's share of the load clients "
+                   "give all their bots that role at RATE, and the other clients share out the other roles at --activity-rate")
+    p.add_argument("--beside", type=int, default=0, help="how many bots the load clients hold already, in play or on their way in, that are to stay "
+                   "(a join in parts). The join adds nothing when they hold another number: a name joined twice puts itself out again and again")
     p.add_argument("--activity-flow", type=float, help="the share of the fluids a bot pours that it leaves to flow (`activity-flow`)")
     p.add_argument("--activity-points", action="append", help="role=x,y,z;x,y,z: places for a role's actions (`activity-points`); as often as needed")
     p.add_argument("--activity-points-file", action="append", help="a file `stage` wrote (<run>/stages/<name>.json): its points, by role")

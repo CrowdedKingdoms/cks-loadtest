@@ -742,8 +742,18 @@ def walk(args, sleep=time.sleep):
                 print(f"ladder: step {step['name']} has no places for {', '.join(missing)}: lay a stage (mesh.py stage) or give --activity-points; "
                       "--allow-no-points runs it without", file=sys.stderr)
                 return None
-            answers = meshlib.tell_bots(run, grid, control, "ladder")
-            bad = [line for line in meshlib.refused(answers) if line != "activity off"]
+            apart = step.get("apart") or ({args.apart.partition("=")[0]: float(args.apart.partition("=")[2])} if args.apart else None)
+            activity = step_activity(step, args.share)
+            if apart and activity != "off" and next(iter(apart)) in activity:
+                # A role with a rate of its own: its share of the load clients hold it alone (mesh.activity_by_client).
+                role, own_rate = next(iter(apart.items()))
+                gens = meshlib.generators(run, grid)
+                first = [line for line in control if not line.startswith("activity")] + [line for line in control if line.startswith("activity-points")]
+                by_client = meshlib.activity_by_client(gens, activity, step.get("rate", args.rate), step.get("flow", args.flow), None, (role, float(own_rate)))
+                bad = meshlib.tell_bots_each(run, grid, {gen["id"]: first + by_client[gen["id"]] for gen in gens}, "ladder")
+            else:
+                answers = meshlib.tell_bots(run, grid, control, "ladder")
+                bad = [line for line in meshlib.refused(answers) if line != "activity off"]
             if bad:
                 # A load client that does not know a line would be measured doing something else. (`activity off` not
                 # taken is a load client with no activities, which does nothing besides moving anyway.)
@@ -853,6 +863,7 @@ def main(argv=None):
     p.add_argument("--share", type=float, default=0.2, help="the share of the bots given each role of a step (0.2: a fifth dig, a fifth pour, ..., and in "
                                                             "the last step all five at once)")
     p.add_argument("--rate", type=float, default=12.0, help="actions a bot with a role starts in a minute (`activity-rate`)")
+    p.add_argument("--apart", help="ROLE=RATE: that role at a rate of its own, on its share of the load clients (a step's \"apart\": {role: rate} says it too)")
     p.add_argument("--flow", type=float, help="the share of the fluids poured that are left to flow (`activity-flow`; the load client's own is 0.1)")
     p.add_argument("--fly-y", type=int, help="the height of the flying step (default: the payload's flyAtY, or 210)")
     p.add_argument("--from", dest="from_step", help="run again from this step on")
