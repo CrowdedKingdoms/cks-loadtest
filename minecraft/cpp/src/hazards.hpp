@@ -12,6 +12,11 @@ namespace ckmc {
 
 // A drop of more than this many blocks is not walked off.
 inline constexpr double kMaxDrop = 3.0;
+// `rise`: ground more than so many blocks over where the walker stands is not gone up onto.
+// 0, unless set: any rise is. With no limit the ground lets a walker up everywhere and down
+// only where a drop is short, and over an hour the walkers of a grid end on its high ground
+// (2026-12-01: 348 of 462 ended more than five blocks higher than they began, 31 lower).
+inline constexpr double kNoRiseLimit = 0.0;
 // A harmful block counts when it is this far under the feet at the end of a step (a pool
 // at the foot of a bank) or this far over them (at the head).
 inline constexpr int kHazBelow = 3;
@@ -55,8 +60,10 @@ const CellLook& lookCell(const World& world, CellLook& slot, int cx, int cz, int
 // at its end. `ahead` is the look at the column the step ends in. `restedAt`: the height
 // it stands at now, or kNoStand. `cover`: it walks under a roof at the server's height,
 // where the heightmap says nothing of a drop or of water.
+// `maxRise`: how far over `restedAt` the ground at the step's end may be; kNoRiseLimit: any height.
 // None: the way is clear, or the step leads out of what the walker already stands in.
 // Water: deep water with no way out (the caller lets a walker that is in such water go on).
-Haz stepHazard(const World& world, const CellLook& ahead, double x, double z, double nx, double nz, double feet, double restedAt, bool cover);
+Haz stepHazard(const World& world, const CellLook& ahead, double x, double z, double nx, double nz, double feet, double restedAt, bool cover,
+               double maxRise = kNoRiseLimit);
 
 }  // namespace ckmc

@@ -18,7 +18,8 @@ mobs, drop and pick up items. It does not chat, run commands, or speak the CK UD
 
 A bot that walks looks at the ground ahead and keeps off lava, fire, magma, cactus, sweet
 berries, powder snow, a drop of more than three blocks and water it could not get out of;
-hurt by the world, it steps back. A bot the server keeps putting back at one spot turns,
+hurt by the world, it steps back. `rise 3` makes it go up no more than three blocks in a
+step either, so that it can come down again from where it went up. A bot the server keeps putting back at one spot turns,
 hops, digs, and at last asks to be moved (`list stuck`) and logs in again. `stats` counts
 `haz_avoided_<kind>`, `haz_retreats`, `stuck_now`, `stuck_total` and `connect_retries`
 (a first connect made again, with the waits of a rejoin). CK-MC-LOAD.md, "Hazards", "Held

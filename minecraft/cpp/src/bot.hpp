@@ -70,6 +70,8 @@ struct Shared {
   int connectRetries = kRejoinMaxAttempts;
   // `hazards`: a walking bot keeps off lava, fire, long drops and the rest.
   bool hazardsOn = true;
+  // `rise`: with hazards on, how many blocks up a walking bot goes in one step. 0: any height.
+  double maxRise = kNoRiseLimit;
 };
 
 enum class BotPhase : uint8_t { Connecting = 0, Login = 1, Config = 2, Play = 3, Closed = 4 };
@@ -313,6 +315,9 @@ class Bot {
   // It is on its way down such a drop, since this tick.
   bool takingDrop_ = false;
   int takingDropTick_ = 0;
+  // Boxed in with `rise` set: it is on its way up a rise it would not else go up, since this tick.
+  bool takingRise_ = false;
+  int takingRiseTick_ = 0;
   // Placed with no chunk in yet: the bot stands until this tick, or until the ground under
   // it is known, before it walks where it cannot see.
   int groundWaitUntil_ = 0;

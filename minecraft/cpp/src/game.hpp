@@ -34,12 +34,12 @@ inline constexpr int kComponentCount = static_cast<int>(sizeof(gen::kComponents)
 // the right tool drops it. With a tool in the hand the server is done sooner, never later.
 int handDigTicks(uint32_t state);
 
-// What a walking player keeps off. The first six are blocks; a drop and deep water are
-// what the ground ahead is.
-enum class Haz : uint8_t { None = 0, Lava = 1, Fire = 2, Magma = 3, Cactus = 4, Berry = 5, PowderSnow = 6, Drop = 7, Water = 8 };
-inline constexpr int kHazKinds = 9;
+// What a walking player keeps off. The first six are blocks; a drop, deep water and a rise
+// are what the ground ahead is. A rise counts only when `rise` sets how high one may be.
+enum class Haz : uint8_t { None = 0, Lava = 1, Fire = 2, Magma = 3, Cactus = 4, Berry = 5, PowderSnow = 6, Drop = 7, Water = 8, Rise = 9 };
+inline constexpr int kHazKinds = 10;
 // The names in the `stats` keys, by kind.
-inline constexpr const char* kHazNames[kHazKinds] = {"none", "lava", "fire", "magma", "cactus", "berry", "powder_snow", "drop", "water"};
+inline constexpr const char* kHazNames[kHazKinds] = {"none", "lava", "fire", "magma", "cactus", "berry", "powder_snow", "drop", "water", "rise"};
 // Lava, Fire (fire, soul fire, a campfire), Magma, Cactus, Berry (a sweet berry bush),
 // PowderSnow, or None.
 Haz hazardOfState(uint32_t state);

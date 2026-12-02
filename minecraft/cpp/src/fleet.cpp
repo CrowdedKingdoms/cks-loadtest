@@ -39,7 +39,8 @@ struct Cmd {
     ActivityFlow,
     ActivityPoints,
     ConnectRetries,
-    Hazards
+    Hazards,
+    Rise
   };
   Kind kind = Kind::StopAll;
   BotSpec spec;
@@ -277,6 +278,9 @@ struct Fleet::Worker {
           break;
         case Cmd::Kind::Hazards:
           shared.hazardsOn = cmd.on;
+          break;
+        case Cmd::Kind::Rise:
+          shared.maxRise = cmd.a;
           break;
       }
     }
@@ -573,6 +577,14 @@ void Fleet::setHazards(bool on) {
   for (auto& w : workers_) {
     Cmd cmd = cmdOf(Cmd::Kind::Hazards);
     cmd.on = on;
+    w->push(std::move(cmd));
+  }
+}
+
+void Fleet::setRise(double blocks) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::Rise);
+    cmd.a = blocks;
     w->push(std::move(cmd));
   }
 }

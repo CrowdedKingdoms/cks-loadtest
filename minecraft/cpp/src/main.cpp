@@ -25,7 +25,7 @@ void usage() {
       << "  --control host:port     line protocol: add, stop, stop-all, quit, stats, list,\n"
       << "                          bounds, rally, unrally, speed, altitude, grid,\n"
       << "                          activity, activity-rate, activity-flow, activity-points,\n"
-      << "                          connect-retries, hazards\n"
+      << "                          connect-retries, hazards, rise\n"
       << "  --threads N             worker threads (default 1)\n"
       << "  --journal PATH          every bot's lines go to PATH, not to stdout\n"
       << "  --bounds minX,minZ,maxX,maxZ   wander turns back at this rectangle\n"
@@ -36,6 +36,7 @@ void usage() {
       << "  --activity-flow S       share of poured fluids left to flow (default 0.1)\n"
       << "  --connect-retries N     times a bot that never got in connects again (default 10)\n"
       << "  --hazards on|off        walking bots keep off lava, fire, long drops (default on)\n"
+      << "  --rise N|off            walking bots go up no more than N blocks in a step (default off)\n"
       << "  --name NAME --host H --port P   one bot, no control socket\n"
       << "  --path seam|triangle|wander|stand   default seam; stand: on the ground, not walking\n"
       << "  --waypoints x,y,z,side;...      triangle only\n"
@@ -110,6 +111,7 @@ int main(int argc, char** argv) {
   double activityFlow = ckmc::kDefaultFlowShare;
   int connectRetries = ckmc::kRejoinMaxAttempts;
   bool hazards = true;
+  double rise = ckmc::kNoRiseLimit;
   ckmc::BotSpec single;
   std::string control = argValue(args, "--control", "");
   try {
@@ -148,6 +150,11 @@ int main(int argc, char** argv) {
       if (raw != "on" && raw != "off") throw std::runtime_error("--hazards is on or off");
       hazards = raw == "on";
     }
+    if (has(args, "--rise")) {
+      std::string raw = argValue(args, "--rise", "");
+      rise = raw == "off" ? 0.0 : ckmc::parseNumber(raw);
+      if (raw != "off" && (rise < 1.0 || rise > 64.0)) throw std::runtime_error("--rise is 1 to 64 blocks, or off");
+    }
     threads = std::stoi(argValue(args, "--threads", "1"));
     if (control.empty()) single = specFrom(args);
     std::string journal = argValue(args, "--journal", "");
@@ -171,6 +178,7 @@ int main(int argc, char** argv) {
   fleet.setActivityFlow(activityFlow);
   fleet.setConnectRetries(connectRetries);
   fleet.setHazards(hazards);
+  fleet.setRise(rise);
   if (activity.on) fleet.setActivity(activity);
 
   int rc = 0;
