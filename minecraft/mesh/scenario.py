@@ -20,10 +20,10 @@ before anything is sent: a mesh under load is not restarted for a test. With --p
 identity=fake is refused too.
 
 --pair is one rebuilt pair, not a mesh. The json names dir, log and steps, and each server's id, ssh, host and port.
-The client joins that port. The 25599 in a step only chooses the west side. Do not commit the json: it holds addresses.
-The seam pair is not on Tailscale, so --pair connects with ordinary ssh (CK_SSH_KEY, or the cluster key if that file
-exists). A mesh --run still uses Tailscale SSH, and a local mesh (mesh.py's, on this machine) is reached through its
-run folder.
+The client joins host on that port. The 25599 in a step only chooses the west side. ssh is the Tailscale name; host
+stays the game address. Do not commit the json: it holds addresses.
+The seam pair is on Tailscale, so --pair connects with Tailscale SSH to that ssh name, the same way a mesh --run does.
+A local mesh (mesh.py's, on this machine) is reached through its run folder.
 
 Between runs: a server remembers how many lines of its step file it has read and plays whatever comes after, and it
 reads the file from the top when it starts. So before a run each server of the pair is sent `abort` (it drops every
@@ -60,19 +60,9 @@ FAILED = re.compile(r"Server script: .* failed$|Server script: unknown step|Serv
 
 
 def ssh(server, command, timeout=60, input=None, binary=False):
-    """Tailscale SSH as ubuntu, or ordinary ssh for a seam --pair: the reply's text (its bytes with binary), or raises
-    with what the far side said. Mesh hosts are on Tailscale. The seam pair is not, so --pair uses the address in the json."""
-    if PAIR:
-        key = os.environ.get("CK_SSH_KEY")
-        if not key:
-            fallback = Path.home() / ".local/state/cks-test-mc-cluster/id_ed25519"
-            key = str(fallback) if fallback.is_file() else None
-        argv = ["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"]
-        if key:
-            argv += ["-i", key]
-        argv += [f"ubuntu@{server.get('ssh') or server.get('host')}", command]
-    else:
-        argv = ["tailscale", "ssh", f"ubuntu@{server['ssh']}", command]
+    """Tailscale SSH as ubuntu to the record's ssh name: the reply's text (its bytes with binary), or raises
+    with what the far side said. A mesh --run and a seam --pair both use it. The game client still joins host."""
+    argv = ["tailscale", "ssh", f"ubuntu@{server['ssh']}", command]
     result = subprocess.run(argv, capture_output=True, timeout=timeout, input=input.encode() if isinstance(input, str) else input)
     if result.returncode != 0:
         said = (result.stderr.strip()[-300:] or result.stdout.strip()[-300:]).decode(errors="replace")
