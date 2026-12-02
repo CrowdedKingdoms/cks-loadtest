@@ -936,8 +936,11 @@ SLOW_PIECE_US = 50_000
 # The mod's line as a server starts, with cluster.autosaveApart: the second of every five minutes it saves the world in.
 SAVE_SLOT = re.compile(r"saves the world (\d+) s into every (\d+) s")
 # A read of the app's stored edits that brought news (cks-minecraft-mod PR 51), and the line before it (one a cell).
-EDIT_READ = re.compile(r"Loaded (\d+) block edits in area a(-?\d+),(-?\d+) \((whole|since the last read)\): (\d+) new to this server, (\d+) put in, "
-                       r"(\d+) waiting for their chunks, (\d+) sent to the servers that run them")
+# From the jar that reads the columns a server runs (2026-12-02) the area is named four ways: the whole area (a14,4), this
+# server's columns of it (a15,3:1f1f...), an area read for a server that cannot read (a16,2@east) and columns of it read
+# for that server (a15,2@east:e0e0...).
+EDIT_READ = re.compile(r"Loaded (\d+) block edits in area (a-?\d+,-?\d+(?:@[A-Za-z0-9_-]+)?(?::[0-9a-f]+)?) \((whole|since the last read)\): (\d+) new to this server, "
+                       r"(\d+) put in, (\d+) waiting for their chunks, (\d+) sent to the servers that run them")
 EDIT_READ_OLD = re.compile(r"Loaded (\d+) block edits around cell (\S+)")
 # The seam's own line for one neighbour, written every ten seconds or so: whether this server's ticks wait for that
 # neighbour now (held=1: the two are in step; 0: it was let go), the ticks it must keep up for to be taken back
@@ -1097,10 +1100,14 @@ def edit_reads(text):
     old = EDIT_READ_OLD.findall(text or "")
     if not new and not old:
         return None
-    out = {"reads": len(new) + len(old), "whole": sum(1 for row in new if row[3] == "whole"), "rows": sum(int(row[0]) for row in new) + sum(int(row[0]) for row in old)}
+    out = {"reads": len(new) + len(old), "whole": sum(1 for row in new if row[2] == "whole"), "rows": sum(int(row[0]) for row in new) + sum(int(row[0]) for row in old)}
     if new:
-        out.update(new=sum(int(row[4]) for row in new), putIn=sum(int(row[5]) for row in new), waiting=sum(int(row[6]) for row in new),
-                   sent=sum(int(row[7]) for row in new))
+        out.update(new=sum(int(row[3]) for row in new), putIn=sum(int(row[4]) for row in new), waiting=sum(int(row[5]) for row in new),
+                   sent=sum(int(row[6]) for row in new))
+        # Reads made for another server, which had no player to read with: the area's name carries that server's id.
+        other = [row for row in new if "@" in row[1]]
+        if other:
+            out.update(forOthers=len(other), forOthersRows=sum(int(row[0]) for row in other))
     if old:
         out["oldLines"] = len(old)
     return out

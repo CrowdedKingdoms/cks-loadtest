@@ -278,6 +278,7 @@ def read_window(grid, folder, start, end):
                                        and (key != "and this server" or "stores" in line)) for key, name in EDIT_LINES},
                "loadedHere": sum(1 for line in text.splitlines() if "chunks for more than 300 s" in line and "loaded here" in line and start <= line[1:9] <= end),
                "longEdit": sum(1 for tick in ticks if "edit-loader" in tick["parts"]),
+               "readLines": mesh.edit_reads("\n".join(line for line in text.splitlines() if "block edits in area" in line and start <= line[1:9] <= end)) or {},
                "tokenExpired": sum(1 for line in text.splitlines() if "app token expired" in line and start <= line[1:9] <= end),
                "lookupsFailed": sum(1 for line in text.splitlines() if "Could not resolve hostname" in line and start <= line[1:9] <= end)}
         for tick in ticks:
@@ -426,6 +427,10 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
     out.append(f"- stored-edit reads {total('editReads'):,} (whole {total('editWhole'):,}), rows read {total('editRows'):,}, news {total('editNews'):,}, put in {total('editSet'):,}, "
                f"sent on to owners {total('editSent'):,}, taken {total('editTaken'):,}, reads failed {total('editFailed'):,}; "
                f"longest tick's share of putting rows in {max((r['most'].get('editApplyMaxUs') or 0) for r in game.values()) / 1000:.2f} ms")
+    read_lines = {key: sum(r["readLines"].get(key, 0) for r in everyone.values()) for key in ("reads", "whole", "rows", "new", "putIn", "waiting", "sent", "forOthers", "forOthersRows")}
+    out.append(f"- the reads' own lines (a read that brought rows): {read_lines['reads']:,} ({read_lines['whole']:,} whole), {read_lines['rows']:,} rows, {read_lines['new']:,} new, "
+               f"{read_lines['putIn']:,} put in, {read_lines['sent']:,} sent to the servers that run them; **read for another server (`@<id>` in the area's name): "
+               f"{read_lines['forOthers']:,} reads, {read_lines['forOthersRows']:,} rows** on {sum(1 for r in everyone.values() if r['readLines'].get('forOthers'))} server(s)")
     waiting = sorted(((r["now"].get("editWaitingNow") or 0, sid) for sid, r in everyone.items()), reverse=True)
     out.append(f"- edits waiting for their chunks: at the window's end {sum(count for count, _ in waiting):,}"
                + (" (" + ", ".join(f"{sid} {count}" for count, sid in waiting[:8] if count) + ")" if waiting[0][0] else "")
@@ -466,6 +471,11 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
         "fleet.up", "fleet.here", "fleet.carried", "fleet.uncarried", "fleet.idle", "fleet.carries", "fleet.carryOk", "fleet.carryFailed", "fleet.recarried", "fleet.released",
         "fleet.releasedLate", "fleet.left", "fleet.refreshes", "fleet.refreshFailed", "fleet.reopened", "fleet.hubReconnects", "fleet.sendRefused", "fleet.noRoom", "fleet.tableFull",
         "fleet.lostReports", "fleet.withdrawn", "fleet.gqlBusy")))
+    out.append("- a player's calls and tokens (the jar of 2026-12-02; all should read 0 while CK's addresses stand): " + ", ".join(
+        f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in (
+            "fleet.tokenRefreshes", "fleet.tokenRefreshFailed", "fleet.tokenRefreshUnreachable", "fleet.tokenRefreshRefused", "fleet.tokenExpired", "fleet.apiUnreachable",
+            "fleet.rediscovered", "fleet.fellBack", "fleet.wentBack", "fleet.leftAhead", "fleet.strays", "fleet.displaced", "fleet.releasedOther", "fleet.notPresent",
+            "fleet.reassertLost", "fleet.gqlArrival", "fleet.gqlJoin", "fleet.gqlSteady", "fleet.hubCalls", "fleet.apiCalls", "fleet.reasserts")))
     out.append("- sign-ins: " + ", ".join(f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in ("signin.sent", "signin.ok", "signin.told", "signin.retried", "signin.gaveUp",
                                                                                                              "signin.openFailed", "signin.waitedMs")))
 

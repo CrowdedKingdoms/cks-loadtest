@@ -303,15 +303,19 @@ async function up(count, flavorName) {
     for (let t = 0; t < 36; t++) {
       try {
         const status = execSync("tailscale status", { encoding: "utf8" });
-        const line = status
+        // The machine's own name first. A name the tailnet lengthened (a stale device held it) only when it is
+        // no other machine's of this fleet: `x-1` must never take `x-10`'s address.
+        const tracked = new Set(state.vms.map((v) => v.name));
+        const online = status
           .split("\n")
-          .find((l) => {
-            const parts = l.trim().split(/\s+/);
-            return (
-              parts[1] === vm.name ||
-              (parts[1] && parts[1].startsWith(vm.name + "-"))
-            ) && !l.includes("offline");
-          });
+          .filter((l) => !l.includes("offline"))
+          .map((l) => ({ l, name: l.trim().split(/\s+/)[1] }));
+        const line = (
+          online.find((o) => o.name === vm.name) ||
+          online.find(
+            (o) => o.name && o.name.startsWith(vm.name + "-") && !tracked.has(o.name),
+          ) || {}
+        ).l;
         if (line) {
           const tip = line.split(/\s+/)[0];
           vm.tailnetIp = tip;
