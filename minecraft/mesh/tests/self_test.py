@@ -348,6 +348,12 @@ def test_slow_lines():
     equal(mesh.edit_reads("[11:29:14] [Server thread/INFO]: Loaded 35334 block edits around cell -2,4,13\n"), {"reads": 1, "whole": 0, "rows": 35334, "oldLines": 1},
           "the line of the jars before it still counts as a read")
     equal(mesh.edit_reads("no reads here"), None, "a piece of log with none")
+    four = ("Loaded 5 block edits in area a14,4 (whole): 5 new to this server, 4 put in, 0 waiting for their chunks, 0 sent to the servers that run them\n"
+            "Loaded 40 block edits in area a15,3:1f1f1f1f1f1f1f1f (since the last read): 40 new to this server, 38 put in, 0 waiting for their chunks, 0 sent to the servers that run them\n"
+            "Loaded 2535 block edits in area a16,2@s0007 (whole): 2535 new to this server, 0 put in, 0 waiting for their chunks, 2535 sent to the servers that run them\n"
+            "Loaded 1138 block edits in area a-15,2@east:e0e0e0e0e0e0e0e0 (since the last read): 1135 new to this server, 0 put in, 0 waiting for their chunks, 1135 sent to the servers that run them\n")
+    equal(mesh.edit_reads(four), {"reads": 4, "whole": 2, "rows": 3718, "new": 3715, "putIn": 42, "waiting": 0, "sent": 3670, "forOthers": 2, "forOthersRows": 3673},
+          "the four names an area has in the jar that reads a server's own columns, and the reads made for another server")
     row = mesh.server_row({"id": "s0101"}, new + "[15:00:00] [Server thread/ERROR]: Encountered an unexpected exception\n[15:02:00] [Server thread/INFO]: Done (12.3s)! For help\n"
                           + meter(tps=19.3, at="15:02:10", feat=late(seam={"seamLetGos": 1})), context={"place": "centre"})
     equal((row["place"], row["interval"]["slow"][0]["causes"], row["interval"]["editReads"]["whole"], row["interval"]["ended"]),
