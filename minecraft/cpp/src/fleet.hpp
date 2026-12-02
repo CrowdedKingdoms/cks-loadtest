@@ -48,6 +48,8 @@ class Fleet {
   void setConnectRetries(int most);
   // Whether walking bots keep off lava, fire, long drops and the rest.
   void setHazards(bool on);
+  // With hazards on: how many blocks up a walking bot goes in one step. 0: any height.
+  void setRise(double blocks);
   // The block coordinates a role is given. An empty list takes them away.
   void setActivityPoints(Role role, std::vector<BlockPos> points);
   // Sends the first `count` bots in play (in the order they were added; all when count < 0)

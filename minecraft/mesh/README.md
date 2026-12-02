@@ -175,8 +175,63 @@ own: `bots --roam --process-box` adds them with none and sets the grid's box as 
 Where the bots wander is one of three: `bots --roam`, the whole grid (they cross every line, and over an hour they
 gather where the ground holds them: see "Limits found"); `bots` alone, each in the cell it joined less `--inset`
 (no line is crossed); `bots --reach N`, each in the cell it joined and N blocks over its lines (the lines are
-crossed, and a server can hold only its own bots and its neighbours' within N blocks of a line; not yet run
-on a mesh).
+crossed, and a server can hold only its own bots and its neighbours' within N blocks of a line).
+
+**How the bots walk: `bots --rise 3`.** The load client's `rise`: a walking bot goes up no more than three blocks
+in one step, as it walks off no drop of more than three, so a step up can be taken back down. Without it the
+ground lets a bot up everywhere and down only where a drop is short, and the bots end on the high ground and stop
+travelling. On a local pair on a mesh's own hilly ground (2026-12-02, 60 bots each way, 25 minutes, free of both
+cells): as the walk was, a bot ranged 140 blocks in its first five minutes and 24 in its last, 56 of 60 ended in
+one of the two cells and 40 ended more than five blocks higher than they began (3 lower), with 143 crossings;
+with `rise 3` it ranged 172 and 168, 39 of 60 ended in that cell, 31 ended higher and 16 lower, with 486
+crossings. Off unless asked (`--rise 0` says so), so that a step can be compared with one of an earlier run.
+
+**A role that needs a place: `bots --activity-apart ROLE --stage-box ROLE=STAGE`.** `--activity-apart` can be
+given more than once, with a rate (`fluids=6`) or without (the general rate): each role apart takes its share of
+the load clients, no client twice. With `--stage-box redstone=levers` the bots of the redstone role's clients are
+boxed on their own server's half of the lever stage laid on a pair with that server (`stage_half`: a block inside
+the room's edges and off the line, so they cross no line) and put there by their server once they have joined
+(the script's `tp`). A redstone bot acts only with a lever within four blocks and nothing leads a wandering bot
+to one: 596 redstone bots acted 548 times in 75 minutes on 100 servers, and 20 boxed ones acted 49 times in their
+first 40 seconds on a local pair. `stage --stage levers --pairs N` with N half the grid's servers gives every
+server one half.
+
+**Stages at the ground's height, and rings whose rounds can be counted.** A stage's steps are written for a floor
+at y 69. `stage --ground` lays it where the ground is: each of the pair's servers is asked how high its own half's
+ground stands (nine columns, the game's own heightmap by `execute positioned over`, a marker a column, the
+console's answers read from the log), and the middle answer of the eighteen is where the stage's air begins;
+every y of the stage's steps, points, guard points and room moves by the difference, and the record keeps it
+(`dy`, `ground`), so `--check`, `--remove` and `--watch-only` find the stage where it stands. `stage --watch`
+tells each server, once the stage is laid, to log every change of the blocks the stage's own steps wait on (a
+clock's lamp on each side of its line, the place the other side's piston pushes its block to), by the name
+`<stage>.<west>-<east>.<owner>`: `Redstone watch <name> tick=<n> ...` with the tick the cluster counts together,
+two lines a round a block. The mod's `tools/seam-rounds.py` counts the rounds from those lines. A server that
+starts again forgets what it watches: `stage --stage <name> --watch-only` tells every pair of the record again.
+
+**Fluids stored as sources: `payload --fluid-sources-only`.** `blocks.fluidSourcesOnly` in every server's config
+(cks-minecraft-mod PR 61): a fluid's sources and what its flow makes or destroys are stored, the flowing blocks
+are not. Refused on a jar without the switch, and `run.json` says how the run stored fluids.
+
+**A look.** `mesh.py look --run $RUN --versions-cmd <command>` prints in a dozen lines what a join or a hold needs
+looked at: how many play; how evenly they stand (least, middle, most, and every server more than half again over
+or under the average); what each role did since the last look, with a role that did nothing while others acted
+said in capitals; what the walk kept off; how many API instances the tier has and whether that changed since the
+first look; what is stored a minute; the ticks of 100 ms or more. The versions command prints, among whatever
+else, one line for every API instance the tier has: `api-instance <name> <status> ...` (`ReadyForClients` is one
+that takes players). An instance made and taken back during a load gives players an address that then goes away
+(2026-12-01), so the look counts them each time. The first look of a run folder is kept in `looks.json`.
+
+**Reading a hold from the logs: `holdlog.py`.** `python3 minecraft/mesh/holdlog.py --run $RUN --logs <folder>
+--from HH:MM:SS --to HH:MM:SS` reads every server's fetched log (`<id>.log` or `.log.gz`) and prints the window
+as markdown: the two pace lines on every game server and how many kept both; every line that missed with what it
+is put down to (what the meter line names, the ticks of 100 ms or more in its ten seconds with the largest part
+of each, the block cache's hand-overs of a millisecond or more, seam waits and writes too short to be one tick,
+the players when there were 80 or more, and what the mean tick was made of); the default server apart; the long
+ticks counted and summed by cause, a server; fluids stored as sources (`feat9`); the block cache and stored
+edits; players left standing on a closed connection, tokens that ran out, lookups that failed; fleet sessions and
+sign-ins; the seam (let-gos with and without the neighbour's own long tick, the head room's cuts, the warm-up);
+the servers by place. `--seam-rounds <the mod's tools/seam-rounds.py>` adds the rings' rounds, `--fleet-watch
+<script>` the fleet agent's own report, `--json` writes the rows.
 
 **A 3 x 3: the first server with four lines.** The middle cell of a 3 x 3 has a neighbour across every side and
 four more at its corners; on a 2 x 2 every server is a corner. `mesh.py layout --run $RUN` prints the plan as a
@@ -588,10 +643,10 @@ and sends the same call again. An API without the bulk mutation (before Applicat
   - **On ground nobody has dug a blocks bot acts 8.5 times a minute**, against once on ground dug over in earlier
     runs. Rows are written only while a role acts.
   - **The redstone role needs stages in reach, at the height of the ground**: 596 redstone bots acted 548 times
-    in 75 minutes with 52 lever stages on 100 cells. A stage is laid at one height (y 70) whatever the ground is.
+    in 75 minutes with 52 lever stages on 100 cells. A stage was laid at one height (y 70) whatever the ground is.
     Of the 24 lever stages a sampled bot walked over, the ground was within three blocks of the levers at 11 and
     12 to 104 blocks above them at 13. Nothing leads a redstone bot to a lever: it acts when its walk passes
-    within four blocks of one.
+    within four blocks of one. Since 2026-12-02: `stage --ground`, and `bots --stage-box redstone=levers`.
   - **Bots that roam the whole grid gather on high ground.** A walking bot rises onto any ground ahead of it and
     walks off no drop of more than three blocks, so the ground lets it up and not down. Of 462 bots whose
     journals were kept, 348 ended more than five blocks higher than they began and 31 lower; in their first ten
@@ -599,7 +654,8 @@ and sends the same call again. An API without the bulk mutation (before Applicat
     to 95 a cell an hour later, still spreading, and the carries a minute outside the token refreshes fell from
     about 370 to about 220. `bots --reach N` (without `--roam`) keeps each bot to the cell it joined and N blocks
     over its lines: it still crosses them, and no server fills from far cells or empties into them. The walk is
-    not changed by that: a bot still ends on the high ground of its own box.
+    not changed by that: a bot still ends on the high ground of its own box. `bots --rise 3` changes the walk
+    (above, "How the bots walk"): use both.
   - **`pregen --remove` lets every forced chunk go, the stages' too.** Make the chunks before the stages are laid,
     or force the stages' chunks again afterwards.
   - **Servers of a pair that stop half a minute apart lose a piston ring's moving blocks** (`up` puts the payload
@@ -617,6 +673,21 @@ and sends the same call again. An API without the bulk mutation (before Applicat
     all, 27 minutes later; the tenth of the players who had been given it failed every read and every token
     refresh (tried again each 10 s) until their tokens ran out, then were signed in again. A versions helper
     must list every API instance the tier has, not two by name.
+- **What each role stores once fluids are stored as sources and the redstone bots stand on their stages
+  (2026-12-02, a local pair on a mesh's own ground, in-memory CK; `voxOut`, the edits sent to CK):**
+  - Blocks: 10 to 11 a bot a minute at 12 actions a minute on new ground, 1.2 an action that took.
+  - Fluids: 73 a bot a minute at 12, 29 at 2, 8 at 0.5. For each action that took: 4.4, 9.9 and 11.1. A pour
+    that lies longer makes and destroys more (cobblestone and stone where water meets lava, a row of air for
+    each snow layer or plant it takes), up to about 11; the flowing blocks, 23 an action at 12, are not stored.
+  - **Redstone: 207 a bot a minute at 12 and 25 at 1, about 28 for each action sent** (the lever, its dust on
+    both sides of the line and the lamp; a button twice). The role stored next to nothing before, because its
+    bots stood nowhere near a lever.
+  - Five roles a fifth each at 12 are 46 a bot a minute: 139,000 a minute at 3,000 players, where a
+    nine-server check sent 19,560 a minute and a full mesh 11,500 (which added 0.49 rows a write). Give the
+    fluids and the redstone rates of their own (`--activity-apart fluids=1 --activity-apart redstone=0.25`)
+    and reckon the edits before the join; `look` says what is sent a minute.
+  - Mob spawning off on the default server alone (`say --only out "gamerule spawn_mobs false"`: the rule is
+    each server's own) took half of its spawning phase and a third of its tick.
 - **Look for bots that are stuck before believing put-backs.** Two of 160 stood walled in at one spot for the whole
   of 2026-11-30 and were sent a position at nearly every move: `feat4[putBacks]` read 13 a second on the grid
   wandering and 35 standing, all of it theirs (0 with the 80 bots that did not include them). Count ` at ` lines a

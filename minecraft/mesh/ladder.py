@@ -617,6 +617,10 @@ def step_lines(step, args, run_record, points):
     hazards = step.get("hazards", getattr(args, "hazards", None))
     if hazards:
         lines.append(f"hazards {hazards}")
+    # How many blocks up a walking bot goes in one step (0: any height): a step's "rise", or --rise for every step.
+    rise = step.get("rise", getattr(args, "rise", None))
+    if rise is not None:
+        lines.append(f"rise {rise:g}" if rise else "rise off")
     activity = step_activity(step, args.share)
     acting = activity != "off"
     # Every place there is goes with a step that acts: the stages' points to click, and their floors to keep off.
@@ -742,14 +746,15 @@ def walk(args, sleep=time.sleep):
                 print(f"ladder: step {step['name']} has no places for {', '.join(missing)}: lay a stage (mesh.py stage) or give --activity-points; "
                       "--allow-no-points runs it without", file=sys.stderr)
                 return None
-            apart = step.get("apart") or ({args.apart.partition("=")[0]: float(args.apart.partition("=")[2])} if args.apart else None)
+            apart = step.get("apart") or (meshlib.apart_of(args.apart) if args.apart else None)
             activity = step_activity(step, args.share)
-            if apart and activity != "off" and next(iter(apart)) in activity:
-                # A role with a rate of its own: its share of the load clients hold it alone (mesh.activity_by_client).
-                role, own_rate = next(iter(apart.items()))
+            if apart and activity != "off" and all(role in activity for role in apart):
+                # Roles with a rate (or a place) of their own: each one's share of the load clients hold it alone
+                # (mesh.activity_by_client). A rate of null is the general rate.
                 gens = meshlib.generators(run, grid)
                 first = [line for line in control if not line.startswith("activity")] + [line for line in control if line.startswith("activity-points")]
-                by_client = meshlib.activity_by_client(gens, activity, step.get("rate", args.rate), step.get("flow", args.flow), None, (role, float(own_rate)))
+                by_client = meshlib.activity_by_client(gens, activity, step.get("rate", args.rate), step.get("flow", args.flow), None,
+                                                       {role: (None if own_rate is None else float(own_rate)) for role, own_rate in apart.items()})
                 bad = meshlib.tell_bots_each(run, grid, {gen["id"]: first + by_client[gen["id"]] for gen in gens}, "ladder")
             else:
                 answers = meshlib.tell_bots(run, grid, control, "ladder")
@@ -863,7 +868,9 @@ def main(argv=None):
     p.add_argument("--share", type=float, default=0.2, help="the share of the bots given each role of a step (0.2: a fifth dig, a fifth pour, ..., and in "
                                                             "the last step all five at once)")
     p.add_argument("--rate", type=float, default=12.0, help="actions a bot with a role starts in a minute (`activity-rate`)")
-    p.add_argument("--apart", help="ROLE=RATE: that role at a rate of its own, on its share of the load clients (a step's \"apart\": {role: rate} says it too)")
+    p.add_argument("--apart", action="append",
+                   help="ROLE=RATE, as often as needed: that role at a rate of its own, on its share of the load clients; ROLE alone keeps it apart at "
+                        "the general rate (a step's \"apart\": {role: rate or null} says it too)")
     p.add_argument("--flow", type=float, help="the share of the fluids poured that are left to flow (`activity-flow`; the load client's own is 0.1)")
     p.add_argument("--fly-y", type=int, help="the height of the flying step (default: the payload's flyAtY, or 210)")
     p.add_argument("--from", dest="from_step", help="run again from this step on")
@@ -884,6 +891,8 @@ def main(argv=None):
                                                  "client's stuck_now); not judged when not given")
     p.add_argument("--hazards", choices=("on", "off"), help="the load client's `hazards` for every step that does not name its own (a step's "
                                                             "\"hazards\"): off is the walk of the rungs before 2026-11-30")
+    p.add_argument("--rise", type=float, help="the load client's `rise` for every step that does not name its own (a step's \"rise\"): a walking bot goes up "
+                                              "no more than so many blocks in a step; 0 is any height")
     p.add_argument("--versions-cmd", help="a command that prints the platform's versions: run at the walk's and at every step's start and end; "
                                           "a step whose two readings differ is marked rolled, does not count and is run again")
     p.add_argument("--roll-repeats", type=int, default=1, help="how often a step the platform was rolled under is run again at once")

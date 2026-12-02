@@ -214,7 +214,7 @@ std::string formatStats(const FleetStats& s) {
   field("connect_retries", s.connectRetries);
   field("stuck_now", s.stuckNow);
   field("stuck_total", s.stuckTotal);
-  for (size_t kind = 1; kind < 9; kind++) field((std::string("haz_avoided_") + kHazardNames[kind]).c_str(), s.hazAvoided[kind]);
+  for (size_t kind = 1; kind < 10; kind++) field((std::string("haz_avoided_") + kHazardNames[kind]).c_str(), s.hazAvoided[kind]);
   field("haz_retreats", s.hazRetreats);
   return out;
 }
