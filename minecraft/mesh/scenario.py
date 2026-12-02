@@ -35,6 +35,11 @@ A scenario that starts a game client ("note client") has its steps held from tha
 server's log says the client's player logged in: a cross, and the other side's wait for it, would otherwise start
 while the game is still opening. --no-hold sends everything at once, as before.
 
+On a pair, the viewer logs `note phase <name>` only after the steps before it have passed, including the seenmark
+that closes that sample. `note await <name>` on the walker is not sent to the server. The steps after it stay
+unsent until the other side has logged that phase, so the walker cannot enter the next range while the sample of
+the stand they are on is still open.
+
 A wait a server's script gave up on ("not met after") is a miss; the scenario passes with none, both sides done.
 With --strict a step that failed ("Server script: ... failed"), a step the server does not know ("unknown step") and
 a forceload whose chunks did not load also make it a fail. Prints one JSON line and exits 0 on a pass, 1 on a fail.
@@ -45,6 +50,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -272,6 +278,89 @@ def nudge_cross_x(line, nudged):
     return " ".join(words)
 
 
+def start_side(steps, name):
+    """Where a named player who is not already started joins.
+
+    A player who is ?arrived on only one side starts on the other side. That is the
+    server they are on before the cross. seen's walker is ?on on both sides and
+    ?arrived only on west, so the old rule, which treated a side with no ?arrived
+    as fresh and then took the first side, started them on west.
+    """
+    def arrival_index(lines):
+        for i, line in enumerate(lines):
+            words = line.split()
+            if words and words[0] == "?arrived" and name in words:
+                return i
+        return None
+
+    def on_index(lines):
+        for i, line in enumerate(lines):
+            words = line.split()
+            if words and words[0] == "?on" and name in words:
+                return i
+        return None
+
+    ons = {side: on_index(lines) for side, lines in steps.items()}
+    present = [side for side, index in ons.items() if index is not None]
+    if not present:
+        return None
+    if len(present) == 1:
+        return present[0]
+    arrived = [side for side in present if arrival_index(steps[side]) is not None]
+    if len(arrived) == 1:
+        others = [side for side in present if side not in arrived]
+        if len(others) == 1:
+            return others[0]
+    fresh = []
+    for side in present:
+        arrival = arrival_index(steps[side])
+        if arrival is None or arrival > ons[side]:
+            fresh.append(side)
+    return fresh[0] if len(fresh) == 1 else present[0]
+
+
+def _seat_num(value):
+    return str(int(value)) if value == int(value) else str(value)
+
+
+def seat_spot(lines, name, side, near):
+    """Where this player's next login on `side` should read them.
+
+    The hub record otherwise sends them to whichever server last saved their spot.
+    A teleport that stays on this side, and outside the line's platform (blocks
+    1984 through 2016, which a scenario fills while a headless client is already
+    connecting), is that stand. A viewer with no such teleport stands near the
+    line, where the other side's far stand is an avatar. A walker stands on this
+    side's far mark, which those fills do not cover.
+    """
+    for line in lines:
+        words = line.split()
+        if len(words) < 4 or words[0] != "tp" or words[1] != name:
+            continue
+        if not (NUMBER.match(words[2]) and NUMBER.match(words[3])):
+            continue
+        x = float(words[2])
+        # The cleanup teleport is 0 0, and anything outside the stage is not a stand.
+        if not (X_FROM <= x <= X_TO):
+            continue
+        if side == "west" and x >= REFERENCE_LINE_X:
+            continue
+        if side == "east" and x < REFERENCE_LINE_X:
+            continue
+        if 1984 <= x <= 2016:
+            continue
+        return _seat_num(x), _seat_num(float(words[3]))
+    if side == "west":
+        return ("1990", "-30") if near else ("1900", "-30")
+    return ("2016", "-30") if near else ("2100", "-30")
+
+
+def seat_line(lines, name, side, near):
+    """`relocate` so the next login on this server reads the player on this side."""
+    x, z = seat_spot(lines, name, side, near)
+    return f"relocate {name} {x} 80 {z}"
+
+
 def follow(reach, server, offset, pattern, seconds):
     """The first line of the server's log past that offset that matches, or None after that long."""
     until = time.time() + seconds
@@ -313,6 +402,74 @@ def isolate_steps(reach, servers, seconds=30):
 def logged_in(user):
     """The game's own line when a player's login is done, on the server that took it."""
     return re.compile(rf"(?:^|[\s:]){re.escape(user)}\[[^\]]*\] logged in with entity id")
+
+
+def isolate_pair_steps(reach, server):
+    """Drop a previous run's steps. The server remembers how many lines it has already read, so the
+    file is blanked back to that count after abort: an old ?arrived cannot be read again, and the
+    lines appended for this run are the only new ones."""
+    try:
+        log_at = int(ssh(server, f"stat -c %s {REMOTE_LOG}").strip() or "0")
+    except (RuntimeError, subprocess.TimeoutExpired, ValueError):
+        log_at = 0
+    try:
+        ssh(server, f"printf '%s\n' abort >> {REMOTE_STEPS}")
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return
+    if follow(reach, server, log_at, "Server script: aborted", 15) is None:
+        return
+    blank_py = (
+        "from pathlib import Path\n"
+        f"p = Path({REMOTE_STEPS!r})\n"
+        "n = len(p.read_text(errors='replace').splitlines()) if p.exists() else 0\n"
+        "p.write_text('\\n' * n)\n"
+    )
+    try:
+        ssh(server, "python3 -c " + shlex.quote(blank_py))
+    except (RuntimeError, subprocess.TimeoutExpired):
+        return
+
+
+def note_client_user(line, default):
+    words = line.split()
+    if len(words) >= 3 and words[0] == "note" and words[1] == "client":
+        return words[3] if len(words) > 3 else default
+    return None
+
+
+def await_phase(line):
+    """The name in `note await <name>`, or None. The runner holds what follows it. The server never plays it."""
+    words = line.split()
+    if len(words) >= 3 and words[0] == "note" and words[1] == "await":
+        return words[2]
+    return None
+
+
+def pair_step_blocked(line, rest, note_users, joined, awaiting, note_sent, first_player, phases_open=None):
+    """Whether one --pair step waits.
+
+    The note itself is sent, so the client starts, and setup still ahead of that note goes out with it.
+    After the note, both sides wait until that player has logged in. The other side's steps do not name
+    the viewer, so a block that looks only for their name lets the walker reach the line while the
+    client is still opening. hold_from_client holds that whole side the same way. Nothing stays held
+    for login once every noted player has joined.
+
+    After that, `note await <name>` stays unsent until the other side has logged `note phase <name>`.
+    That is the viewer's seenmark for the stand the walker is on. The teleport into the next range
+    waits with it.
+    """
+    if note_users and not all(name in joined for name in note_users):
+        user = note_client_user(line, first_player)
+        if user:
+            if awaiting or user in note_sent:
+                return True
+            pending = [name for name in note_users if name not in note_sent]
+            return not pending or user != pending[0]
+        if any(note_client_user(item, first_player) for item in rest):
+            return False
+        return True
+    phase = await_phase(line)
+    return bool(phase) and phase not in (phases_open or set())
 
 
 def home_spot(west):
@@ -530,32 +687,22 @@ def main(argv=None):
         for lines in steps.values():
             mentioned.update(re.findall(r"\b(?:Tester[0-9]+|Seam[A-Za-z0-9]+)\b", "\n".join(lines)))
 
-        def arrival_index(lines, name):
-            for i, line in enumerate(lines):
-                words = line.split()
-                if words and words[0] == "?arrived" and name in words:
-                    return i
-            return None
-
-        def on_index(lines, name):
-            for i, line in enumerate(lines):
-                words = line.split()
-                if words and words[0] == "?on" and name in words:
-                    return i
-            return None
-
         for name in sorted(mentioned - started_names):
-            ons = {side: on_index(lines, name) for side, lines in steps.items()}
-            present = [side for side, index in ons.items() if index is not None]
-            if not present:
+            side = start_side(steps, name)
+            if side is None:
                 continue
-            if len(present) == 1:
-                side = present[0]
-            else:
-                fresh = [side for side in present if (arrival := arrival_index(steps[side], name)) is None or arrival > ons[side]]
-                side = fresh[0] if len(fresh) == 1 else present[0]
             port = str(sides[side].get("port") or 25565)
-            steps[side] = [f"client {name} {port}"] + steps[side]
+            # The saved spot is wherever the previous scenario left them. A login
+            # on this side is sent away when that spot is the other server's.
+            # relocate is this server's next login, consumed before the client connects.
+            steps[side] = [seat_line(steps[side], name, side, False), f"client {name} {port}"] + steps[side]
+        for side, lines in list(steps.items()):
+            for line in lines:
+                user = note_client_user(line, lead)
+                if not user:
+                    continue
+                steps[side] = [seat_line(lines, user, side, True)] + lines
+                break
     for side, lines in steps.items():
         for line in lines:
             words = line.split()
@@ -567,7 +714,7 @@ def main(argv=None):
                 return 2
 
     started = time.time()
-    if not args.no_isolate:
+    if not args.no_isolate and not args.pair:
         problem = isolate_steps(reach, list(sides.values()))
         if problem:
             print(json.dumps({"scenario": args.scenario, "result": "not run", "why": problem}))
@@ -587,18 +734,75 @@ def main(argv=None):
     first_player = "Tester1"
     if args.names:
         first_player = dict(pair.split("=", 1) for pair in args.names.split(",")).get("Tester1", "Tester1") if "=" in args.names else args.names + "1"
-    if args.no_hold:
-        now, held, waiting = dict(steps), {side: [] for side in steps}, set()
-    else:
-        now, held, waiting = hold_from_client(steps, first_player)
-    awaited = sorted(waiting)
-    login_by = time.time() + args.client_seconds if waiting else None
+    awaiting = None
+    joined = set()
+    note_sent = set()
+    phases_open = set()
+    # A real client is started by "note client". The cross, and the other side's wait for it, stay
+    # unsent until that client has logged in. Sending them together starts the 120s wait while the
+    # game is still opening.
+    note_users = []
+    if args.pair:
+        for side in ("west", "east"):
+            for line in steps[side]:
+                user = note_client_user(line, first_player)
+                if user and user not in note_users:
+                    note_users.append(user)
+    queues = {side: list(lines) for side, lines in steps.items()}
 
-    # Where each log stands now: only what comes after belongs to this run.
-    offset = {side: reach.log_size(server) for side, server in sides.items()}
-    for side, server in sides.items():
-        if now[side]:
-            reach.append(server, "\n".join(now[side]) + "\n")
+    def step_blocked(line, rest):
+        return pair_step_blocked(line, rest, note_users, joined, awaiting, note_sent, first_player, phases_open)
+
+    def flush_steps():
+        nonlocal awaiting
+        while True:
+            sent_any = False
+            for side, server in sides.items():
+                batch = []
+                while queues[side]:
+                    line = queues[side][0]
+                    if step_blocked(line, queues[side][1:]):
+                        break
+                    queues[side].pop(0)
+                    # The await is the runner's gate. The server does not play it, and the steps after it
+                    # are this batch once the viewer's phase note has opened the gate.
+                    if await_phase(line):
+                        continue
+                    batch.append(line)
+                    named = note_client_user(line, first_player)
+                    if named:
+                        note_sent.add(named)
+                        awaiting = named
+                        break
+                if batch:
+                    ssh(server, f"cat >> {REMOTE_STEPS}", input="\n".join(batch) + "\n")
+                    sent_any = True
+            if not sent_any:
+                break
+
+    if args.pair:
+        # A pair keeps one step file for every scenario. Blank it back to the line the server has
+        # already read, or the previous run's ?arrived is still in the file.
+        for server in sides.values():
+            isolate_pair_steps(reach, server)
+        offset = {side: reach.log_size(server) for side, server in sides.items()}
+        flush_steps()
+        waiting = set()
+        held = {side: [] for side in sides}
+        awaited = list(note_users)
+        login_by = None
+    else:
+        if args.no_hold:
+            now, held, waiting = dict(steps), {side: [] for side in steps}, set()
+        else:
+            now, held, waiting = hold_from_client(steps, first_player)
+        awaited = sorted(waiting)
+        login_by = time.time() + args.client_seconds if waiting else None
+        # Where each log stands now: only what comes after belongs to this run.
+        offset = {side: reach.log_size(server) for side, server in sides.items()}
+        for side, server in sides.items():
+            if now[side]:
+                reach.append(server, "\n".join(now[side]) + "\n")
 
     noted = []
     done = set()
@@ -637,6 +841,11 @@ def main(argv=None):
                     for user in list(waiting):
                         if logged_in(user).search(line):
                             waiting.discard(user)
+                    if awaiting and clients.get(awaiting) and re.search(
+                            rf"{re.escape(awaiting)}\[[^\]]*\] logged in with entity id", line):
+                        joined.add(awaiting)
+                        awaiting = None
+                        flush_steps()
                     # A wait that ran out is a miss, as in the mod's own runner. A step that "failed" (a tp of a player
                     # who is not on this server yet) is how some scenarios mark time, and passes there too: those are
                     # kept as notes, and --strict makes them a fail.
@@ -652,6 +861,9 @@ def main(argv=None):
                     notes_seen[side] += 1
                     if words[0] == "done":
                         done.add(side)
+                    elif words[0] == "phase" and len(words) > 1 and not misses:
+                        phases_open.add(words[1])
+                        flush_steps()
                     elif words[0] == "client":
                         start_client(words[1], words[2] if len(words) > 2 else first_player)
                     elif words[0] == "expect":
@@ -689,6 +901,8 @@ def main(argv=None):
             (out / f"{side}-script.log").write_text("\n".join(log_all[side]) + "\n")
 
     seconds = round(time.time() - started)
+    if awaiting and len(done) < len(sides):
+        misses.append(f"client {awaiting} had not logged in")
     if len(done) < len(sides):
         misses.append(f"not done after {seconds} s: {', '.join(sorted(set(sides) - done))}")
         # What is left of it would hold the pair's scripts until every wait had run out.
@@ -701,7 +915,8 @@ def main(argv=None):
     record = {"scenario": args.scenario, "west": args.west, "east": args.east, "result": "fail" if failed else "pass", "seconds": seconds,
               "steps": {side: len(lines) for side, lines in steps.items()}, "misses": misses[:20], "dropped": dropped, "shiftZ": args.shift_z,
               "unshifted": unshifted[:20], "nudgedX": nudged[:20], "strict": bool(args.strict), "stepsThatFailed": len(noted), "failedSteps": noted[:20],
-              "isolated": not args.no_isolate, "heldFor": awaited, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))}
+              "isolated": not args.no_isolate, "heldFor": awaited, "phases": sorted(phases_open),
+              "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))}
     (out / "result.json").write_text(json.dumps(record, indent=1) + "\n")
     print(json.dumps(record))
     return 1 if failed else 0

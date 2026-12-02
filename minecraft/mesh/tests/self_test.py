@@ -1173,6 +1173,36 @@ def test_scenario_units():
     equal((now, held, waiting), ({"west": steps["west"][:2], "east": []}, {"west": steps["west"][2:], "east": steps["east"]}, {"Tester1"}), "held from the first note client on, on both sides")
     equal(scenario.hold_from_client({"west": ["note client 25600 Sd2 vanilla"], "east": ["a"]}, "Tester1")[2], {"Sd2"}, "the client's player, when the note names one")
     equal(scenario.hold_from_client({"west": ["a"], "east": ["b"]}, "Tester1")[1], {"west": [], "east": []}, "nothing is held without a client")
+    seen = {
+        "west": ["?on Tester1", "?on Tester2", "?arrived Tester2"],
+        "east": ["?on Tester2", "tp Tester2 2200 -30"],
+    }
+    equal(scenario.start_side(seen, "Tester2"), "east", "a walker who is arrived on only west starts on east")
+    back = {
+        "west": ["?on Tester2", "tp Tester2 1800 -30"],
+        "east": ["?on Tester1", "?on Tester2", "?arrived Tester2"],
+    }
+    equal(scenario.start_side(back, "Tester2"), "west", "a walker who is arrived on only east starts on west")
+    equal(scenario.start_side({"west": ["?on Tester1"], "east": ["note done"]}, "Tester1"), "west", "a player who is on only one side starts there")
+    equal(scenario.seat_line(["tp Tester2 2100 -30"], "Tester2", "east", False), "relocate Tester2 2100 80 -30", "a walker logs in at the far stand on their side")
+    equal(scenario.seat_line(["tp Tester2 2012 -30"], "Tester2", "east", False), "relocate Tester2 2100 80 -30", "a stand inside the platform is not the login spot")
+    equal(scenario.seat_line(["tp Tester2 1990 -30"], "Tester2", "east", False), "relocate Tester2 2100 80 -30", "a teleport onto the other side is not where they start")
+    equal(scenario.seat_line(["tp Tester1 1992 -30", "tp Tester1 0 0"], "Tester1", "west", True), "relocate Tester1 1990 80 -30", "the cleanup teleport to 0 0 is not the login spot")
+    equal(scenario.seat_line(["?on Tester1"], "Tester1", "west", True), "relocate Tester1 1990 80 -30", "a west viewer stands near the line")
+    equal(scenario.seat_line(["?on Tester1"], "Tester1", "east", True), "relocate Tester1 2016 80 -30", "an east viewer stands where the far west stand is an avatar")
+    # --pair holds both sides from the note until that client has logged in, including a side that never names them.
+    west_rest = ["seenmark", "note client 25599", "?sees SeamWest SeamEast avatar"]
+    check(not scenario.pair_step_blocked("waitlimit 90", west_rest, ["SeamWest"], set(), None, set(), "SeamWest"), "setup before the note still goes out")
+    check(not scenario.pair_step_blocked("note client 25599", ["?on SeamWest"], ["SeamWest"], set(), None, set(), "SeamWest"), "the note itself starts the client")
+    check(scenario.pair_step_blocked("?sees SeamWest SeamEast avatar", [], ["SeamWest"], set(), "SeamWest", {"SeamWest"}, "SeamWest"), "steps after the note wait for the login")
+    check(scenario.pair_step_blocked("client SeamEast 25565", ["tp SeamEast 2200 -30"], ["SeamWest"], set(), "SeamWest", {"SeamWest"}, "SeamWest"), "the other side waits even though it never names the viewer")
+    check(not scenario.pair_step_blocked("tp SeamEast 2200 -30", [], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest"), "once that client has logged in the other side is free")
+    check(scenario.pair_step_blocked("note await line", ["tp SeamEast 2012 -30"], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest"), "the line teleport stays unsent until the viewer marks the far phase")
+    check(not scenario.pair_step_blocked("note await line", ["tp SeamEast 2012 -30"], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest", {"line"}), "once that phase is logged the await is free")
+    check(not scenario.pair_step_blocked("tp SeamEast 2100 -30", ["wait 20", "note await line"], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest"), "the far stand is sent before the await")
+    check(scenario.pair_step_blocked("note await line", [], ["SeamWest"], set(), "SeamWest", {"SeamWest"}, "SeamWest", {"line"}), "a login that is still open holds the await too")
+    equal(scenario.await_phase("note await line"), "line", "the phase an await names")
+    equal(scenario.await_phase("note phase line"), None, "a phase note is the viewer's mark, not an await")
 
 
 def test_isolate():
