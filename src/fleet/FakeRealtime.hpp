@@ -104,6 +104,9 @@ public:
     /// Send a session a text: inside a FLEET_DELIVERY that lists the first player it
     /// carries, or (a defect) plain.
     void injectText(int ordinal, bool insideDelivery);
+    /// A datagram whose first four bytes are `mark`, little-endian. The socket test
+    /// sends these until the buffer is full and then reads them back in order.
+    void sendProbe(int ordinal, uint32_t mark);
 
     struct Counters {
         std::atomic<uint64_t> datagramsIn{0};
@@ -130,6 +133,7 @@ public:
         std::atomic<uint64_t> framesAloneOversize{0}; // a 53 too large for a signed bundle
         std::atomic<uint64_t> datagramsOut{0};
         std::atomic<uint64_t> datagramsOutDropped{0};
+        std::atomic<uint64_t> datagramsOutDeferred{0}; // kept: the socket returned EAGAIN, EWOULDBLOCK or ENOBUFS
         std::atomic<uint64_t> largestDatagramOut{0};
         std::atomic<uint64_t> capabilities{0};
         std::atomic<uint64_t> boundAcksSent{0};
@@ -191,6 +195,7 @@ private:
         int64_t carryRefillNs = 0;
         std::vector<uint8_t> out;    // the bundle being built
         int members = 0;
+        std::deque<std::vector<uint8_t>> unsent; // this session only; a full socket does not stop the others
         bool boxDirty = true;
         int64_t minX = 0, maxX = 0, minY = 0, maxY = 0;
         bool hasBox = false;
@@ -246,13 +251,11 @@ private:
     void flush(Session& s);
     void flushAll();
     void sendRaw(Session& s, const uint8_t* d, size_t len);
-    /// Datagrams the socket could not take yet, in order. A full buffer is not a loss.
-    struct OutDatagram {
-        int64_t sessionId = 0;
-        int fd = -1;
-        std::vector<uint8_t> bytes;
-    };
     void noteDatagramOut(size_t len);
+    /// Keep `bytes` on this session. `backpressure` counts a datagram the socket
+    /// could not take yet. Past the cap the datagram is dropped instead.
+    void keepUnsent(Session& s, const uint8_t* d, size_t len, bool backpressure);
+    void drainSession(Session& s);
     void drainUnsent();
     void release(int player, uint8_t reason);
     void dropCarry(int player);
@@ -284,7 +287,6 @@ private:
     std::set<std::pair<int, int>> blocks_;            // (blocker, blocked)
     std::vector<int64_t> dirty_;                      // sessions with a bundle to flush
     std::deque<Held> held_;                           // in the order they fall due
-    std::deque<OutDatagram> unsent_;                  // socket buffer was full; send in order
     uint64_t updatesFannedOut_ = 0;
     int64_t nextFleetId_ = 7000000001LL;
     int64_t nextTokenId_ = 9000000001LL;
