@@ -1205,6 +1205,99 @@ def test_scenario_units():
     equal(scenario.await_phase("note phase line"), None, "a phase note is the viewer's mark, not an await")
 
 
+def _seen_pair():
+    """seen's two sides, plus coordinates a nudge would have moved, as the files name them."""
+    return {
+        "west": [
+            "waitlimit 90", "seenmark", "note client 25599", "?on Tester1",
+            "?sees Tester1 Tester2 avatar", "?!sees Tester1 Tester2 mirror",
+            "seenmark", "note phase line", "?sees 1", "?sees Tester1 Tester2 mirror",
+            "?!sees Tester1 Tester2 avatar", "?sameid Tester1 Tester2", "?ghosted Tester1 Tester2",
+            "seenmark", "note phase cross", "?on Tester2", "?arrived Tester2",
+            "?sees Tester1 Tester2 real", "?!sees Tester1 Tester2 mirror",
+            "?adopted Tester1 Tester2", "?!doubled 1", "?!putback Tester1 1", "?!snapped Tester1 1",
+            "console fill 2008 70 -30 2011 80 -30 minecraft:air",
+            "console setblock 2009 80 -30 minecraft:stone",
+            "?state 2010 64 -30 minecraft:stone",
+            "note done",
+        ],
+        "east": [
+            "waitlimit 90", "?on Tester2", "tp Tester2 2100 -30", "wait 20", "note await line",
+            "tp Tester2 2012 -30", "wait 20", "note await cross", "tp Tester2 1990 -30",
+            "?gone Tester2", "note done",
+        ],
+    }
+
+
+def _return_pair():
+    """seen-return swaps the sides: west walks, east watches, and its note client says 25600."""
+    return {
+        "west": [
+            "waitlimit 90", "?on Tester2", "tp Tester2 1900 -30", "wait 20", "note await line",
+            "tp Tester2 1988 -30", "wait 20", "note await cross", "tp Tester2 2012 -30",
+            "?gone Tester2",
+            "console setblock 2009 80 -30 minecraft:stone",
+            "note done",
+        ],
+        "east": [
+            "waitlimit 90", "seenmark", "note client 25600", "?on Tester1",
+            "?sees Tester1 Tester2 avatar", "seenmark", "note phase line",
+            "?ghosted Tester1 Tester2", "seenmark", "note phase cross",
+            "?on Tester2", "?arrived Tester2", "note done",
+        ],
+    }
+
+
+def _prepare(steps, names, ports=None):
+    """What a pair run does to the step files: --names first, then the headless walker."""
+    prepared = scenario.apply_names(steps, names)
+    scenario.insert_headless_walkers(prepared, ports or {"west": 25565, "east": 25565}, scenario.lead_player(names))
+    return prepared
+
+
+def test_headless_walker_insertion():
+    """A walker with no window is started by `client <rewritten name> <port>` before ?on.
+
+    Removing that insertion fails this test. Tester1=A,Tester2=B used to insert nobody,
+    because the old scan only matched Tester or Seam. The viewer's note client port stays,
+    and a coordinate in the old nudge band stays.
+    """
+    ports = {"west": 25565, "east": 25565}
+    seen = _prepare(_seen_pair(), "Tester1=SeamWest1126,Tester2=SeamEast1126", ports)
+    equal(seen["east"][:2], ["relocate SeamEast1126 2100 80 -30", "client SeamEast1126 25565"],
+          "seen's walker is the rewritten east name, on the port that host accepts, ahead of ?on")
+    check(seen["east"].index("client SeamEast1126 25565") < seen["east"].index("?on SeamEast1126"),
+          "the headless client is played before ?on")
+    check(not any(line.startswith("client ") for line in seen["west"]),
+          "the viewer, who has note client, does not also get a headless client")
+    check("note client 25599" in seen["west"] and "note client 25565" not in seen["west"],
+          "note client 25599 is not rewritten to the listen port")
+    check("console setblock 2009 80 -30 minecraft:stone" in seen["west"]
+          and "console fill 2008 70 -30 2011 80 -30 minecraft:air" in seen["west"]
+          and "?state 2010 64 -30 minecraft:stone" in seen["west"]
+          and "tp SeamEast1126 2012 -30" in seen["east"],
+          "coordinates in the old nudge band are not moved")
+    # The case that used to insert nobody: neither name matches Tester or Seam.
+    plain = _prepare(_seen_pair(), "Tester1=A,Tester2=B", ports)
+    equal(plain["east"][1], "client B 25565", "Tester2=B still starts a headless client for B")
+    check(plain["east"].index("client B 25565") < plain["east"].index("?on B"), "B's client is ahead of ?on B")
+    check(not any(line.startswith("client ") for line in plain["west"]), "A, the viewer, gets no headless client")
+    check("note client 25599" in plain["west"], "A's note client port is still 25599")
+    walker = _prepare(_seen_pair(), "Tester1=ViewerA,Tester2=WalkerB", ports)
+    equal(walker["east"][1], "client WalkerB 25565", "WalkerB, which matches neither Tester nor Seam, is still started")
+    back = _prepare(_return_pair(), "Tester1=SeamEast1126,Tester2=SeamWest1126", ports)
+    equal(back["west"][:2], ["relocate SeamWest1126 1900 80 -30", "client SeamWest1126 25565"],
+          "seen-return's walker is the rewritten west name")
+    check(not any(line.startswith("client ") for line in back["east"]), "the east viewer gets no second client")
+    check("note client 25600" in back["east"] and "note client 25565" not in back["east"],
+          "note client 25600 is not rewritten")
+    check("console setblock 2009 80 -30 minecraft:stone" in back["west"], "seen-return does not nudge 2009")
+    source = Path(scenario.__file__).read_text()
+    check(source.index("steps = apply_names(steps, args.names)") < source.index('insert_headless_walkers(steps, {side:'),
+          "the runner rewrites --names before it chooses who gets a headless client")
+    check("nudge_cross_x" not in source, "the coordinate nudge stays removed")
+
+
 def test_isolate():
     with tempfile.TemporaryDirectory() as tmp:
         run, grid = local_mesh(tmp)
@@ -1771,7 +1864,7 @@ def test_ladder_walk():
 SECTIONS = {
     "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_boxes, test_watch, test_watch_places, test_down,
              test_remote_stop, test_stage],
-    "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
+    "scenario": [test_scenario_units, test_headless_walker_insertion, test_isolate, test_remote_commands, test_scenario_runs],
     "managed_players": [test_managed_players],
     "ladder": [test_ladder_rows, test_ladder_places, test_ladder_lock, test_ladder_walk],
 }

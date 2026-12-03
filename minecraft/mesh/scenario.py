@@ -22,6 +22,9 @@ identity=fake is refused too.
 --pair is one rebuilt pair, not a mesh. The json names dir, log and steps, and each server's id, ssh, host and port.
 The client joins host on that port. The 25599 in a step only chooses the west side. ssh is the Tailscale name; host
 stays the game address. Do not commit the json: it holds addresses.
+A player the walker side expects online, and who has no client step of their own, is started on that side by
+`client <name> <port>` before its ?on. The name is the one --names wrote, whatever it is. The port is the one that
+server accepts. A note client's 25599 or 25600 is left as written.
 The seam pair is on Tailscale, so --pair connects with Tailscale SSH to that ssh name, the same way a mesh --run does.
 A local mesh (mesh.py's, on this machine) is reached through its run folder.
 
@@ -330,6 +333,92 @@ def seat_line(lines, name, side, near):
     return f"relocate {name} {x} 80 {z}"
 
 
+def apply_names(steps, names):
+    """Tester1..N become the names --names gave. A prefix makes Tester1 into <prefix>1.
+    Tester1=A,Tester2=B replaces those words one by one. Any other word is left."""
+    if "=" in names:
+        given = dict(pair.split("=", 1) for pair in names.split(","))
+
+        def repl(line):
+            return re.sub(r"\bTester[0-9]+\b", lambda m: given.get(m.group(0), m.group(0)), line)
+    else:
+        def repl(line):
+            return re.sub(r"\bTester([0-9]+)\b", rf"{names}\1", line)
+    return {side: [repl(line) for line in lines] for side, lines in steps.items()}
+
+
+def lead_player(names):
+    """The name Tester1 plays as, once --names has been applied."""
+    if not names:
+        return "Tester1"
+    if "=" in names:
+        return dict(item.split("=", 1) for item in names.split(",")).get("Tester1", "Tester1")
+    return names + "1"
+
+
+def started_player(line, lead):
+    """The player a client, ?client, or note client step starts, or None."""
+    words = line.split()
+    if len(words) >= 2 and words[0] == "note" and words[1] == "client":
+        return words[3] if len(words) > 3 else lead
+    if words and words[0] in ("client", "?client") and len(words) > 1:
+        return words[1]
+    return None
+
+
+def insert_headless_walkers(steps, ports, lead):
+    """Start each walker the rewritten steps expect online, who has no client of their own.
+
+    Called after --names, so the name in the step is the one that is inserted: Tester2=WalkerB
+    inserts `client WalkerB <port>` even though WalkerB matches neither Tester nor Seam.
+    The walker is the name in a side's leading ?on (the first ?on before that side starts
+    a client), or a player who is teleported and never started. They are inserted on the
+    side they are on before the cross, ahead of that side's ?on: relocate, then
+    `client <name> <port>`. The port is the one that host accepts, not the 25599/25600
+    side token. The viewer, who already has note client, is not given a second connection.
+    """
+    started = set()
+    for lines in steps.values():
+        for line in lines:
+            name = started_player(line, lead)
+            if name:
+                started.add(name)
+    wanted = []
+    seen = set()
+
+    def add(name):
+        if name and name not in started and name not in seen:
+            wanted.append(name)
+            seen.add(name)
+
+    for lines in steps.values():
+        for line in lines:
+            words = line.split()
+            if not words:
+                continue
+            if started_player(line, lead):
+                break
+            if words[0] == "?on" and len(words) > 1:
+                add(words[1])
+                break
+    for lines in steps.values():
+        for line in lines:
+            words = line.split()
+            if len(words) >= 2 and words[0] == "tp":
+                add(words[1])
+    for name in wanted:
+        side = start_side(steps, name)
+        if side is None:
+            for candidate, lines in steps.items():
+                if any(line.split()[:2] == ["tp", name] for line in lines):
+                    side = candidate
+                    break
+        if side is None:
+            continue
+        port = str((ports or {}).get(side) or 25565)
+        steps[side] = [seat_line(steps[side], name, side, False), f"client {name} {port}"] + steps[side]
+
+
 def follow(reach, server, offset, pattern, seconds):
     """The first line of the server's log past that offset that matches, or None after that long."""
     until = time.time() + seconds
@@ -612,22 +701,16 @@ def main(argv=None):
     if args.names:
         # Players nobody has been: each starts where it first joins (the west server's chunks), so nothing has to be
         # put back between scenarios. Tester1 becomes <prefix>1, and so on; the names must be on the whitelist.
-        if "=" in args.names:
-            # Names given one by one: Tester1=Cam3,Tester2=Cam4.
-            given = dict(pair.split("=", 1) for pair in args.names.split(","))
-            for side in steps:
-                steps[side] = [re.sub(r"\bTester[0-9]+\b", lambda m: given.get(m.group(0), m.group(0)), line) for line in steps[side]]
-        else:
-            for side in steps:
-                steps[side] = [re.sub(r"\bTester([0-9]+)\b", rf"{args.names}\1", line) for line in steps[side]]
+        # The headless walker is chosen from this rewritten text, not from the TesterN words.
+        steps = apply_names(steps, args.names)
     nudged = []
     if args.pair:
         # The port written on a client or ?client step is left as written. 25599 and 25600
         # still choose the side for "note client". A real viewer is seated by relocate before
-        # that client connects, so the login reads them on this side.
-        lead = "Tester1"
-        if args.names:
-            lead = dict(item.split("=", 1) for item in args.names.split(",")).get("Tester1", "Tester1") if "=" in args.names else args.names + "1"
+        # that client connects, so the login reads them on this side. The walker, who has no
+        # window of their own, is started by a headless client on the port this host accepts.
+        lead = lead_player(args.names)
+        insert_headless_walkers(steps, {side: sides[side].get("port") for side in steps}, lead)
         for side, lines in list(steps.items()):
             for line in lines:
                 user = note_client_user(line, lead)
@@ -663,9 +746,7 @@ def main(argv=None):
             print(json.dumps({"scenario": args.scenario, "result": "not run", "why": problem}))
             return 2
 
-    first_player = "Tester1"
-    if args.names:
-        first_player = dict(pair.split("=", 1) for pair in args.names.split(",")).get("Tester1", "Tester1") if "=" in args.names else args.names + "1"
+    first_player = lead_player(args.names)
     awaiting = None
     joined = set()
     note_sent = set()
