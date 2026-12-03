@@ -247,37 +247,6 @@ def shift_z(line, dz, unshifted):
     return shift(line, 0, dz, unshifted)
 
 
-# On this pair the line is block x 2000 and the margin is 8. A teleport to 2012 crossed.
-# A step aimed at 2009 did not. Coordinates already at or past 2012 stay. Coordinates still
-# west of the margin (below 2008), including the band the handoff scenario stands in, stay.
-CROSS_X = 2012
-CROSS_FROM = 2008
-CROSS_PAIRS = PAIRS | {"drive"}
-
-
-def nudge_cross_x(line, nudged):
-    """Land a step that means cross east at x 2012, the teleport that crossed on this pair."""
-    words = line.split(" ")
-    kind = words[0] if words[0] != "console" else " ".join(words[:2])
-    step = 3 if kind in TRIPLES else 2 if kind in CROSS_PAIRS else 0
-    if not step:
-        return line
-    i = 0
-    while i < len(words):
-        if NUMBER.match(words[i]) and X_FROM <= float(words[i]) <= X_TO:
-            at = i + step - 1
-            if at < len(words) and all(NUMBER.match(w) for w in words[i:at + 1]):
-                x = float(words[i])
-                if CROSS_FROM <= x < CROSS_X:
-                    was = words[i]
-                    words[i] = str(CROSS_X) if "." not in was else f"{float(CROSS_X):.1f}"
-                    nudged.append(f"{was} -> {words[i]}")
-                i = at + 1
-                continue
-        i += 1
-    return " ".join(words)
-
-
 def start_side(steps, name):
     """Where a named player who is not already started joins.
 
@@ -653,49 +622,12 @@ def main(argv=None):
                 steps[side] = [re.sub(r"\bTester([0-9]+)\b", rf"{args.names}\1", line) for line in steps[side]]
     nudged = []
     if args.pair:
-        # The step's 25599 or 25600 chooses the side. On this pair the headless client joins that side's own port,
-        # and ?client waits for the same port. A "note client" line is left as it is: the runner reads 25600 as east.
-        for side in steps:
-            join = str(sides[side].get("port") or 25565)
-            rewritten = []
-            for line in steps[side]:
-                words = line.split()
-                if words and words[0] in ("client", "?client") and len(words) >= 3 and words[2] in ("25599", "25600"):
-                    words[2] = join
-                    line = " ".join(words)
-                rewritten.append(line)
-            steps[side] = rewritten
-        # This pair's east chunks start at block x 2000. A cross has to finish at 2012, as handoff's
-        # teleport did. 2008 and 2009 are still short of that. The step files stay written for the
-        # local cluster; only this pair's copy of a step moves.
-        for side in steps:
-            steps[side] = [nudge_cross_x(line, nudged) for line in steps[side]]
-        # A real viewer is started only by "note client". The other named player, on seen and
-        # busysignin, joins from this server as the headless client now that a country is set.
+        # The port written on a client or ?client step is left as written. 25599 and 25600
+        # still choose the side for "note client". A real viewer is seated by relocate before
+        # that client connects, so the login reads them on this side.
         lead = "Tester1"
         if args.names:
             lead = dict(item.split("=", 1) for item in args.names.split(",")).get("Tester1", "Tester1") if "=" in args.names else args.names + "1"
-        started_names = set()
-        for lines in steps.values():
-            for line in lines:
-                words = line.split()
-                if len(words) >= 2 and words[0] == "note" and words[1] == "client":
-                    started_names.add(words[3] if len(words) > 3 else lead)
-                elif words and words[0] == "client" and len(words) > 1:
-                    started_names.add(words[1])
-        mentioned = set()
-        for lines in steps.values():
-            mentioned.update(re.findall(r"\b(?:Tester[0-9]+|Seam[A-Za-z0-9]+)\b", "\n".join(lines)))
-
-        for name in sorted(mentioned - started_names):
-            side = start_side(steps, name)
-            if side is None:
-                continue
-            port = str(sides[side].get("port") or 25565)
-            # The saved spot is wherever the previous scenario left them. A login
-            # on this side is sent away when that spot is the other server's.
-            # relocate is this server's next login, consumed before the client connects.
-            steps[side] = [seat_line(steps[side], name, side, False), f"client {name} {port}"] + steps[side]
         for side, lines in list(steps.items()):
             for line in lines:
                 user = note_client_user(line, lead)
