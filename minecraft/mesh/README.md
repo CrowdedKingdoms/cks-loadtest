@@ -329,6 +329,12 @@ starts again forgets what it watches: `stage --stage <name> --watch-only` tells 
 (cks-minecraft-mod PR 61): a fluid's sources and what its flow makes or destroys are stored, the flowing blocks
 are not. Refused on a jar without the switch, and `run.json` says how the run stored fluids.
 
+**Stored edits read from CK's mark: `payload --edit-complete-through`.** `blocks.editCompleteThrough` in every
+server's config (cks-minecraft-mod PR 100, off in the mod unless said): a read of stored edits asks from the mark
+the Application API answers with (`completeThrough`, v2.97.0 and later), and each area is still read by the
+server's own rule every half hour as a check. Refused on a jar without the switch; `run.json` says it under
+`blocks`. The mod's owner asked that the next mesh sets it (2026-12-03); no mesh has run with it yet.
+
 **A look.** `mesh.py look --run $RUN --versions-cmd <command>` prints in a dozen lines what a join or a hold needs
 looked at: how many play; how evenly they stand (least, middle, most, and every server more than half again over
 or under the average); what each role did since the last look, with a role that did nothing while others acted
