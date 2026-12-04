@@ -415,7 +415,8 @@ def jar_support(jar):
     """What a server jar knows of the switches this writes, read from its classes' names for things: whether its
     config has cluster.fleetSession, whether its in-memory CK (a class named Fake...) speaks of a fleet at all, and
     the fields of loadAccounts. A reading of names, not a proof: --force-session-mode overrules it."""
-    out = {"fleetSession": False, "fakeFleetSession": False, "locatorBar": False, "fluidSourcesOnly": False, "loadAccountsClass": None}
+    out = {"fleetSession": False, "fakeFleetSession": False, "locatorBar": False, "fluidSourcesOnly": False, "editCompleteThrough": False,
+           "loadAccountsClass": None}
     try:
         for name, data in jar_classes(jar):
             base = name.rsplit("/", 1)[-1]
@@ -425,6 +426,8 @@ def jar_support(jar):
                 out["locatorBar"] = True
             if base.startswith("ServerConfig") and b"fluidSourcesOnly" in data:
                 out["fluidSourcesOnly"] = True
+            if base.startswith("ServerConfig") and b"editCompleteThrough" in data:
+                out["editCompleteThrough"] = True
             if base.startswith("Fake") and b"fleet" in data.lower():
                 out["fakeFleetSession"] = True
             if base == "ServerConfig$LoadAccounts.class":
@@ -559,6 +562,15 @@ def cmd_payload(args):
             sys.exit(f"{args.mod_jar} has no blocks.fluidSourcesOnly in its config: it would store every flowing block. "
                      "Build the mod with sources-only fluid storage, or leave --fluid-sources-only out")
         blocks["fluidSourcesOnly"] = True
+    if args.edit_complete_through:
+        # blocks.editCompleteThrough (cks-minecraft-mod PR 100): a read of stored edits asks from the mark CK answers
+        # with (completeThrough), checked by the server's own rule every half hour; off in the mod unless said. A jar
+        # without the switch ignores it and reads by its own rule: a run that says one and measured the other.
+        if not (support["editCompleteThrough"] or support.get("unread")):
+            sys.exit(f"{args.mod_jar} has no blocks.editCompleteThrough in its config: it would read stored edits by its own rule. "
+                     "Build the mod with the switch, or leave --edit-complete-through out")
+        blocks["editCompleteThrough"] = True
+    if blocks:
         config["blocks"] = blocks
     if args.country_database:
         # CK takes an org-managed player only with their country: the servers look each connection's address up here.
@@ -604,6 +616,7 @@ def cmd_payload(args):
     subprocess.run(["tar", "-cf", str(run / "payload.tar"), "-C", str(payload), "."], check=True)
     print(f"payload: {len(names)} whitelisted, {len(ops)} operators, {'in-memory CK' if args.fake else 'live CK'}; sessions: {mode}; "
           f"locator bar {cluster.get('locatorBar', 'as the world has it')}; fluids stored {'as sources only' if blocks.get('fluidSourcesOnly') else 'block by block'}; "
+          f"stored edits read {'from the mark CK answers with' if blocks.get('editCompleteThrough') else 'by the server rule'}; "
           f"load accounts {'on the ground' if accounts.get('ground') else 'flying at y ' + str(accounts.get('flyAtY', 0))}"
           f"{', can be hurt' if accounts.get('invulnerable') is False else ''}{', with a kit' if accounts.get('kit') else ''}; "
           f"jar sha256 {record['modJar']['sha256'][:12]}{'; label ' + args.label if args.label else ''}; {run / 'payload.tar'}")
@@ -2932,6 +2945,9 @@ def main(argv=None):
     p.add_argument("--label", help="a name for what this run measures; written to run.json with the session mode and the jar's sha256")
     p.add_argument("--fluid-sources-only", action="store_true",
                    help="blocks.fluidSourcesOnly on every server: a fluid's sources are stored, not its flow (refused on a jar without the switch)")
+    p.add_argument("--edit-complete-through", action="store_true",
+                   help="blocks.editCompleteThrough on every server: a read of stored edits asks from the mark CK answers with "
+                        "(refused on a jar without the switch)")
     p.add_argument("--fake", action="store_true", help="the in-memory CK, its records shared through a folder (a local mesh)")
     p.add_argument("--secrets-env", help="live CK: a file with CROWDY_ORG_TOKEN, CROWDY_ID_PEPPER and CROWDY_CLUSTER_SECRET")
     p.add_argument("--country-database", help="live CK: an MMDB country database (GeoLite2 Country), for players who connect from the internet")

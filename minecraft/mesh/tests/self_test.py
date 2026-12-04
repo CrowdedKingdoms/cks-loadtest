@@ -258,15 +258,15 @@ def local_mesh(tmp, cols=2, rows=1, logs=None, origin_x=113, origin_z=-66):
     return run, grid
 
 
-def fake_jar(path, fleet_config=False, fake_fleet=False, load_fields=("names", "flyAtY"), locator=False, sources=False):
+def fake_jar(path, fleet_config=False, fake_fleet=False, load_fields=("names", "flyAtY"), locator=False, sources=False, mark=False):
     """A zip with the class names and words jar_support looks for; nothing in it runs."""
     base = "com/crowdedkingdoms/minecraft/server/"
     with zipfile.ZipFile(path, "w") as jar:
         jar.writestr(base + "config/ServerConfig$Cluster.class", b"\xca\xfe sessionAtHome " + (b"fleetSession " if fleet_config else b"") + (b"locatorBar" if locator else b""))
         jar.writestr(base + "config/ServerConfig$LoadAccounts.class", b"\xca\xfe " + " ".join(load_fields).encode())
         jar.writestr(base + "ck/FakeTransport.class", b"\xca\xfe sessions " + (b"openFleetSession" if fake_fleet else b""))
-        if sources:
-            jar.writestr(base + "config/ServerConfig$Blocks.class", b"\xca\xfe fluidSourcesOnly")
+        if sources or mark:
+            jar.writestr(base + "config/ServerConfig$Blocks.class", b"\xca\xfe" + (b" fluidSourcesOnly" if sources else b"") + (b" editCompleteThrough" if mark else b""))
     return path
 
 
@@ -531,6 +531,15 @@ def test_payload():
         sourced = fake_jar(tmp / "sources.jar", fleet_config=True, fake_fleet=True, sources=True)
         equal(exits(mesh.main, base + ["--mod-jar", str(sourced), "--fluid-sources-only"]), None, "and taken on a jar that has it")
         equal((config()["blocks"], mesh.run_record(run)["blocks"]), ({"fluidSourcesOnly": True}, {"fluidSourcesOnly": True}), "the config and run.json say it")
+        # Stored edits read from CK's mark: the same shape. A jar with the fluid switch alone does not have it.
+        check("no blocks.editCompleteThrough" in str(exits(mesh.main, base + ["--mod-jar", str(sourced), "--edit-complete-through"])), "the mark on a jar without the switch is refused")
+        marked = fake_jar(tmp / "mark.jar", fleet_config=True, fake_fleet=True, sources=True, mark=True)
+        equal(exits(mesh.main, base + ["--mod-jar", str(marked), "--edit-complete-through"]), None, "and taken on a jar that has it")
+        equal((config()["blocks"], mesh.run_record(run)["blocks"]), ({"editCompleteThrough": True}, {"editCompleteThrough": True}), "alone, the config and run.json say it alone")
+        equal(exits(mesh.main, base + ["--mod-jar", str(marked), "--fluid-sources-only", "--edit-complete-through"]), None, "both switches together")
+        equal(config()["blocks"], {"fluidSourcesOnly": True, "editCompleteThrough": True}, "and both are written")
+        equal(exits(mesh.main, base + ["--mod-jar", str(marked)]), None, "neither asked")
+        check("blocks" not in config(), "and with neither asked the config has no blocks at all, as before")
 
 
 def test_hosts():
