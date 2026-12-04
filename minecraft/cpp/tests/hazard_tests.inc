@@ -16,10 +16,11 @@ static void addChunks(World& world, const ChunkPlan& plan, int cx0, int cx1, int
 }
 
 // A step from (x, z) to (nx, nz) on a world where the walker stands at 64.
-static Haz stepOn(const World& world, double x, double z, double nx, double nz, double feet = 64, double restedAt = 64, bool cover = false) {
+static Haz stepOn(const World& world, double x, double z, double nx, double nz, double feet = 64, double restedAt = 64, bool cover = false,
+                  double maxRise = kNoRiseLimit) {
   CellLook look;
   lookCell(world, look, static_cast<int>(std::floor(nx)), static_cast<int>(std::floor(nz)), static_cast<int>(feet), 0);
-  return stepHazard(world, look, x, z, nx, nz, feet, restedAt, cover);
+  return stepHazard(world, look, x, z, nx, nz, feet, restedAt, cover, maxRise);
 }
 
 static void testHazardLooks() {
@@ -125,6 +126,14 @@ static void testHazardLooks() {
   check(stepOn(world, 11.5, 8.5, 12.5, 8.5, 61, 64) == Haz::None, "hazards: a drop of three was refused");
   check(stepOn(world, 11.5, 4.5, 12.5, 4.5, 58, kNoStand) == Haz::None, "hazards: a walker in the air was refused a drop");
   check(stepOn(world, 11.5, 4.5, 12.5, 4.5, 64, 58) == Haz::None, "hazards: a step up was refused");
+
+  // A rise, when `rise` sets one: more than that many blocks up is not gone up onto, that many
+  // is, a walker in the air is not asked, and a drop is still a drop.
+  check(stepOn(world, 12.5, 4.5, 11.5, 4.5, 64, 58, false, 3.0) == Haz::Rise, "hazards: a rise of six was gone up with rise 3");
+  check(stepOn(world, 12.5, 8.5, 11.5, 8.5, 64, 61, false, 3.0) == Haz::None, "hazards: a rise of three was refused with rise 3");
+  check(stepOn(world, 12.5, 4.5, 11.5, 4.5, 64, 58, false, 6.0) == Haz::None, "hazards: a rise of six was refused with rise 6");
+  check(stepOn(world, 12.5, 4.5, 11.5, 4.5, 64, kNoStand, false, 3.0) == Haz::None, "hazards: a walker in the air was refused a rise");
+  check(stepOn(world, 11.5, 4.5, 12.5, 4.5, 58, 64, false, 3.0) == Haz::Drop, "hazards: a drop of six was walked off with rise 3");
 
   // Water: three deep from x 16 to 47. Near the bank the walker can come out; in the
   // middle, 14 blocks from it, it cannot.
@@ -468,6 +477,63 @@ static void testBoxedIn() {
     } else {
       check(!down && lowest > 79.9, "boxed in: the bot went off a top 16 blocks up, to y " + std::to_string(lowest));
       check(!journalHasPrefix("Top2 boxed in"), "boxed in: the bot took a drop of 16");
+    }
+    fleet.stopBot(spec.name);
+    ::close(a.p.fd);
+  }
+  fleet.stop();
+  ::close(lst);
+}
+
+// With `rise 3` a bot goes up no more than three blocks in a step, as it walks off no drop of
+// more. In a pit six deep it would stand for good: after a minute in which every rise it met
+// was in one place it goes up one, as it goes down a drop. A pit too deep for that keeps it.
+static void testBoxedInPit() {
+  int port = 0;
+  int lst = listenEphemeral(port);
+  Fleet fleet(1);
+  fleet.start();
+  fleet.setRise(3.0);
+  for (int depth : {6, 16}) {
+    ChunkPlan plan;
+    plan.top = stateOf("dirt");
+    auto inPit = [](int x, int z) { return x >= 7 && x <= 9 && z >= 7 && z <= 9; };
+    plan.set = [&](int cx, int cz, int baseY, std::array<uint16_t, 4096>& blocks) {
+      if (cx != 0 || cz != 0 || baseY != 48) return;
+      for (int x = 7; x <= 9; x++) {
+        for (int z = 7; z <= 9; z++) {
+          for (int y = 64 - depth; y < 64; y++) blocks[static_cast<size_t>(sectionIndex(x, y, z))] = 0;
+        }
+      }
+    };
+    plan.feet = [&](int x, int z) { return inPit(x, z) ? 64 - depth : 64; };
+    BotSpec spec;
+    spec.name = depth == 6 ? "Pit1" : "Pit2";
+    spec.path = "wander";
+    spec.waypoints = "-14.5,-14.5,30.5,30.5";
+    spec.bps = 4;
+    ActionPeer a;
+    joinAt(fleet, port, lst, a, spec, plan, 8.5, 64.0 - depth, 8.5);
+    bool out = false;
+    double highest = -1000;
+    auto began = now();
+    collect(a.p, depth == 6 ? 100000 : 15000, [&](int id, Buf& body) {
+      Move m;
+      if (isMove(id) && readMove(body, m)) {
+        highest = std::max(highest, m.y);
+        if (m.y > 63.5) out = true;
+      }
+      return out;
+    });
+    if (depth == 6) {
+      check(out, "boxed in a pit: the bot stayed in a pit six deep, highest y " + std::to_string(highest));
+      check(journalCount("Pit1 boxed in by rises, takes one of 6") == 1, "boxed in a pit: no line for the rise the bot took");
+      check(secondsSince(began) >= 55, "boxed in a pit: the bot left its pit after " + std::to_string(secondsSince(began)) + " s: a minute is how long it is held first");
+      check(counters().hazAvoided[static_cast<size_t>(Haz::Rise)].load() >= 4, "boxed in a pit: the rises it kept off were not counted");
+    } else {
+      // It hops where it stands when nothing lets it on (a block and a quarter): it is not out until it is near the top.
+      check(!out && highest < 52.0, "boxed in a pit: the bot left a pit 16 deep, to y " + std::to_string(highest));
+      check(!journalHasPrefix("Pit2 boxed in"), "boxed in a pit: the bot took a rise of 16");
     }
     fleet.stopBot(spec.name);
     ::close(a.p.fd);
@@ -843,6 +909,7 @@ static void testHazardsSection() {
   std::thread digs(testStuckDigsOut);
   std::thread asks(testStuckAsks);
   std::thread tops(testBoxedIn);
+  std::thread pits(testBoxedInPit);
   testEarlyEntities();
   testHazardWalk();
   testHurtStepsBack();
@@ -851,6 +918,7 @@ static void testHazardsSection() {
   digs.join();
   asks.join();
   tops.join();
+  pits.join();
   check(c.stuckTotal.load() - stuck0 == 2, "stuck: stuck_total went up by " + std::to_string(c.stuckTotal.load() - stuck0) + ", not 2");
   check(c.stuckNow.load() == 0, "stuck: stuck_now is " + std::to_string(c.stuckNow.load()) + " with every bot free");
 }

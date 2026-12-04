@@ -1,0 +1,27 @@
+[
+ {
+  "name": "F-hold",
+  "what": "3,000 players on 100 servers in normal play: a fifth each role at 12 a bot a minute, the redstone role apart at 0.25 and boxed on the lever stages, the fluids apart at 0.5, mobs at midnight; 45 minutes on one uptime",
+  "altitude": "off",
+  "hazards": "on",
+  "hold": 45,
+  "settle": 30,
+  "roles": [
+   "blocks",
+   "fluids",
+   "redstone",
+   "mobs",
+   "items"
+  ],
+  "rate": 12,
+  "flow": 0.1,
+  "apart": {
+   "redstone": 0.25,
+   "fluids": 0.5
+  },
+  "points": [
+   "redstone"
+  ],
+  "rise": 3
+ }
+]

@@ -97,16 +97,18 @@ A bot that walks looks at the ground ahead before each step, in the blocks it ke
 | Powder snow | Powder snow to stand on. | `haz_avoided_powder_snow` |
 | A drop | Ground more than three blocks under where the bot stands. | `haz_avoided_drop` |
 | Deep water | Water two blocks deep or more with no ground at its surface, or a block over it, within 6 blocks. | `haz_avoided_water` |
+| A rise, when `rise` is set | Ground more than `rise` blocks over where the bot stands. | `haz_avoided_rise` |
 
 - **Onto or beside.** The bot's box is never over a harmful column, and a step never brings it nearer to one that is in the column the step ends in or the eight around it. So it stops a column short. A harmful block counts from three blocks under the bot's feet (a pool at the foot of a bank) to its head.
 - **In it already.** A bot the server put down in lava, or that lava came to, may step any way: every step is the way out. One that stands beside something may walk along it and away from it.
 - **A refused step.** The bot stands that tick and walks another way for 2 s: a quarter turn to one side, then an eighth more each time that way is no good either. Refused on every side, it stands 2 s and looks again. A mob or an item it was walking to is given up.
 - **A drop** is measured from where the bot stands; in a fall, from where the fall began, so that it does not walk on down a flight of ledges in one fall; and after a server position or a hop, from where it is.
 - **Boxed in by drops.** The heightmap walks a bot up anything, a treetop among them, and it would then stand there for good. When for a minute it has not been more than 8 blocks from the first drop it met, and met four or more with never 20 s between two, it takes one of ten blocks or less: that costs a bot that can be hurt up to 7 of its 20 health, not its life. The line is `Load1 boxed in by drops, takes one of 6`. From a top more than ten blocks up it does not come down.
+- **A rise.** `rise 3` (`--rise 3`) makes ground more than three blocks over where the bot stands a step it does not take, as a drop of more than three is; `rise off` is any height, and what a bot does unless told. Without it the ground lets a bot up everywhere and down only where a drop is short, so over an hour the bots of a grid end on its high ground and stop travelling: on a mesh of 100 servers (1 Dec 2026) 348 of 462 bots ended more than five blocks higher than they began and 31 lower, and a bot ranged 72 blocks in its first ten minutes and 19 in its last. With the limit a step up can be taken back down. It is measured as a drop is: from where the bot stands, or in a rise from where it is. A rise it would not go up counts toward "boxed in" with the drops (a pit, a ledge under a wall), and the bot then goes up one of ten blocks or less: `Load1 boxed in by rises, takes one of 6`. On a local pair on a mesh's own hilly ground (2 Dec 2026, 60 bots each way, 25 minutes): as the walk was, a bot ranged 140 blocks in its first five minutes and 24 in its last; with `rise 3`, 172 and 168. On a mesh of 100 servers that day, 3,000 bots with `rise 3`, each kept to the cell it joined and 48 blocks over its lines, kept off 1.79 million rises and 4.92 million drops in 80 minutes; 30 a server at the join were 16 to 64 after a 45-minute hold, where the bots of the day before were 1 to 95. The limit slows the gathering and does not end it.
 - **Hurt by the world.** A damage event about the bot itself that names nobody (lava, fire, a cactus, cold), or less health with no damage event at all: with something harmful in the nine columns around it, the bot walks straight away from it for 2 s (`Load1 hurt, steps away`); with nothing it can see, it walks back the way it came, along the places it stood in the last few seconds (`Load1 hurt, steps back`). `stats` counts both as `haz_retreats`. A mob's blow names the mob and does not move the bot. Its own landing from more than three blocks is not stepped back from.
 - **Cost.** One look when the bot's step ends in a new column or a block near it changed: nine columns, five blocks each at the most. Nothing between. A count goes up once each time a bot comes up to something, not once a tick.
 
-What it does not do: find a way round. A bot whose box lies beyond a drop of more than three blocks, or the far side of a lava field, walks along the edge and turns, and may never get there. Bots still walk across water with a shore near, and up any height ("Rising"). Under a roof ("Under a roof") the bot looks for harmful blocks at its own height and knows nothing of drops.
+What it does not do: find a way round. A bot whose box lies beyond a drop of more than three blocks, or the far side of a lava field, walks along the edge and turns, and may never get there. Bots still walk across water with a shore near, and up any height ("Rising") unless `rise` says how high. Under a roof ("Under a roof") the bot looks for harmful blocks at its own height and knows nothing of drops.
 
 On the local pair (30 Nov 2026): a stone platform of 64 by 64 blocks with a ravine 25 deep, a terrace 6 down, two lava pools, fire, magma, cactus, berries, powder snow and a pond, 60 bots that can be hurt at 4 blocks/s for ten minutes. Deaths by the server's messages:
 
@@ -196,6 +198,8 @@ activity off
 | `redstone` | One of what is there, chosen evenly: a click on a point the operator named that is in reach (the one this bot used longest ago); a click on a lever or a button among the blocks it keeps; laying dust on a whole block beside redstone wire, with redstone from the hotbar; breaking the dust it laid last. It clicks with an empty hand slot, or one whose item neither places a block nor is a bucket, so nothing is built on what it clicks. | The clicked block's state changed (for a block the bot does not keep: the server acknowledged and sent the block again); the dust is wire; the dust is gone. A button that is still down counts as refused. |
 | `mobs` | When a hit is due and a mob is within 12 blocks it walks to it in place of its wander step. Within 3 blocks it sends `ATTACK` with the entity id and then `PUNCH`, in that order: the swing resets how hard the next hit lands. Mobs are the entity types that have health, but for players, armor stands and mannequins, from the spawn, move, position and remove packets since the bot got the role. | The server sends a damage event for that entity that names this bot as the cause, within a second. |
 | `items` | Takes the next hotbar slot that holds something in hand (`SET_CARRIED_ITEM`) and drops one item (`DROP_ITEM`). It walks to any item entity within 8 blocks that has lain 45 ticks, in place of its wander step. | An item entity appears within 1.6 blocks of the bot inside 1.5 s. Picking up is counted apart, as `act_items_picked`. |
+
+**Redstone bots must stand by their levers.** Nothing leads a bot to a lever: it clicks when its walk passes within four blocks of one. On a mesh of 100 servers 596 wandering redstone bots acted 548 times in 75 minutes (1 Dec 2026). Boxed on the lever stages and put there by their servers (`mesh.py bots --stage-box redstone=levers`, the stages laid at the ground's height), 615 acted 9,410 times in 80 minutes at a quarter of an action a minute (2 Dec 2026). A bot on a lever stores far more than one that wanders: the lever, its dust on both sides of the line and the lamp, about 28 edits an action.
 
 **What a hit is.** When a mob is hurt, a 26.3 server sends everyone who is shown it `ClientboundDamageEventPacket`: the entity, the kind of damage, and who caused it (an entity id plus one, 0 for nobody). It sends `ClientboundHurtAnimationPacket` only to a player who was hurt, about that player, so it never tells of a mob. The bot counts a hit `ok` when the damage event names the mob and the bot itself. A mob hurt in that second by someone else, by a fall or by the sun is not this bot's hit. A mob in the half second after any hit is not hurt again by one no harder, so two bots on one mob cannot both count. The line says what was hit and where: `Load1 act mobs hit entity 1445633 cow dist=2.41 mob=1999,70,-3 me=2001,70,-2 ok`.
 
@@ -422,8 +426,9 @@ The process exits when that bot ends.
 | `--activity-flow S` | `0.1` | The share of poured fluids left to flow. |
 | `--connect-retries N` | `10` | How many times a bot that has never been in the world connects again, 0 to 10. See "Rejoin". |
 | `--hazards on\|off` | `on` | Whether a walking bot keeps off lava, fire, long drops and the rest. See "Hazards". |
+| `--rise N\|off` | `off` | With hazards on, how many blocks up a walking bot goes in one step, 1 to 64. See "Hazards", "A rise". |
 
-`--journal`, `--bounds`, `--grid`, `--connect-retries`, `--hazards` and the `--activity` flags work with one bot and with `--control`. A flag that cannot be read prints the reason to stderr and exits with code 2.
+`--journal`, `--bounds`, `--grid`, `--connect-retries`, `--hazards`, `--rise` and the `--activity` flags work with one bot and with `--control`. A flag that cannot be read prints the reason to stderr and exits with code 2.
 
 At start the process raises its open-file limit to the hard limit. Each bot is one descriptor.
 
@@ -472,6 +477,7 @@ quit
 | `speed bps` | `ok` | Wander speed for every bot now and later, 0.05 to 100, or 0: the wander bots stand ("Standing still"). `speed off` gives each bot its own `bps` back. |
 | `connect-retries N` | `ok` | How many times a bot that has never been in the world connects again, 0 to 10, for every bot now and later. 10 unless set. |
 | `hazards on` / `hazards off` | `ok` | Whether walking bots keep off what a player would. On unless set. |
+| `rise N` / `rise off` | `ok` | With hazards on, how many blocks up a walking bot goes in one step, 1 to 64, for every bot now and later. Off (any height) unless set. |
 | `altitude y` | `ok` | Every bot now and later flies at feet Y `y`, -2048 to 100000. `altitude off` goes back to the clearance rule. |
 | `grid originX originZ cellBlocks cols rows` | `ok` | Sets the crossing grid. `grid off` removes it. |
 
@@ -515,7 +521,7 @@ The first seven are how many bots are in each phase now.
 | `connect_retries` | First connects made again, since the process started. One per `connect retry N after:` line. |
 | `stuck_now` | Bots the server is holding in one place at this moment ("Held in one place"). A run that measures can wait for 0. |
 | `stuck_total` | Times a bot came to be held, since the process started. |
-| `haz_avoided_<kind>` | Times a bot came up to something and did not step on: `lava`, `fire`, `magma`, `cactus`, `berry`, `powder_snow`, `drop`, `water` ("Hazards"). One for each time it comes up to it, not one a tick. |
+| `haz_avoided_<kind>` | Times a bot came up to something and did not step on: `lava`, `fire`, `magma`, `cactus`, `berry`, `powder_snow`, `drop`, `water`, `rise` ("Hazards"). One for each time it comes up to it, not one a tick. |
 | `haz_retreats` | Times a bot the world hurt walked away or back. |
 
 The counts are read from atomics while the workers run. Two fields of one reply can be a tick apart.
@@ -587,6 +593,8 @@ On 30 Nov 2026, the same 100 bots and box with this page's hazards, held-bot wat
 The look at the ground costs less than what the bots no longer send: a bot that walks straight sends its position without its heading, and one that stands sends one a second. In those 3.5 minutes the bots came up to a drop 8,815 times (half of them were put down on the platform of "Hazards"), to lava 233 times and to water with no way out 136 times.
 
 In the second run with roles the 60 bots that had one started 1,382 actions in a little over 3 minutes. Both servers stayed at 20.0 ticks a second (mspt p95 17 to 23 ms). The redstone bots found nothing to click: no lever was near and no point was named.
+
+On 2 Dec 2026, 3,000 bots on a mesh of 100 servers: 78 load clients on 13 machines of 4 cores and 16 GB, six clients a machine, one worker each, about 38 bots a client, walking with hazards on and `rise 3`, a fifth each role. For 80 minutes no bot was closed or joined again; a bot was held where it stood 13 times and none was at the end; the longest tick pass of any client was 6 ms; the bots crossed a line 189,808 times.
 
 From `protocol_test mass` on 24 Nov 2026, with the changes above: 400 wander bots on two workers, 200 each, against the scripted test server on loopback. That server sends nothing after the first position, so a real server's chunks and entities are not in these numbers.
 

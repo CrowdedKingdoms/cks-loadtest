@@ -246,6 +246,13 @@ std::string ControlHandler::execute(const std::string& line, bool& quit) {
       fleet_.setHazards(tok[1] == "on");
       return "ok";
     }
+    if (cmd == "rise") {
+      if (tok.size() != 2) throw std::runtime_error("rise needs a height in blocks, 1 to 64, or off");
+      double blocks = tok[1] == "off" ? 0.0 : parseNumber(tok[1]);
+      if (tok[1] != "off" && (blocks < 1.0 || blocks > 64.0)) throw std::runtime_error("rise is 1 to 64 blocks, or off");
+      fleet_.setRise(blocks);
+      return "ok";
+    }
     if (cmd == "grid") {
       if (tok.size() == 2 && tok[1] == "off") {
         fleet_.setGrid(Grid{});

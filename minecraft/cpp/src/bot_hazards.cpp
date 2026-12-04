@@ -23,7 +23,8 @@ constexpr int kHazHoldTicks = 40;
 // two (the top of a tree, which the heightmap walks a bot onto; a pillar). A bot at a
 // cliff's edge follows it or turns back and gets further than that. The bot then has
 // kBoxedInTicks to take a drop of no more than kBoxedInDrop blocks, which costs it health
-// and not its life.
+// and not its life. With `rise` set, a rise it would not go up counts as a drop does (a
+// pit, the foot of a wall under a ledge), and it may then go up one of that height.
 constexpr int kBoxedInDrops = 4;
 constexpr double kBoxedInBlocks = 8.0;
 constexpr int kBoxedInAfterTicks = 1200;
@@ -89,8 +90,21 @@ const char* stageName(int stage) {
 Haz Bot::lookAhead(double nx, double nz, double feet, double restedAt, bool cover) {
   int f = static_cast<int>(std::floor(feet + 1e-6));
   const CellLook& ahead = lookCell(world_, lookAhead_, static_cast<int>(std::floor(nx)), static_cast<int>(std::floor(nz)), f, blockGen_);
-  Haz what = stepHazard(world_, ahead, x_, z_, nx, nz, feet, restedAt, cover);
+  Haz what = stepHazard(world_, ahead, x_, z_, nx, nz, feet, restedAt, cover, shared_->maxRise);
   if (takingDrop_ && ticks_ - takingDropTick_ > kBoxedInFallTicks) takingDrop_ = false;
+  if (takingRise_ && ticks_ - takingRiseTick_ > kBoxedInFallTicks) takingRise_ = false;
+  if (what == Haz::Rise && feet - restedAt <= kBoxedInDrop && (takingRise_ || ticks_ < takeDropUntil_)) {
+    // Boxed in by rises and drops (a pit, a ledge under a wall): up the one in front, as it
+    // goes down a drop it would not else take, and on until it stands on it.
+    if (!takingRise_) {
+      takingRise_ = true;
+      takingRiseTick_ = ticks_;
+      takeDropUntil_ = 0;
+      dropAreaCount_ = 0;
+      say(spec_.name + " boxed in by rises, takes one of " + std::to_string(static_cast<int>(std::lround(feet - restedAt))));
+    }
+    return Haz::None;
+  }
   if (what == Haz::Drop && restedAt - feet <= kBoxedInDrop && (takingDrop_ || ticks_ < takeDropUntil_)) {
     // Boxed in by drops (a treetop, a pillar): down the one in front, which it will
     // survive, and on until it has landed.
@@ -126,7 +140,7 @@ void Bot::noteDrop() {
 
 void Bot::refuseStep(Haz what, double dx, double dz) {
   if (hazTurns_ == 0) {
-    if (what == Haz::Drop) noteDrop();
+    if (what == Haz::Drop || what == Haz::Rise) noteDrop();
     // One for each time the bot comes up to something, not one for each tick it looks.
     counters().hazAvoided[static_cast<size_t>(what)].fetch_add(1, std::memory_order_relaxed);
     avoidSign_ = (rng_.next() & 1) ? 1.0 : -1.0;
@@ -140,7 +154,7 @@ void Bot::refuseStep(Haz what, double dx, double dz) {
   goalOn_ = false;
   if (hazTurns_ > kHazTurnsMax) {
     // Harm on every side: stand a while, then look round again.
-    if (what == Haz::Drop) noteDrop();
+    if (what == Haz::Drop || what == Haz::Rise) noteDrop();
     hazHoldTicks_ = kHazHoldTicks;
     hazTurns_ = 1;
     avoidTicks_ = 0;
