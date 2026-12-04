@@ -7,19 +7,24 @@ real game clients among them. What the mod had to change, and what was measured,
 rest of the record. The same mesh ran again that evening on dev's fixes (the mod's "The mesh again, on CK's fixes"),
 which added the wall of game windows, the sign-in totals in `watch` and `managed_players.py`. The runs after that
 put the servers on CK fleet sessions and the bots on the ground, and measure the servers one step at a time: that
-is "A mesh on fleet sessions, and the ladder" below.
+is "A mesh on fleet sessions, and the ladder" below. Two full meshes ran that way: 100 game servers and 3,000
+players in normal play for 45 minutes on 2026-12-01, and again on 2026-12-02 on the mod's fixes, when all 3,000
+stayed in play and 97 of the 100 servers kept both pace lines. **To run one again, start at "How to run a mesh
+again"**: it is the second mesh's recipe, with what each mistake of the runs taught.
 
 | File | What it does |
 | --- | --- |
 | `mesh.py` | Plans a grid, builds the payload, brings servers up (locally or on VMs over Tailscale SSH), reads every server's meter, adds bots through the generators, lays stages across lines |
 | `ladder.py` | Walks the measurement steps on a mesh that is up: sets what the bots do, holds, reads, and writes a row and a pass or fail for each step |
+| `holdlog.py` | Reads a hold from every server's fetched log: the pace lines, each line that missed with what it is put down to, long ticks, fluids, stored edits, fleet sessions, the seam |
 | `scenario.py` | Plays one of the mod's two-server scenarios on a pair of a running mesh's servers |
 | `meshcam/` | A Fabric client mod and launcher that film a crowd from a real game client with nobody at the keyboard; `wall.py` places several of them side by side and records the screen |
 | `managed_players.py` | Counts or deletes the organization's managed players made in a time range (what a run of new players leaves behind) |
 | `tests/self_test.py` | The self-test of the four scripts above (`<script> --self-test` runs its part; `ctest` runs all of it). No game server, no machine but this one |
 | `../loadgen-fleet.mjs` | Creates and deletes the VMs (OVH) and keeps the state file that the teardown needs |
 | `../cpp/` | `ck-mc-load`, the load client (`CK-MC-LOAD.md` there) |
-| `sky-2026-11-24/` | The scripts of the run before this one, kept for the record |
+| `mesh-2026-12-02/` | The second full mesh's recipe: `env.sh` (every step as a function), `steps.json` (the hold), `kit.json`, `bin/` (the readers it used) |
+| `sky-2026-11-24/` | The scripts of the run before the first mesh, kept for the record |
 
 Everything about one mesh lives in a run folder outside git (`--run`): `mesh.json` (the plan), `cluster.json` (what
 every server loads), `hosts.txt` and `generators.txt`, `allow.json`, `settings.json`, the payload, `run.json` (what
@@ -45,7 +50,118 @@ file you name (`--secrets-env`: `CROWDY_API_ORIGIN`, `CROWDY_APP_ID`, `CROWDY_OR
   not a pair they can use.
 - **No commands on a realtime server while a load runs.** Read its journal afterwards.
 
-## The run, step by step
+## How to run a mesh again
+
+This is the recipe of the second full mesh (2026-12-02): 100 game servers and a default server on CK's dev tier,
+3,000 players in normal play for 45 minutes. `mesh-2026-12-02/env.sh` holds every step as a shell function, with
+the paths of the machine that ran it made variables, and `mesh-2026-12-02/bin/` has the small readers it used.
+Read "The rules" first. A run starts when its owner says so and says what it may cost.
+
+**What you need before the first machine.**
+
+| | |
+| --- | --- |
+| The jar | The mod's server jar as its CI built it (the `jar` job's artifact), its sha256 checked. One jar on every server. The second mesh ran `integration/mesh-load-r5` at 1ddaed1; the mod's `dev` holds all of it since 2026-12-03 |
+| The stage files | `tools/mesh-stages` and `tools/seam-rounds.py` of the jar's own branch (`stages_fetch <branch>`) |
+| The secrets file | `CROWDY_API_ORIGIN`, `CROWDY_APP_ID`, `CROWDY_ORG_TOKEN` (scopes `players:mint`, `players:manage`, `fleet:session`), `CROWDY_ID_PEPPER`, `CROWDY_CLUSTER_SECRET`. Mode 600, outside git |
+| The organization | Managed players and fleet sessions enabled, sign-ins a minute well over the join's 480, room for the new players |
+| A versions command | Prints the tier's versions and service start times, and one line `api-instance <name> <status> ...` for every API instance the tier has |
+| Names nobody has played with | A returning player starts where its record says, not where it joins. `payload --bots N` whitelists `<prefix>1` to `<prefix>N`: join a range no run has used |
+| The owners' watch files | What each owner of the mod's code wants kept and reported (the seam, fluids and stored edits, fleet sessions). Read them before the run and build the report around them |
+| The questions | Each with its pass line, written down before the run. The run answers them and changes no line |
+
+**Read the tier first, and change nothing.**
+
+- The tier is on. Its versions, with every API instance.
+- `execCallAsPolicy(appId) { requiresPass }` is false. With it on, every hub call a server makes for a player is
+  refused.
+- `orgManagedPlayerSettings(orgId) { fleetSessionsOpen }` is 0.
+- `execInstances(appId, heldBack: true)` is empty. A hub that cannot start answers every call Unavailable: on
+  2026-12-02 the `names` hub refused 46,431 calls of a run that had not looked.
+- The app's stored rows (`voxelUpdateCount`), which every server reads back as its ground.
+- The provider lists no machine of yours, and nobody else loads the organization.
+
+**The run, as it went** (minutes from the word; `source mesh-2026-12-02/env.sh` with `SIZE=9`, then `SIZE=100`):
+
+```
+vms_up 9 2; prewarm                        # 0: eleven machines first (c3-8 for a game server, b3-16 for a generator)
+SIZE=9: plan_mesh; payload_mesh; install_clients; up_mesh; rules; pregen_mesh; <wait>; pregen_done
+                                           # 20: the jar's first start. Every server started once, warmed up, linked to every
+                                           #     other, holds its fleet session (up_mesh says so). 90 quiet bots of other names
+                                           #     make the servers read the app's old rows. If this fails, stop: it cost eleven
+                                           #     machines, not 113. Then `botctl stop-all`, `down`, and fleet sessions read 0
+vms_up 100 13; prewarm                     # 35: the other 102. The five-hour stop counts from here
+SIZE=100: plan_mesh; payload_mesh; install_clients; up_mesh; rules
+pregen_mesh; <wait>; pregen_done; stages_lay; ring_check; look look0 --first
+                                           # 60: chunks made (wait until `gauges.py chunksNow` reads 2,704 on every server) and let
+                                           #     go, then the stages, after the last restart; every ring runs
+join 1; look look1                         # 70: a third at 8 a second. The first look decides: edits a minute against the
+join 2; look look2                         #     reckoning (more than half again over: stop the join, change no rate), every
+join 3; look look3                         #     role acting, the spread, the API's instances
+hold F-hold                                # 100: some minutes to settle, then 45 minutes. A look every 15. Nothing is changed
+finish                                     # 150: bots stopped at once, servers stopped from their consoles, whole logs copied
+vms_down                                   # 155: every machine and both state files; then read the provider's own list
+read_hold hold 18:35:23 19:20:23           # afterwards, from the copied logs: holdlog.py and the seam by direction
+```
+
+**What it loads.** 30 players a server, each in the cell it joined and 48 blocks over its lines (`--reach 48
+--inset 8 --rise 3`). A fifth of the bots each role. Blocks, mobs and items act 12 times a bot a minute; fluids
+0.5 and redstone 0.25, each on load clients of their own (`--activity-apart`), the redstone bots boxed on the lever
+stages (`--stage-box redstone=levers`). Lever stages on 50 pairs at the ground's height; a clock and a piston ring
+in glass on the four lines of nine servers, watched. The rates stay as they are from the join to the stop. On
+2026-12-02 that sent 10,500 edits a minute to CK in the hold and added 540,958 rows in all (0.76 rows a write).
+
+**What it costs.** 100 c3-8 and 13 b3-16 in a region away from the tier's own are $12.35 an hour. The second mesh
+took 2 hours 36 minutes from the word to the last machine gone, 226 machine-hours, about $25. Fix a hard stop
+before the first machine (five hours after the 102 are made: at most $63) and stop there whatever is open.
+
+**What the mistakes of the runs taught.** Each of these cost a run or a result once.
+
+- **Join once.** A name joined twice puts itself out again and again. `bots` asks the load clients what they hold
+  and adds nothing unless it is what `--beside` says. It also refuses a name the payload did not whitelist.
+- **A game rule is the cluster's.** A rule set on one server is set on every server: `gamerule spawn_mobs false`
+  on the default server alone switched mob spawning off on all 101 for 26 minutes (2026-12-02). After any rule,
+  ask a game server what its rule is (`rules` does), and read `mobsNow` before the join.
+- **New names for an even start.** Players of an earlier run all start in that run's cells.
+- **`--reach` and `--rise` together.** Bots that roam the whole grid gather on high ground (1 to 95 a server after
+  an hour on 2026-12-01). With both, 30 a server at the join were 16 to 64 at the hold's end, still drifting.
+- **Stages at the ground's height** (`stage --ground`), and the redstone bots put on them. A stage laid at one
+  height stands under a hill or in the air, and a wandering bot does not find a lever.
+- **Rings in glass** (`stage --box glass`), laid after the last restart, asked before the bots and at both ends
+  of the hold. Open rings are washed out; a pair that stops half a minute apart loses a piston ring's blocks.
+- **Reckon the edits before the join and keep one rate.** A rate cut in a hold makes it two loads. A lower fluids
+  rate does not cut rows in step (a pour that lies longer stores more), and a redstone bot on a lever stores about
+  28 edits an action.
+- **Judge the game servers from every meter line of the logs, and the default server apart.** The ladder's own
+  verdict counts the default server, which holds no player and runs over 50 ms at 101 servers.
+- **Stop the bots when the hold ends.** They played five and a half minutes more while the last look was made,
+  and wrote 45,000 rows.
+- **Count answers, not the absence of complaints.** A helper that asked every boxed ring for players and fluid
+  printed "0 found, 0 not answered" over nothing, because it never saw the answers. They were counted in the
+  logs: 146 of 146 and 292 of 292.
+- **New machine names for every run.** The tailnet keeps a deleted machine's name and gives a new machine of that
+  name another. `loadgen-fleet.mjs` takes a machine's own name first, so `x-1` never takes `x-10`'s address;
+  `names.py` asks every machine its own name before anything is installed.
+- **Ubuntu's own upgrade run can hold apt for half an hour on a new machine**, and its process can outlive the
+  service: install Java and the build tools ahead (`prewarm`).
+- **Lay nothing and judge nothing on a first start you have not looked at.** `startlook.py` reads each server's
+  log since its start: one start, the warm-up, the save slot, the links, the fleet session, and no neighbour that
+  stores fluids the other way or runs an older jar.
+
+**Afterwards.** The run leaves its players in the organization and its rows in the app.
+
+- Players: "Players a run made", below. On dev, one `deleteManagedPlayers` call of 100 took 0.8 s; two and a half
+  minutes later the app's manager asked every one of the app's 11,977 hubs about them, within a minute, with
+  nothing held back and the two hub hosts at a load of 1.0 and 1.8 on 8 cores for that minute.
+- Rows: `deleteVoxelUpdates(input: { appId, everything: true, dryRun: false })` with an app token of an admin of
+  the organization, sent again until `complete`, with no server running. On dev 2,021,292 rows went in 11 calls
+  and 168 s (2026-12-03). A world kept from before the removal holds edits CK no longer has: start it fresh.
+- The tailnet still lists the deleted machines, offline. Removing them is the tailnet's admin's.
+
+## The first run, step by step (2026-11-25)
+
+How the first mesh was put up: bots flying, a session on every server. Kept because the commands are still the
+tools' own; a run today follows the section above.
 
 ```
 # 1. Machines. Names that tier-power does not match, so they are deleted by this state file and nothing else.
@@ -119,6 +235,7 @@ python3 minecraft/mesh/mesh.py pregen --run $RUN
 # The bots, walking. Then the stages: persistent builds across a line, on some pairs of servers.
 python3 minecraft/mesh/mesh.py gen-install --run $RUN
 python3 minecraft/mesh/mesh.py bots --run $RUN --count 3012 --wave 5 --wave-seconds 5 --roam --start --ground
+#   (the full meshes of December did not roam: `--reach 48 --inset 8 --rise 3`, "How to run a mesh again")
 python3 minecraft/mesh/mesh.py stage --run $RUN --list
 python3 minecraft/mesh/mesh.py stage --run $RUN --stage <name> --pairs 10
 
@@ -175,8 +292,65 @@ own: `bots --roam --process-box` adds them with none and sets the grid's box as 
 Where the bots wander is one of three: `bots --roam`, the whole grid (they cross every line, and over an hour they
 gather where the ground holds them: see "Limits found"); `bots` alone, each in the cell it joined less `--inset`
 (no line is crossed); `bots --reach N`, each in the cell it joined and N blocks over its lines (the lines are
-crossed, and a server can hold only its own bots and its neighbours' within N blocks of a line; not yet run
-on a mesh).
+crossed, and a server can hold only its own bots and its neighbours' within N blocks of a line).
+
+**How the bots walk: `bots --rise 3`.** The load client's `rise`: a walking bot goes up no more than three blocks
+in one step, as it walks off no drop of more than three, so a step up can be taken back down. Without it the
+ground lets a bot up everywhere and down only where a drop is short, and the bots end on the high ground and stop
+travelling. On a local pair on a mesh's own hilly ground (2026-12-02, 60 bots each way, 25 minutes, free of both
+cells): as the walk was, a bot ranged 140 blocks in its first five minutes and 24 in its last, 56 of 60 ended in
+one of the two cells and 40 ended more than five blocks higher than they began (3 lower), with 143 crossings;
+with `rise 3` it ranged 172 and 168, 39 of 60 ended in that cell, 31 ended higher and 16 lower, with 486
+crossings. Off unless asked (`--rise 0` says so), so that a step can be compared with one of an earlier run.
+
+**A role that needs a place: `bots --activity-apart ROLE --stage-box ROLE=STAGE`.** `--activity-apart` can be
+given more than once, with a rate (`fluids=6`) or without (the general rate): each role apart takes its share of
+the load clients, no client twice. With `--stage-box redstone=levers` the bots of the redstone role's clients are
+boxed on their own server's half of the lever stage laid on a pair with that server (`stage_half`: a block inside
+the room's edges and off the line, so they cross no line) and put there by their server once they have joined
+(the script's `tp`). A redstone bot acts only with a lever within four blocks and nothing leads a wandering bot
+to one: 596 redstone bots acted 548 times in 75 minutes on 100 servers, and 20 boxed ones acted 49 times in their
+first 40 seconds on a local pair. `stage --stage levers --pairs N` with N half the grid's servers gives every
+server one half.
+
+**Stages at the ground's height, and rings whose rounds can be counted.** A stage's steps are written for a floor
+at y 69. `stage --ground` lays it where the ground is: each of the pair's servers is asked how high its own half's
+ground stands (nine columns, the game's own heightmap by `execute positioned over`, a marker a column, the
+console's answers read from the log), and the middle answer of the eighteen is where the stage's air begins;
+every y of the stage's steps, points, guard points and room moves by the difference, and the record keeps it
+(`dy`, `ground`), so `--check`, `--remove` and `--watch-only` find the stage where it stands. `stage --watch`
+tells each server, once the stage is laid, to log every change of the blocks the stage's own steps wait on (a
+clock's lamp on each side of its line, the place the other side's piston pushes its block to), by the name
+`<stage>.<west>-<east>.<owner>`: `Redstone watch <name> tick=<n> ...` with the tick the cluster counts together,
+two lines a round a block. The mod's `tools/seam-rounds.py` counts the rounds from those lines. A server that
+starts again forgets what it watches: `stage --stage <name> --watch-only` tells every pair of the record again.
+
+**Fluids stored as sources: `payload --fluid-sources-only`.** `blocks.fluidSourcesOnly` in every server's config
+(cks-minecraft-mod PR 61): a fluid's sources and what its flow makes or destroys are stored, the flowing blocks
+are not. Refused on a jar without the switch, and `run.json` says how the run stored fluids.
+
+**A look.** `mesh.py look --run $RUN --versions-cmd <command>` prints in a dozen lines what a join or a hold needs
+looked at: how many play; how evenly they stand (least, middle, most, and every server more than half again over
+or under the average); what each role did since the last look, with a role that did nothing while others acted
+said in capitals; what the walk kept off; how many API instances the tier has and whether that changed since the
+first look; what is stored a minute; the ticks of 100 ms or more. The versions command prints, among whatever
+else, one line for every API instance the tier has: `api-instance <name> <status> ...` (`ReadyForClients` is one
+that takes players). An instance made and taken back during a load gives players an address that then goes away
+(2026-12-01), so the look counts them each time. The first look of a run folder is kept in `looks.json`.
+
+**Reading a hold from the logs: `holdlog.py`.** `python3 minecraft/mesh/holdlog.py --run $RUN --logs <folder>
+--from HH:MM:SS --to HH:MM:SS` reads every server's fetched log (`<id>.log` or `.log.gz`) and prints the window
+as markdown: the two pace lines on every game server and how many kept both; every line that missed with what it
+is put down to (what the meter line names, the ticks of 100 ms or more in its ten seconds with the largest part
+of each, the block cache's hand-overs of a millisecond or more, seam waits and writes too short to be one tick,
+the players when there were 80 or more, and what the mean tick was made of); the default server apart; the long
+ticks counted and summed by cause, a server; fluids stored as sources (`feat9`); the block cache and stored
+edits; players left standing on a closed connection, tokens that ran out, lookups that failed; fleet sessions and
+sign-ins; the seam (let-gos with and without the neighbour's own long tick, the head room's cuts, the warm-up);
+the servers by place. `--seam-rounds <the mod's tools/seam-rounds.py>` adds the rings' rounds, `--fleet-watch
+<script>` the fleet agent's own report, `--json` writes the rows. It judges the game servers and reports the
+default server apart, which the ladder's own verdict does not. Give it a window that is fixed before the hold
+starts (the ladder's): two servers missed lines minutes outside the second mesh's.
 
 **A 3 x 3: the first server with four lines.** The middle cell of a 3 x 3 has a neighbour across every side and
 four more at its corners; on a 2 x 2 every server is a corner. `mesh.py layout --run $RUN` prints the plan as a
@@ -244,8 +418,9 @@ same and `ladder.json` every server's own row. Every meter line under 19.5 ticks
 names: a cache write (`feat7 cacheOnMaxUs` of a tick's length or more), an edit read (`editApplyMaxUs`, or a whole
 read in the line), a save (the second the server said it saves in falls in the line; a neighbour's too), a let-go at
 the seam (`feat6 seamLetGos`), a seam wait; a line that names none is unattributed. The stored-edit reads the logs
-name are counted (`Loaded N block edits in area a<x>,<z> (whole|since the last read): ...`, and the line of the jars
-before it), the fleet session's gauges (`here`, `uncarried`, `idle`, `up`) are read as what is there now with the
+name are counted (`Loaded N block edits in area <area> (whole|since the last read): ...`, the area in any of the
+four forms a jar from 2026-12-02 writes, with the reads made for a server that has no player counted apart, and
+the line of the jars before it), the fleet session's gauges (`here`, `uncarried`, `idle`, `up`) are read as what is there now with the
 most they were at a reading (`left` is a count), and a server that crashed, stopped or started inside a hold fails
 the step. The seam is read pair by pair from its own per-neighbour lines: the share of a pair's ten-second samples in
 which the first server's ticks waited for the second (`held=1`, the two in step), each way, with the median, the pair
@@ -262,8 +437,9 @@ what it costs, not a setting to play on; `run.json` keeps what the servers were 
 
 **Stopping.** `down`, and the stop inside `up`, send a remote server the console's `stop` through its step file, wait
 for the process to be gone (`down --wait`, 60 s; 90 in `up`) and only then stop the service. A SIGTERM alone ended the
-server with status 143 and nothing in its log about saving. The mod's `clock` and `pistonline` stages stand still
-after their servers restart, however they were stopped: take them down and lay them again (`stage --remove`, `stage`).
+server with status 143 and nothing in its log about saving. A ring laid before a restart may not run after it (a
+pair whose servers stop half a minute apart loses a piston ring's moving blocks): lay rings after the last
+restart, or take them down and lay them again (`stage --remove`, `stage`).
 
 **`stage`.** A stage is a persistent build across a line: `clock`, `pistonline`, `waterfall`, `lavafall`,
 `hopperline`, `levers` and `mobpen` in the mod's `tools/mesh-stages` (`--stages` names another folder; `--list`
@@ -510,6 +686,35 @@ and sends the same call again. An API without the bulk mutation (before Applicat
 `deleteManagedPlayer` a player instead, as before (about 3 a second on dev, a quarter of an hour for 3,000);
 `--single` asks for that, `--single-rate` is its ceiling. `count` again says what is left.
 
+**Whose players they are.** An external id is a keyed hash of the Minecraft id, so a player's name cannot be read
+from it. The tool goes by when a player was made; to tell one test's players from another's in the same
+organization, derive the ids again from the names and the pepper the test used. Delete what a test made and
+nothing else: an organization can hold other tests' players (dev's held 100 of another load test in December).
+
+**What a deletion does on the tier.** The players leave the organization's count at once. The API's erasure
+worker comes to each within a round (two and a half minutes on dev at 4,600 rows waiting); the app's manager then
+asks every hub of the app, and the players' own hubs go. An account's erasure stays open while any app of the
+organization holds stored state of a node type it no longer deploys (CK's rule): on dev none of the
+organization's erasures had closed since 2026-11-26 for that reason, behind an app that is not the mesh's.
+Read what waits before deleting by the thousand, and say what you found.
+
+## Rows a run stored
+
+Every edit a player makes is a row of the app, and every server reads the rows back as its ground. Count them
+before a run and after (`voxelUpdateCount(input: { appId })` answers `edits`, `chunks` and `newestCreatedAt`). To
+start an app from clean ground, with no server running:
+
+```
+mutation { deleteVoxelUpdates(input: { appId: "<app>", everything: true, dryRun: true }) { dryRun edits chunks complete } }
+mutation { deleteVoxelUpdates(input: { appId: "<app>", everything: true, dryRun: false }) { dryRun edits chunks complete } }
+```
+
+Both calls want an app token of an account that manages the app (`mintAppToken` with an admin's session); a
+session itself is refused `SCOPE_MISSING`. The removal works for up to 15 seconds a call: send it again until
+`complete` is true, then count. On dev 2,021,292 rows went in 11 calls of about 15 s (2026-12-03), the API
+answering other reads in under 0.3 s meanwhile. It cannot be undone. A server is not told of a removal, so a world
+or block cache kept from before it holds edits CK no longer has: start those servers fresh (`up --fresh`).
+
 ## Limits found
 
 - About 30 to 45 wandering players a server (c3-8) keeps every server at 20 ticks a second. **A crowd called to a
@@ -588,10 +793,10 @@ and sends the same call again. An API without the bulk mutation (before Applicat
   - **On ground nobody has dug a blocks bot acts 8.5 times a minute**, against once on ground dug over in earlier
     runs. Rows are written only while a role acts.
   - **The redstone role needs stages in reach, at the height of the ground**: 596 redstone bots acted 548 times
-    in 75 minutes with 52 lever stages on 100 cells. A stage is laid at one height (y 70) whatever the ground is.
+    in 75 minutes with 52 lever stages on 100 cells. A stage was laid at one height (y 70) whatever the ground is.
     Of the 24 lever stages a sampled bot walked over, the ground was within three blocks of the levers at 11 and
     12 to 104 blocks above them at 13. Nothing leads a redstone bot to a lever: it acts when its walk passes
-    within four blocks of one.
+    within four blocks of one. Since 2026-12-02: `stage --ground`, and `bots --stage-box redstone=levers`.
   - **Bots that roam the whole grid gather on high ground.** A walking bot rises onto any ground ahead of it and
     walks off no drop of more than three blocks, so the ground lets it up and not down. Of 462 bots whose
     journals were kept, 348 ended more than five blocks higher than they began and 31 lower; in their first ten
@@ -599,7 +804,8 @@ and sends the same call again. An API without the bulk mutation (before Applicat
     to 95 a cell an hour later, still spreading, and the carries a minute outside the token refreshes fell from
     about 370 to about 220. `bots --reach N` (without `--roam`) keeps each bot to the cell it joined and N blocks
     over its lines: it still crosses them, and no server fills from far cells or empties into them. The walk is
-    not changed by that: a bot still ends on the high ground of its own box.
+    not changed by that: a bot still ends on the high ground of its own box. `bots --rise 3` changes the walk
+    (above, "How the bots walk"): use both.
   - **`pregen --remove` lets every forced chunk go, the stages' too.** Make the chunks before the stages are laid,
     or force the stages' chunks again afterwards.
   - **Servers of a pair that stop half a minute apart lose a piston ring's moving blocks** (`up` puts the payload
@@ -617,6 +823,46 @@ and sends the same call again. An API without the bulk mutation (before Applicat
     all, 27 minutes later; the tenth of the players who had been given it failed every read and every token
     refresh (tried again each 10 s) until their tokens ran out, then were signed in again. A versions helper
     must list every API instance the tier has, not two by name.
+- **The same mesh on the mod's fixes (2026-12-02, jar `integration/mesh-load-r5` at 1ddaed1, fluids stored as
+  sources, the recipe of "How to run a mesh again").** All 3,000 players stayed in play through the 45 minutes:
+  none closed, none joined again, nobody lost at a handoff, no server stopped. 97 of the 100 game servers kept
+  both pace lines; three had lines at p95 50.1 to 54.0 ms (seven lines in all) and none had a line under 19.5.
+  6,042 token refreshes, none failed. What it showed these tools:
+  - **The three servers that missed held two and a half to three and a half times the middle server's mobs**
+    (201 to 306 against 86) at 36 to 41 players, and their lines also named seam waits. A server with 55 players
+    and 25 mobs kept both lines. Read `mobsNow` beside the players.
+  - **The spread held far better and not flat**: 30 a server at the join, 16 to 64 at the hold's end
+    (deviation 8.7, against 17.4 and 1 to 95 the day before).
+  - **The redstone role acts when its bots stand on levers**: 9,410 actions, against 548.
+  - **One rate from the join to the stop**: 540,958 rows added where 620,000 were reckoned; in the hold 160,942
+    rows stored for fluids and 1,613,380 flowing blocks not stored.
+  - **The first minute after a join is the servers' first reads.** Every line that missed in the join fell in
+    its first ten seconds. In the first two minutes servers read 1.2 million rows for neighbours that had no
+    player yet (the mod's servers wait before such a read since its PR 87).
+  - **The default server ran over 50 ms all through, as before.** It ran with mob spawning on (above). Its
+    spikes were the block mirror's hash round over 100 neighbours (the mod's PR 80).
+  - **A hub that cannot start is not seen from the servers' pace.** The app's `names` hub had not started on
+    the tier for a day; 46,431 calls were refused and every player still joined and crossed. Read
+    `execInstances(appId, heldBack: true)` before a run.
+  - **`holdlog.py` read the hold**, and `mesh-2026-12-02/bin/seamdir.py` the seam by direction: 92.9% of ticks
+    in step at the middle ring direction, 12 of 74 under half; 73.5% of 139,551 ring rounds exactly 56 ticks.
+- **What each role stores once fluids are stored as sources and the redstone bots stand on their stages
+  (2026-12-02, a local pair on a mesh's own ground, in-memory CK; `voxOut`, the edits sent to CK):**
+  - Blocks: 10 to 11 a bot a minute at 12 actions a minute on new ground, 1.2 an action that took.
+  - Fluids: 73 a bot a minute at 12, 29 at 2, 8 at 0.5. For each action that took: 4.4, 9.9 and 11.1. A pour
+    that lies longer makes and destroys more (cobblestone and stone where water meets lava, a row of air for
+    each snow layer or plant it takes), up to about 11; the flowing blocks, 23 an action at 12, are not stored.
+  - **Redstone: 207 a bot a minute at 12 and 25 at 1, about 28 for each action sent** (the lever, its dust on
+    both sides of the line and the lamp; a button twice). The role stored next to nothing before, because its
+    bots stood nowhere near a lever.
+  - Five roles a fifth each at 12 are 46 a bot a minute: 139,000 a minute at 3,000 players, where a
+    nine-server check sent 19,560 a minute and a full mesh 11,500 (which added 0.49 rows a write). Give the
+    fluids and the redstone rates of their own (`--activity-apart fluids=1 --activity-apart redstone=0.25`)
+    and reckon the edits before the join; `look` says what is sent a minute.
+  - **Mob spawning cannot be switched off on the default server alone with a game rule.** On one local server
+    `gamerule spawn_mobs false` took half of the default's spawning phase and a third of its tick. On a cluster a
+    rule set on one server is every server's: set on the default, it switched spawning off on all 101
+    (2026-12-02).
 - **Look for bots that are stuck before believing put-backs.** Two of 160 stood walled in at one spot for the whole
   of 2026-11-30 and were sent a position at nearly every move: `feat4[putBacks]` read 13 a second on the grid
   wandering and 35 standing, all of it theirs (0 with the 80 bots that did not include them). Count ` at ` lines a

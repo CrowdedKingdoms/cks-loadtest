@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""What a mesh's servers logged over a window, read from their fetched logs.
+
+    python3 minecraft/mesh/holdlog.py --run <run> --logs <folder> --from HH:MM:SS --to HH:MM:SS
+        [--seam-rounds <the mod's tools/seam-rounds.py>] [--fleet-watch <fleet-watch.py>] [--json <file>]
+
+`<folder>` holds `<server id>.log` or `<server id>.log.gz`, each server's whole log (the times are the servers' own
+clock, one day). It prints markdown:
+
+- the two pace lines counted on every ten-second meter line of every game server (under 19.5 ticks a second; p95 at
+  50 ms or over), the default server apart, and how many servers kept both;
+- every line that missed, with what it is put down to: what the meter line itself names (`mesh.causes`), the ticks
+  of 100 ms or more that fell in its ten seconds (`Crowded Kingdoms long tick: ...`, the mod's PR 67) with the
+  largest part of each, the block cache's hand-overs of a millisecond or more in them, and how many players the
+  server held;
+- the long ticks counted and summed by cause, a server;
+- fluids stored as sources (`feat9`, the mod's PR 61), the block cache and the stored edits;
+- players a closed connection kept (the mod's PR 56), tokens that ran out, lookups that failed;
+- fleet sessions and sign-ins, the seam, the servers by place;
+- the rings' rounds, when the mod's `tools/seam-rounds.py` is named, and the fleet agent's own report, when its
+  script is.
+
+It reads; it starts, stops and changes nothing."""
+import argparse
+import collections
+import gzip
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mesh  # noqa: E402
+
+LONG_TICK = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*Crowded Kingdoms long tick: (\d+) took (\d+(?:\.\d+)?) ms: game=(\d+(?:\.\d+)?)(.*)$")
+LONG_MISSED = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*Crowded Kingdoms long tick: (\d+) more in that minute were not written, the longest (\d+(?:\.\d+)?) ms")
+LONG_GROUP = re.compile(r"(parts|in|phases|before)\[([^\]]*)\]")
+LONG_NUMBER = re.compile(r"\b(gc|gcMs|handover|chunks|players)=(\d+)")
+HANDOVER = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*Block cache: handing (\d+) records to the writer took (\d+(?:\.\d+)?) ms of the server thread "
+                      r"\((\d+(?:\.\d+)?) ms the new list, (\d+(?:\.\d+)?) ms the append\); (\d+ collection|no collection)")
+LET_GO = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*redstone seam: (\S+)'s tick \d+ was late: tick \d+ went on without it after (\d+(?:\.\d+)?) ms")
+WARMED = re.compile(r"warmed up for the first player from another server in (\d+) ms")
+HEAD_ROOM = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*redstone seam: head room: cutTicks=(\d+) lastCutMs=(-?\d+(?:\.\d+)?) aheadMs=(-?\d+(?:\.\d+)?) movedMs=(-?\d+(?:\.\d+)?) skipped=(\d+)")
+ASKED_AGAIN = re.compile(r"redstone seam: (\S+) tick=.* askedAgain=(\d+)")
+LOST = re.compile(r"Crowded Kingdoms cluster: lost (\S+) to another server")
+NOT_SAVED = re.compile(r"could not save (\S+?)'s record: NO_SESSION")
+TIMED_OUT = re.compile(r"\]: (\S+) \(/[^)]*\) lost connection: Timed out")
+# A server begins to miss the p95 line at about this many players (the full mesh of 2026-12-01: 7.6% of the lines at
+# 80 to 84 players, 22.9% at 85 or more, 2 of 26,060 under 70).
+MANY_PLAYERS = 80
+# Lines of the stored edits and the fluids that are kept and counted (the stored-edits agent's watch file): what
+# each begins with or holds, and what it is called in the report.
+EDIT_LINES = (("Crowded Kingdoms has not echoed the edit at", "un-echoed edits named"), ("that Crowded Kingdoms did not echo is settled", "un-echoed edits settled"),
+              ("Crowded Kingdoms holds no edit at", "CK holds no edit at a player's block"), ("holds another edit at", "CK holds another edit at a player's block"),
+              ("chunks for more than 300 s", "five-minute lines of waiting edits"), ("did not hold back", "orders given up as the read began"),
+              ("kept the order of its edits near fluid sources for", "orders that ran out (should be none)"), ("Stored block edits: area", "area lines in all"),
+              ("puts back what a fluid washes away", "washable things put in with a fluid still there"), ("and this server", "servers that store fluids the other way (must be none)"))
+
+
+def seconds(at):
+    return int(at[:2]) * 3600 + int(at[3:5]) * 60 + int(at[6:8])
+
+
+def read_log(folder, sid):
+    """A server's log as text, from <sid>.log.gz or <sid>.log; None when the folder has neither."""
+    for name, opener in ((f"{sid}.log.gz", gzip.open), (f"{sid}.log", open)):
+        if (Path(folder) / name).exists():
+            with opener(Path(folder) / name, "rt", errors="replace") as file:
+                return file.read()
+    return None
+
+
+def long_ticks(text, start="00:00:00", end="99:99:99"):
+    """([{at, tick, ms, game, parts, in, phases, before, gc, gcMs, handover, chunks, players}], [{at, more, longest}])
+    of a piece of log: the lines the meter writes for a tick of 100 ms or more, and the lines that say how many of a
+    minute were not written (20 a minute at most are)."""
+    ticks, missed = [], []
+    for line in text.splitlines():
+        if "long tick:" not in line:
+            continue
+        found = LONG_TICK.match(line)
+        if found and start <= found.group(1) <= end:
+            one = {"at": found.group(1), "tick": int(found.group(2)), "ms": float(found.group(3)), "game": float(found.group(4)),
+                   "parts": {}, "in": {}, "phases": {}, "before": {}, "gc": 0, "gcMs": 0, "handover": 0}
+            for name, body in LONG_GROUP.findall(found.group(5)):
+                one[name] = {key: float(value) for key, value in (item.split("=") for item in body.split() if "=" in item)}
+            for key, value in LONG_NUMBER.findall(found.group(5)):
+                one[key] = int(value)
+            ticks.append(one)
+            continue
+        found = LONG_MISSED.match(line)
+        if found and start <= found.group(1) <= end:
+            missed.append({"at": found.group(1), "more": int(found.group(2)), "longest": float(found.group(3))})
+    return ticks, missed
+
+
+def long_cause(tick):
+    """What a long tick was mostly made of, as (cause, ms): the largest of the mod's parts and the game itself; the
+    part that handles other servers' messages is named with its largest kind (`cluster-link: entities`), the game
+    with its largest phase (`game: spawn`). A collection that took a third of the tick or more is the cause."""
+    if tick["gcMs"] >= tick["ms"] / 3:
+        return "collection", float(tick["gcMs"])
+    name, ms = max(list(tick["parts"].items()) + [("game", tick["game"])], key=lambda item: item[1])
+    inside = tick["in"] if name == "cluster-link" else tick["phases"] if name == "game" else {}
+    if inside:
+        name += ": " + max(inside.items(), key=lambda item: item[1])[0]
+    return name, ms
+
+
+def handovers(text, start="00:00:00", end="99:99:99"):
+    """[{at, records, ms, list, append, collected}]: the block cache's hand-overs of a millisecond or more."""
+    out = []
+    for line in text.splitlines():
+        if "Block cache: handing" not in line:
+            continue
+        found = HANDOVER.match(line)
+        if found and start <= found.group(1) <= end:
+            out.append({"at": found.group(1), "records": int(found.group(2)), "ms": float(found.group(3)), "list": float(found.group(4)),
+                        "append": float(found.group(5)), "collected": not found.group(6).startswith("no")})
+    return out
+
+
+def kept_out(text, start="00:00:00", end="99:99:99"):
+    """What a server's log says of players a handoff lost: {"kicked": [names told to join again], "standing": {name:
+    lines} for a name whose record could not be saved for want of a session more than twice (a player left standing
+    on a closed connection: no login of theirs gets in while the server runs), "timedOut": {name: logins that timed
+    out} for three or more}."""
+    kicked, standing, timed = [], collections.Counter(), collections.Counter()
+    for line in text.splitlines():
+        if not start <= line[1:9] <= end:
+            continue
+        found = LOST.search(line)
+        if found:
+            kicked.append(found.group(1))
+            continue
+        found = NOT_SAVED.search(line)
+        if found:
+            standing[found.group(1)] += 1
+            continue
+        found = TIMED_OUT.search(line)
+        if found:
+            timed[found.group(1)] += 1
+    return {"kicked": kicked, "standing": {name: count for name, count in standing.items() if count > 2},
+            "timedOut": {name: count for name, count in timed.items() if count >= 3}}
+
+
+def seam_lines(text, start="00:00:00", end="99:99:99"):
+    """What the seam agent's watch file asks of a server's log beside the meter: {"letGos": [(at, neighbour, ms)],
+    "headRoom": {cut, lastCutMs, aheadMs, movedMs, skipped} or None (the rise of cutTicks in the window and the last
+    line's other numbers; a jar with the head room writes the line), "askedAgain": the last count for each
+    neighbour added up, "differed": lines that say a copy of a neighbour's column differed, "warmedMs": the
+    warm-up's time at start or None, "warmFailed": whether the warm-up failed}."""
+    out = {"letGos": [], "headRoom": None, "askedAgain": 0, "differed": 0, "warmedMs": None, "warmFailed": False}
+    first, asked = None, {}
+    for line in text.splitlines():
+        found = WARMED.search(line)
+        if found:
+            out["warmedMs"] = int(found.group(1))
+        if "the warm-up for the first player from another server failed" in line:
+            out["warmFailed"] = True
+        if "redstone seam" not in line or not start <= line[1:9] <= end:
+            continue
+        found = LET_GO.match(line)
+        if found:
+            out["letGos"].append((found.group(1), found.group(2), float(found.group(3))))
+            continue
+        found = HEAD_ROOM.match(line)
+        if found:
+            cut = int(found.group(2))
+            first = cut if first is None else first
+            out["headRoom"] = {"cut": cut - first, "lastCutMs": float(found.group(3)), "aheadMs": float(found.group(4)), "movedMs": float(found.group(5)), "skipped": int(found.group(6))}
+            continue
+        found = ASKED_AGAIN.search(line)
+        if found:
+            asked[found.group(1)] = int(found.group(2))
+        if "differed from it; copying it again" in line:
+            out["differed"] += 1
+    out["askedAgain"] = sum(asked.values())
+    return out
+
+
+def attribute(line, slot, near, ticks, slow_handovers):
+    """Why a meter line missed, as words: what the line names itself, the long ticks of its ten seconds with their
+    causes, the cache's slow hand-overs in them, and the players when there were many."""
+    why = [words for _, words in mesh.causes(line, slot, near)]
+    groups = line.get("groups") or {}
+
+    def of(group, key):
+        return (groups.get(group) or {}).get(key, 0)
+
+    # Shorter pieces than `mesh.causes` names (it names one of a tick's length): a line at p95 50 ms is made of them.
+    if of("feat2", "seamWaits") and of("feat2", "seamWaitUs") >= 100_000 and not any(words.startswith("seam wait") for words in why):
+        why.append(f"{of('feat2', 'seamWaits')} seam waits, {of('feat2', 'seamWaitUs') / 1000:.0f} ms together, longest {of('feat2', 'seamWaitMaxUs') / 1000:.1f} ms")
+    for group, key, name in (("feat7", "cacheOnMaxUs", "cache write"), ("feat7", "editApplyMaxUs", "edit read"), ("feat5", "keptWriteMaxUs", "kept write")):
+        if 5_000 <= of(group, key) < mesh.SLOW_PIECE_US:
+            why.append(f"{name} {of(group, key) / 1000:.1f} ms")
+    end = seconds(line["at"])
+    begin = end - int(mesh.METER_TICKS / max(line["tps"], 1.0)) - 1
+    inside = [tick for tick in ticks if begin <= seconds(tick["at"]) <= end]
+    if inside:
+        by_cause = collections.Counter()
+        for tick in inside:
+            by_cause[long_cause(tick)[0]] += 1
+        why.append(f"{len(inside)} tick(s) of 100 ms or more (longest {max(tick['ms'] for tick in inside):.0f} ms): "
+                   + ", ".join(f"{cause} x{count}" if count > 1 else cause for cause, count in by_cause.most_common(4)))
+    slow = [one for one in slow_handovers if begin <= seconds(one["at"]) <= end]
+    if slow and not any(words.startswith("cache write") for words in why):
+        why.append(f"{len(slow)} cache hand-over(s) of 1 ms or more (longest {max(one['ms'] for one in slow):.1f} ms)")
+    if line["players"] >= MANY_PLAYERS:
+        why.append(f"{line['players']} players (a server begins to miss at about {MANY_PLAYERS})")
+    why.append("the mean tick's largest shares: " + shares(line))
+    return why
+
+
+PHASES = (("packetUs", "packets"), ("playerUs", "players"), ("entityUs", "entities"), ("spawnUs", "spawning"), ("trackUs", "tracking"), ("randomUs", "random ticks"),
+          ("schedUs", "scheduled ticks"), ("blockEntUs", "block entities"), ("taskUs", "tasks"))
+
+
+def shares(line, most=4):
+    """What a meter line's mean tick was mostly made of, as words: the game's own phases (`feat5`, a tick) and the
+    mod's parts, the largest first. Packets and tasks are the server thread's work before a tick, not in its length."""
+    groups = line.get("groups") or {}
+    found = [(name, (groups.get("feat5") or {}).get(key, 0) / mesh.METER_TICKS / 1000) for key, name in PHASES]
+    found += [(name, value) for name, value in (groups.get("parts") or {}).items() if name != "game"]
+    found = sorted((item for item in found if item[1] >= 0.5), key=lambda item: -item[1])[:most]
+    return ", ".join(f"{name} {value:.1f} ms" for name, value in found) or "nothing of half a millisecond"
+
+
+def pct(values, q):
+    values = sorted(values)
+    return values[min(len(values) - 1, int(q * len(values)))] if values else 0
+
+
+def read_window(grid, folder, start, end):
+    """Every server's part of the window: {id: row or None}, and the lists of lines under the pace and over the
+    p95 line, as (at, id, tps, p95, longest, players, why)."""
+    places = {s["id"]: ("default" if s.get("default") else None) for s in grid["servers"]}
+    near = mesh.neighbours(grid)
+    for sid, beside in near.items():
+        lines = sum(1 for side in ("west", "east", "north", "south") if beside.get(side))
+        places[sid] = {4: "centre", 3: "edge", 2: "corner", 1: "end", 0: "alone"}.get(lines, "other")
+    texts = {}
+    for server in grid["servers"]:
+        text = read_log(folder, server["id"])
+        if text is not None:
+            texts[server["id"]] = text
+    slots = {sid: mesh.save_slot(text) for sid, text in texts.items()}
+    rows, under, over, stopped = {}, [], [], []
+    for sid, text in texts.items():
+        meters = []
+        for line in text.splitlines():
+            if "Crowded Kingdoms meter:" in line:
+                meter = mesh.parse_meter(line)
+                if meter and meter["at"] and start <= meter["at"] <= end:
+                    meters.append(meter)
+            elif mesh.CRASHED.search(line) or mesh.STOPPING.search(line) or mesh.STARTED.search(line):
+                if start <= line[1:9] <= end:
+                    stopped.append(f"{line[1:9]} {sid}: {line[11:160]}")
+        if not meters:
+            rows[sid] = None
+            continue
+        ticks, missed = long_ticks(text, start, end)
+        slow = handovers(text, start, end)
+        seam = seam_lines(text, start, end)
+        row = {"place": places[sid], "lines": len(meters), "players": sum(m["players"] for m in meters) / len(meters), "playersMost": max(m["players"] for m in meters),
+               "lowest": min(m["tps"] for m in meters), "p95Worst": max(m["p95"] for m in meters), "p95Median": pct([m["p95"] for m in meters], 0.5),
+               "tick": sum(m["avg"] for m in meters) / len(meters), "longest": max(m["max"] for m in meters),
+               "under": sum(1 for m in meters if m["tps"] < mesh.SLOW_TPS), "over": sum(1 for m in meters if m["p95"] >= 50), "sum": {}, "most": {}, "now": {}, "since": {},
+               "longTicks": len(ticks), "longTicksUnwritten": sum(one["more"] for one in missed), "longMs": round(sum(tick["ms"] for tick in ticks), 1),
+               "longByCause": {}, "handovers": len(slow), "handoverLongest": max((one["ms"] for one in slow), default=0.0),
+               "handoversCollected": sum(1 for one in slow if one["collected"]), "keptOut": kept_out(text, start, end),
+               "seam": seam, "longAt": [seconds(tick["at"]) for tick in ticks],
+               "longWaited": sum(1 for tick in ticks if tick["parts"].get("seam-wait", 0) >= 50), "longCollected": sum(1 for tick in ticks if tick["gc"]),
+               "longCollectedMost": sum(1 for tick in ticks if tick["gcMs"] >= tick["ms"] / 2),
+               "editLines": {name: sum(1 for line in text.splitlines() if key in line and start <= line[1:9] <= end
+                                       and (key != "and this server" or "stores" in line)) for key, name in EDIT_LINES},
+               "loadedHere": sum(1 for line in text.splitlines() if "chunks for more than 300 s" in line and "loaded here" in line and start <= line[1:9] <= end),
+               "longEdit": sum(1 for tick in ticks if "edit-loader" in tick["parts"]),
+               "readLines": mesh.edit_reads("\n".join(line for line in text.splitlines() if "block edits in area" in line and start <= line[1:9] <= end)) or {},
+               "tokenExpired": sum(1 for line in text.splitlines() if "app token expired" in line and start <= line[1:9] <= end),
+               "lookupsFailed": sum(1 for line in text.splitlines() if "Could not resolve hostname" in line and start <= line[1:9] <= end)}
+        for tick in ticks:
+            cause, _ = long_cause(tick)
+            into = row["longByCause"].setdefault(cause, [0, 0.0])
+            into[0] += 1
+            into[1] = round(into[1] + tick["ms"], 1)
+        for m in meters:
+            for name, values in m["groups"].items():
+                if isinstance(values, dict) and mesh.PER_LINE.match(name):
+                    for key, value in values.items():
+                        if key.endswith("Now"):
+                            row["now"][key] = value
+                            row["most"][key] = max(row["most"].get(key, value), value)
+                        elif key.endswith(("MaxUs", "MaxMs")):
+                            row["most"][key] = max(row["most"].get(key, 0), value)
+                        else:
+                            row["sum"][key] = row["sum"].get(key, 0) + value
+            if (m["tps"] < mesh.SLOW_TPS or m["p95"] >= 50) and places[sid] != "default":
+                # The default server holds no player and is reported apart: its lines are counted, not listed.
+                beside = near.get(sid) or {}
+                peers = {beside[side]: slots[beside[side]] for side in ("west", "east", "north", "south") if beside.get(side) and slots.get(beside[side])}
+                why = attribute(m, slots.get(sid), peers, ticks, slow)
+                (under if m["tps"] < mesh.SLOW_TPS else over).append((m["at"], sid, m["tps"], m["p95"], m["max"], m["players"], why))
+        for name in ("fleet", "signin"):
+            first, last = (m["groups"].get(name) or {} for m in (meters[0], meters[-1]))
+            for key, value in last.items():
+                row["since"][f"{name}.{key}"] = value if key in mesh.NOW.get(name, ()) or mesh.READING.search(key) else value - first.get(key, 0)
+        row["busy"] = row["tick"] + (row["sum"].get("packetUs", 0) + row["sum"].get("taskUs", 0)) / (len(meters) * mesh.METER_TICKS) / 1000
+        step, free = row["sum"].get("seamStepTicks", 0), row["sum"].get("seamFreeTicks", 0)
+        row["stepPct"] = None if not step + free else 100.0 * step / (step + free)
+        rows[sid] = row
+    for server in grid["servers"]:
+        rows.setdefault(server["id"], None)
+    return rows, sorted(under), sorted(over), stopped
+
+
+def rounds_report(script, folder, grid, start, end, every=56):
+    """The rings' rounds, from the mod's tools/seam-rounds.py over every server's log: its own lines, and what they
+    add up to. [{watch, rounds, exact, longest, others}] and the lines it printed."""
+    lines, out = [], []
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = []
+        for server in grid["servers"]:
+            text = read_log(folder, server["id"])
+            if text is None or "Redstone watch" not in text:
+                continue
+            path = Path(tmp) / f"{server['id']}.log"
+            path.write_text("\n".join(line for line in text.splitlines() if "Redstone watch" in line) + "\n")
+            paths.append(str(path))
+        for at in range(0, len(paths), 40):
+            result = subprocess.run([sys.executable, str(script)] + paths[at:at + 40] + ["--from", start, "--to", end, "--every", str(every)], capture_output=True, text=True, timeout=600)
+            lines += [line.split("/")[-1] for line in result.stdout.splitlines()]
+    for line in lines:
+        found = re.match(r"\S+: (\S+): (\d+) rounds, (\d+) of them \d+ ticks \(.*?\), longest (\d+)(?:, others: (.*))?$", line)
+        if found:
+            out.append({"watch": found.group(1), "rounds": int(found.group(2)), "exact": int(found.group(3)), "longest": int(found.group(4)), "others": found.group(5) or ""})
+        else:
+            found = re.match(r"\S+: (\S+): seen (\d+) time", line)
+            if found:
+                out.append({"watch": found.group(1), "rounds": 0, "exact": 0, "longest": 0, "others": "no round"})
+    return out, lines
+
+
+def report(grid, rows, under, over, stopped, start, end, rounds=None):
+    """The window as markdown lines."""
+    out = []
+    game = {sid: r for sid, r in rows.items() if r and r["place"] != "default"}
+    silent = [sid for sid, r in rows.items() if r is None]
+    out.append(f"## {start} to {end}: {len(game)} game servers read (no meter line in the window: {', '.join(silent) or 'none'})\n")
+    if not game:
+        return out
+    clean = [sid for sid, r in game.items() if not r["under"] and not r["over"]]
+    missed = sorted(((sid, r) for sid, r in game.items() if r["under"] or r["over"]), key=lambda item: -(item[1]["under"] + item[1]["over"]))
+    out.append(f"- **Pace lines kept on {len(clean)} of {len(game)} game servers** (no ten-second line under 19.5, none at p95 50 ms or over); **missed on {len(missed)}**"
+               + (": " + ", ".join(f"{sid} ({r['under']} under, {r['over']} over)" for sid, r in missed[:12]) if missed else "") + ".")
+    out.append(f"- Lines read: {sum(r['lines'] for r in game.values()):,}; under 19.5: {sum(r['under'] for r in game.values())} on {sum(1 for r in game.values() if r['under'])} server(s); "
+               f"p95 at or over 50 ms: {sum(r['over'] for r in game.values())} on {sum(1 for r in game.values() if r['over'])} server(s).")
+    out.append(f"- Players a game server: mean {sum(r['players'] for r in game.values()) / len(game):.1f}, least {min(r['players'] for r in game.values()):.0f}, "
+               f"median {pct([r['players'] for r in game.values()], 0.5):.0f}, most {max(r['players'] for r in game.values()):.0f} (most in any line {max(r['playersMost'] for r in game.values())}).")
+    out.append(f"- Servers that stopped, crashed or started in the window: {len(stopped)}" + "".join(f"\n  - {line}" for line in stopped[:20]))
+    out.append("\n| server | place | players mean (most) | lines | lowest | under 19.5 | p95 median, worst | at 50+ | tick / busy ms | longest tick ms | ticks of 100 ms+ |\n"
+               "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    worst = missed + sorted(((sid, r) for sid, r in game.items() if sid in clean), key=lambda item: -item[1]["p95Worst"])[:8]
+    worst += [(sid, r) for sid, r in rows.items() if r and r["place"] == "default"]
+    for sid, r in worst:
+        out.append(f"| {sid} | {r['place']} | {r['players']:.0f} ({r['playersMost']}) | {r['lines']} | {r['lowest']} | {r['under']} | {r['p95Median']}, {r['p95Worst']} | {r['over']} | "
+                   f"{r['tick']:.1f} / {r['busy']:.1f} | {r['longest']:.0f} | {r['longTicks']} |")
+    out.append("\nEvery line that missed, with what it is put down to:")
+    both = sorted(under + over)
+    for at, sid, tps, p95, longest, players, why in both[:120]:
+        out.append(f"- {at} {sid} ({rows[sid]['place']}) tps {tps} p95 {p95} longest {longest:.0f} ms players {players}: {'; '.join(why) or 'no cause named'}")
+    if len(both) > 120:
+        out.append(f"- ... and {len(both) - 120} more (the json)")
+    unnamed = sum(1 for line in both if len(line[6]) <= 1)
+    out.append(f"\nOf {len(both)} line(s) that missed on game servers, {len(both) - unnamed} name a cause beside the tick's shares and {unnamed} do not.")
+    for sid, r in rows.items():
+        if r and r["place"] == "default":
+            out.append(f"\nThe default server `{sid}` (no player; judged apart): {r['under']} line(s) under 19.5 and {r['over']} at p95 50 ms or over of {r['lines']}; "
+                       f"tick {r['tick']:.1f} ms, chunks loaded now {r['now'].get('chunksNow', 0):,}, copies of players now {r['now'].get('playerCopiesNow', 0):,}; a tick's phases: "
+                       + ", ".join(f"{name} {r['sum'].get(key, 0) / (r['lines'] * mesh.METER_TICKS) / 1000:.1f} ms" for key, name in PHASES if r["sum"].get(key, 0) / (r["lines"] * mesh.METER_TICKS) / 1000 >= 0.5))
+
+    everyone = {sid: r for sid, r in rows.items() if r}
+    out.append("\n### Ticks of 100 ms or more (`long tick` lines), by cause\n")
+    total_long = sum(r["longTicks"] for r in everyone.values())
+    unwritten = sum(r["longTicksUnwritten"] for r in everyone.values())
+    out.append(f"- {total_long:,} written on {sum(1 for r in everyone.values() if r['longTicks'])} server(s), {sum(r['longMs'] for r in everyone.values()):,.0f} ms together; "
+               f"{unwritten:,} more not written (20 a minute are)." if total_long or unwritten else "- None in the window (a jar without the line writes none).")
+    by_cause = collections.defaultdict(lambda: [0, 0.0, set()])
+    for sid, r in everyone.items():
+        for cause, (count, ms) in r["longByCause"].items():
+            by_cause[cause][0] += count
+            by_cause[cause][1] += ms
+            by_cause[cause][2].add(sid)
+    if by_cause:
+        out.append("\n| cause (the tick's largest part) | ticks | ms together | servers |\n| --- | --- | --- | --- |")
+        for cause, (count, ms, servers) in sorted(by_cause.items(), key=lambda item: -item[1][1]):
+            out.append(f"| {cause} | {count:,} | {ms:,.0f} | {len(servers)} |")
+        out.append("\n| server | ticks of 100 ms+ | ms together | by cause |\n| --- | --- | --- | --- |")
+        for sid, r in sorted(everyone.items(), key=lambda item: -item[1]["longMs"])[:15]:
+            if r["longTicks"]:
+                out.append(f"| {sid} | {r['longTicks']} | {r['longMs']:,.0f} | "
+                           + ", ".join(f"{cause} {count} ({ms:,.0f} ms)" for cause, (count, ms) in sorted(r["longByCause"].items(), key=lambda item: -item[1][1])[:5]) + " |")
+
+    def total(key, where="sum", of=None):
+        return sum((r[where].get(key) or 0) for r in (of or game).values())
+
+    out.append("\n### Fluids stored as sources (`feat9`)\n")
+    fluid_keys = sorted({key for r in everyone.values() for key in r["sum"] if key.startswith("fluid") and key not in ("fluidTicks", "fluidEdge", "fluidOver")})
+    if fluid_keys:
+        out.append("- " + ", ".join(f"{key} {total(key, 'sum', everyone):,}" for key in fluid_keys)
+                   + f"; waiting their turn now {total('fluidWaitingNow', 'now', everyone):,} (most {max((r['most'].get('fluidWaitingNow') or 0) for r in everyone.values()):,}); "
+                   f"linked servers that store fluids the other way now {total('fluidPeersOtherNow', 'now', everyone):,}; fluid ticks run {total('fluidTicks', 'sum', everyone):,}")
+        stored = total("fluidSources", "sum", everyone) + total("fluidConsequences", "sum", everyone)
+        flows = total("fluidFlows", "sum", everyone)
+        out.append(f"- Rows this stored for fluids: {stored:,} (sources and what flows made); flowing blocks left out: {flows:,}"
+                   + (f", {flows / stored:.1f} for each row stored" if stored else "") + f". Edits sent to CK in all (`voxOut`): {total('voxOut', 'sum', everyone):,}.")
+    else:
+        out.append("- No `feat9` group in the window: a jar without sources-only fluid storage, or the meter off.")
+
+    out.append("\n### Block cache and stored edits\n")
+    on_most = sorted(((r["most"].get("cacheOnMaxUs", 0), sid) for sid, r in game.items()), reverse=True)
+    out.append(f"- cache hand-over on the server thread: longest in a meter line {on_most[0][0] / 1000:.2f} ms ({on_most[0][1]}); "
+               f"`Block cache: handing ...` lines (1 ms or more): {sum(r['handovers'] for r in everyone.values())} on {sum(1 for r in everyone.values() if r['handovers'])} server(s), "
+               f"longest {max(r['handoverLongest'] for r in everyone.values()):.1f} ms, {sum(r['handoversCollected'] for r in everyone.values())} with a collection in them")
+    out.append(f"- stored-edit reads {total('editReads'):,} (whole {total('editWhole'):,}), rows read {total('editRows'):,}, news {total('editNews'):,}, put in {total('editSet'):,}, "
+               f"sent on to owners {total('editSent'):,}, taken {total('editTaken'):,}, reads failed {total('editFailed'):,}; "
+               f"longest tick's share of putting rows in {max((r['most'].get('editApplyMaxUs') or 0) for r in game.values()) / 1000:.2f} ms")
+    read_lines = {key: sum(r["readLines"].get(key, 0) for r in everyone.values()) for key in ("reads", "whole", "rows", "new", "putIn", "waiting", "sent", "forOthers", "forOthersRows")}
+    out.append(f"- the reads' own lines (a read that brought rows): {read_lines['reads']:,} ({read_lines['whole']:,} whole), {read_lines['rows']:,} rows, {read_lines['new']:,} new, "
+               f"{read_lines['putIn']:,} put in, {read_lines['sent']:,} sent to the servers that run them; **read for another server (`@<id>` in the area's name): "
+               f"{read_lines['forOthers']:,} reads, {read_lines['forOthersRows']:,} rows** on {sum(1 for r in everyone.values() if r['readLines'].get('forOthers'))} server(s)")
+    waiting = sorted(((r["now"].get("editWaitingNow") or 0, sid) for sid, r in everyone.items()), reverse=True)
+    out.append(f"- edits waiting for their chunks: at the window's end {sum(count for count, _ in waiting):,}"
+               + (" (" + ", ".join(f"{sid} {count}" for count, sid in waiting[:8] if count) + ")" if waiting[0][0] else "")
+               + f", most on one server in the window {max((r['most'].get('editWaitingNow') or 0) for r in everyone.values()):,}; late {total('editLate')}, missed {total('editMissed')}, "
+               f"un-echoed {total('editUnechoed')} (now {total('editUnechoedNow', 'now')})")
+
+    lines_of = {name: sum(r["editLines"][name] for r in everyone.values()) for _, name in EDIT_LINES}
+    out.append("- lines kept: " + ", ".join(f"{name} {count:,}" for name, count in lines_of.items()) + f"; five-minute lines that name a chunk `loaded here` (a defect): "
+               f"{sum(r['loadedHere'] for r in everyone.values())}; long ticks the reads had a part in (`edit-loader=`): {sum(r['longEdit'] for r in everyone.values())}")
+    trouble = []
+    for sid, r in everyone.items():
+        for key, limit, words in (("editApplyMaxUs", 25_000, "a tick's share of putting rows in over 25 ms"), ("cacheOnMaxUs", 1_000, "a cache hand-over of 1 ms or more"),
+                                  ("cacheQueueMaxUs", 1_000, "the cache's append of 1 ms or more"), ("editLateMsNow", 30_000, "an edit 30 s or more behind its read")):
+            if (r["most"].get(key) or 0) >= limit:
+                trouble.append(f"{sid}: {words} ({(r['most'][key]) / 1000:.1f} ms)")
+        for key, words in (("editMissed", "edits only a whole read brought"), ("fluidOrderRanOut", "orders that ran out"), ("fluidAreasRanOut", "areas whose order ran out")):
+            if r["sum"].get(key):
+                trouble.append(f"{sid}: {words} {r['sum'][key]}")
+        for key, words in (("editPeersOldNow", "linked servers on an older jar"), ("fluidPeersOtherNow", "linked servers that store fluids the other way")):
+            if r["now"].get(key):
+                trouble.append(f"{sid}: {words} {r['now'][key]}")
+    out.append(f"- what the stored-edits agent's watch file calls trouble: {len(trouble)}" + ("".join(f"\n  - {line}" for line in trouble[:40]) + (f"\n  - ... and {len(trouble) - 40} more" if len(trouble) > 40 else "")))
+
+    out.append("\n### Players a handoff lost, tokens, lookups\n")
+    kicked = sum(len(r["keptOut"]["kicked"]) for r in everyone.values())
+    standing = [(sid, name, count) for sid, r in everyone.items() for name, count in r["keptOut"]["standing"].items()]
+    timed = [(sid, name, count) for sid, r in everyone.items() for name, count in r["keptOut"]["timedOut"].items()]
+    out.append(f"- `lost <player> to another server` (a player told to join again): {kicked}")
+    out.append(f"- players whose record could not be saved for want of a session more than twice on one server (left standing on a closed connection): {len(standing)}"
+               + (": " + ", ".join(f"{name} on {sid} ({count} lines)" for sid, name, count in standing[:12]) if standing else ""))
+    out.append(f"- names with three or more logins that timed out on one server: {len(timed)}" + (": " + ", ".join(f"{name} on {sid} ({count})" for sid, name, count in timed[:12]) if timed else ""))
+    out.append(f"- `app token expired`: {sum(r['tokenExpired'] for r in everyone.values())}; `Could not resolve hostname`: {sum(r['lookupsFailed'] for r in everyone.values())} "
+               f"on {sum(1 for r in everyone.values() if r['lookupsFailed'])} server(s); token refreshes {total('fleet.tokenRefreshes', 'since', everyone):,}, "
+               f"failed {total('fleet.tokenRefreshFailed', 'since', everyone):,}; sign-ins sent {total('signin.sent', 'since', everyone):,}")
+
+    out.append("\n### Fleet sessions and sign-ins (what the window added, the default server too)\n")
+    out.append("- " + ", ".join(f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in (
+        "fleet.up", "fleet.here", "fleet.carried", "fleet.uncarried", "fleet.idle", "fleet.carries", "fleet.carryOk", "fleet.carryFailed", "fleet.recarried", "fleet.released",
+        "fleet.releasedLate", "fleet.left", "fleet.refreshes", "fleet.refreshFailed", "fleet.reopened", "fleet.hubReconnects", "fleet.sendRefused", "fleet.noRoom", "fleet.tableFull",
+        "fleet.lostReports", "fleet.withdrawn", "fleet.gqlBusy")))
+    out.append("- a player's calls and tokens (the jar of 2026-12-02; all should read 0 while CK's addresses stand): " + ", ".join(
+        f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in (
+            "fleet.tokenRefreshes", "fleet.tokenRefreshFailed", "fleet.tokenRefreshUnreachable", "fleet.tokenRefreshRefused", "fleet.tokenExpired", "fleet.apiUnreachable",
+            "fleet.rediscovered", "fleet.fellBack", "fleet.wentBack", "fleet.leftAhead", "fleet.strays", "fleet.displaced", "fleet.releasedOther", "fleet.notPresent",
+            "fleet.reassertLost", "fleet.gqlArrival", "fleet.gqlJoin", "fleet.gqlSteady", "fleet.hubCalls", "fleet.apiCalls", "fleet.reasserts")))
+    out.append("- sign-ins: " + ", ".join(f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in ("signin.sent", "signin.ok", "signin.told", "signin.retried", "signin.gaveUp",
+                                                                                                             "signin.openFailed", "signin.waitedMs")))
+
+    out.append("\n### Seam\n")
+    steps = sorted((r["stepPct"], sid) for sid, r in game.items() if r["stepPct"] is not None)
+    out.append((f"- servers with timed ticks over a line: {len(steps)}; ticks in step: median {pct([s for s, _ in steps], 0.5):.1f}%, under half on {sum(1 for s, _ in steps if s < 50)}; least "
+                + ", ".join(f"{sid} {share:.1f}%" for share, sid in steps[:6])) if steps else "- no timed tick")
+    out.append(f"- let-gos {total('seamLetGos'):,}, take-backs {total('seamTakeBacks'):,}, tick numbers skipped {total('seamSkipped'):,}, schedule moved {total('seamMovedUs') / 1000:,.0f} ms, "
+               f"refused {total('seamRefused'):,}, longest single wait {max((r['most'].get('seamWaitMaxUs') or 0) for r in game.values()) / 1000:.1f} ms, piston moves {total('pistonMoves'):,}")
+    waited = sum(r["longWaited"] for r in everyone.values())
+    collected = sum(r["longCollected"] for r in everyone.values())
+    capped = sorted(sid for sid, r in everyone.items() if r["longTicksUnwritten"])
+    out.append(f"- long ticks that waited 50 ms or more for a neighbour: {waited}; with a collection in them: {collected} (half the tick or more: "
+               f"{sum(r['longCollectedMost'] for r in everyone.values())}); servers with more than 20 in a minute: {', '.join(capped) or 'none'}")
+    # A let-go with the neighbour's own long tick within a second before it is the neighbour's slowness; one without is the rule's or the link's.
+    with_tick = without = 0
+    for sid, r in everyone.items():
+        for at, peer, _ in r["seam"]["letGos"]:
+            there = (rows.get(peer) or {}).get("longAt") or []
+            if any(0 <= seconds(at) - tick <= 1 for tick in there):
+                with_tick += 1
+            else:
+                without += 1
+    out.append(f"- let-gos the logs tell (`went on without it after N ms`): {with_tick + without}; the neighbour had a tick of 100 ms or more within the second before: {with_tick}; "
+               f"it had none: {without}")
+    warmed = sorted(r["seam"]["warmedMs"] for r in everyone.values() if r["seam"]["warmedMs"] is not None)
+    out.append(f"- warmed up at start (a ghost and a copy made and taken away): {len(warmed)} of {len(everyone)} servers" + (f", {warmed[0]} to {warmed[-1]} ms" if warmed else "")
+               + f"; the warm-up failed on {sum(1 for r in everyone.values() if r['seam']['warmFailed'])}")
+    roomy = {sid: r["seam"]["headRoom"] for sid, r in everyone.items() if r["seam"]["headRoom"]}
+    if roomy:
+        cut = sorted(((room["cut"], sid) for sid, room in roomy.items() if room["cut"]), reverse=True)
+        out.append(f"- head room (`cutTicks`): {len(roomy)} server(s) write the line; a move was held back in the window on {len(cut)}"
+                   + (": " + ", ".join(f"{sid} {count} (last cut {roomy[sid]['lastCutMs']:g} ms, ahead {roomy[sid]['aheadMs']:g} ms"
+                                       + (f", in step {rows[sid]['stepPct']:.0f}%" if rows[sid]["stepPct"] is not None else "") + ")" for count, sid in cut[:16]) if cut else ""))
+    else:
+        out.append("- head room: no `head room: cutTicks=` line (a jar without it)")
+    out.append(f"- columns copies asked a neighbour for again (`askedAgain`, the last count of each neighbour added up): {sum(r['seam']['askedAgain'] for r in everyone.values()):,}; "
+               f"`differed from it; copying it again`: {sum(r['seam']['differed'] for r in everyone.values()):,}")
+    if rounds is not None:
+        counted = [one for one in rounds if one["rounds"]]
+        out.append(f"- rings' rounds (the mod's tools/seam-rounds.py): {len(rounds)} watched block(s), {len(counted)} with a round; "
+                   + (f"{sum(one['exact'] for one in counted):,} of {sum(one['rounds'] for one in counted):,} rounds the usual length "
+                      f"({100 * sum(one['exact'] for one in counted) / max(1, sum(one['rounds'] for one in counted)):.1f}%); every round exact on {sum(1 for one in counted if one['exact'] == one['rounds'])} "
+                      f"block(s); longest round {max(one['longest'] for one in counted)} ticks ({max(counted, key=lambda one: one['longest'])['watch']})" if counted else "none counted"))
+        still = [one["watch"] for one in rounds if not one["rounds"]]
+        if still:
+            out.append(f"- watched and no round in the window: {', '.join(still[:20])}{', ...' if len(still) > 20 else ''}")
+
+    out.append("\n### By place\n\n| place | servers | players a server | tick ms | busy ms | busy ms a player | lowest line | p95 median of medians, worst | ticks in step % (median, least) |\n"
+               "| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for place in ("centre", "edge", "corner", "end", "alone"):
+        part = [r for r in game.values() if r["place"] == place]
+        if not part:
+            continue
+        players = sum(r["players"] for r in part) / len(part)
+        busy = sum(r["busy"] for r in part) / len(part)
+        share = [r["stepPct"] for r in part if r["stepPct"] is not None]
+        out.append(f"| {place} | {len(part)} | {players:.1f} | {sum(r['tick'] for r in part) / len(part):.2f} | {busy:.2f} | {busy / max(1e-9, players):.3f} | {min(r['lowest'] for r in part)} | "
+                   f"{pct([r['p95Median'] for r in part], 0.5)}, {max(r['p95Worst'] for r in part)} | " + (f"{pct(share, 0.5):.1f}, {min(share):.1f} ({len(share)} with timed ticks)" if share else "no timed tick") + " |")
+    return out
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--logs", required=True, help="a folder of <server id>.log or .log.gz")
+    parser.add_argument("--from", dest="start", default="00:00:00")
+    parser.add_argument("--to", dest="end", default="99:99:99")
+    parser.add_argument("--seam-rounds", help="the mod's tools/seam-rounds.py: the rings' rounds are counted from the `Redstone watch` lines")
+    parser.add_argument("--fleet-watch", help="the fleet agent's fleet-watch.py: its own report for the window is added at the end")
+    parser.add_argument("--json", help="write the window's rows and the lines that missed here")
+    args = parser.parse_args(argv)
+    grid = mesh.load(args.run)
+    rows, under, over, stopped = read_window(grid, args.logs, args.start, args.end)
+    rounds = lines = None
+    if args.seam_rounds:
+        rounds, lines = rounds_report(args.seam_rounds, args.logs, grid, args.start, args.end)
+    print("\n".join(report(grid, rows, under, over, stopped, args.start, args.end, rounds)))
+    if lines:
+        print("\n### The rings' rounds, a watched block a line (tools/seam-rounds.py)\n\n```\n" + "\n".join(lines) + "\n```")
+    if args.fleet_watch:
+        with tempfile.TemporaryDirectory() as tmp:
+            # The fleet agent's script reads <id>.log: logs kept packed are unpacked for it.
+            for server in grid["servers"]:
+                text = read_log(args.logs, server["id"])
+                if text is not None:
+                    (Path(tmp) / f"{server['id']}.log").write_text(text)
+            result = subprocess.run([sys.executable, args.fleet_watch, tmp, args.start, args.end], capture_output=True, text=True, timeout=1800)
+        print("\n### Fleet sessions, by the fleet agent's own script\n\n" + (result.stdout.strip() or f"(it printed nothing; exit {result.returncode}: {result.stderr.strip()[-300:]})"))
+    if args.json:
+        Path(args.json).write_text(json.dumps({"from": args.start, "to": args.end, "rows": rows, "under": under, "over": over, "stopped": stopped, "rounds": rounds}, indent=1))
+    game = [r for r in rows.values() if r and r["place"] != "default"]
+    return 0 if game else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

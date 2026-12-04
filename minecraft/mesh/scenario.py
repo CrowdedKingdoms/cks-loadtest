@@ -182,10 +182,11 @@ def turn_words(line):
     return re.sub(r"\b(d?)([xz])=", lambda m: m.group(1) + TURNED[m.group(2)] + "=", line)
 
 
-def shift(line, dx, dz, unshifted, turned=False):
+def shift(line, dx, dz, unshifted, turned=False, dy=0):
     """A step with every x moved by dx blocks and every z by dz: a stage written for the line at x = 2000 played at
     another line (dx) and in another row of the mesh (dz). A step with an x that is not part of a known x y z or x z
-    is left as it is and listed.
+    is left as it is and listed. `dy` moves every y of an x y z too: a stage written for a floor at one height laid
+    at the height the ground has where it is laid.
 
     `turned` lays the stage across a line that runs east-west (between a server and the one south of it): after the
     move, x and z change places in every place the step names, and so do the directions its blocks face. That is
@@ -207,6 +208,8 @@ def shift(line, dx, dz, unshifted, turned=False):
             words[first] = moved(words[first], dx)
         if dz:
             words[last] = moved(words[last], dz)
+        if dy and last - first == 2:
+            words[first + 1] = moved(words[first + 1], dy)
         if turned:
             words[first], words[last] = words[last], words[first]
     if loose or (turned and NOT_TURNED.search(line)):

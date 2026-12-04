@@ -98,7 +98,8 @@ const CellLook& lookCell(const World& world, CellLook& slot, int cx, int cz, int
   return slot;
 }
 
-Haz stepHazard(const World& world, const CellLook& ahead, double x, double z, double nx, double nz, double feet, double restedAt, bool cover) {
+Haz stepHazard(const World& world, const CellLook& ahead, double x, double z, double nx, double nz, double feet, double restedAt, bool cover,
+               double maxRise) {
   if (ahead.n > 0) {
     // How far the walker's box is from a column: 0 when it is over it.
     auto gap = [&](double px, double pz, size_t i) {
@@ -133,6 +134,7 @@ Haz stepHazard(const World& world, const CellLook& ahead, double x, double z, do
   }
   if (cover) return Haz::None;
   if (restedAt != kNoStand && restedAt - feet > kMaxDrop + 1e-6) return Haz::Drop;
+  if (maxRise > 0.0 && restedAt != kNoStand && feet - restedAt > maxRise + 1e-6) return Haz::Rise;
   if (ahead.deep && overFluid(world, nx, nz, feet)) return Haz::Water;
   return Haz::None;
 }

@@ -544,7 +544,7 @@ static void testStatsFormat() {
   s.connectRetries = 51;
   s.stuckNow = 52;
   s.stuckTotal = 53;
-  s.hazAvoided = {0, 61, 62, 63, 64, 65, 66, 67, 68};
+  s.hazAvoided = {0, 61, 62, 63, 64, 65, 66, 67, 68, 70};
   s.hazRetreats = 69;
   std::string got = formatStats(s);
   std::string want = "ok total=400 connecting=3 login=2 config=1 play=390 placed=388 closed=4 transfers=17 rejoins=5 "
@@ -557,7 +557,7 @@ static void testStatsFormat() {
                      "act_skipped_no_item=41 act_skipped_no_target=42 act_items_picked=43 act_escapes=44 "
                      "connect_retries=51 stuck_now=52 stuck_total=53 "
                      "haz_avoided_lava=61 haz_avoided_fire=62 haz_avoided_magma=63 haz_avoided_cactus=64 haz_avoided_berry=65 "
-                     "haz_avoided_powder_snow=66 haz_avoided_drop=67 haz_avoided_water=68 haz_retreats=69";
+                     "haz_avoided_powder_snow=66 haz_avoided_drop=67 haz_avoided_water=68 haz_avoided_rise=70 haz_retreats=69";
   check(got == want, "formatStats: " + got);
   // A flat list of key=number, so a tool that sums the generators needs no change per key.
   std::string zeros = formatStats(FleetStats{});
@@ -574,7 +574,7 @@ static void testStatsFormat() {
     check(value == "0", "formatStats: a value that is not a number: " + value);
     fields++;
   }
-  check(fields == 13 + 15 + 4 + 3 + 9, "formatStats: " + std::to_string(fields) + " fields");
+  check(fields == 13 + 15 + 4 + 3 + 10, "formatStats: " + std::to_string(fields) + " fields");
   for (int role = 0; role < kRoles; role++) {
     check(std::string(roleName(static_cast<Role>(role))) == kRoleNames[role], "role names");
   }
