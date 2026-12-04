@@ -9,6 +9,8 @@ chunk 125) has such a pair in every row; the pair to use is the one whose chunks
     scenario.py --run <mesh run> --tests <mod>/tools/cluster-tests --scenario blocks --west s0204 --east s0205
     scenario.py ... --scenario handoff --west west --east east --client-script <mod>/tools/vanilla-client.sh
     scenario.py --pair pair.json --tests <mod>/tools/cluster-tests --scenario handoff --west test-mc-p5-4 --east test-mc-p5-5 --names Tester1=A,Tester2=B --no-home --client-script ...
+    scenario.py --run <mesh run> --tests <tests> --scenario crossing-two --west s0000 --east s0001 --crossing --names Tester1=A,Tester2=B --no-home --client-script ...
+    scenario.py --run <mesh run> --tests <tests> --scenario crossing-four --west s0000 --east s0001 --south s0101 --north s0100 --crossing --names Tester2=B --no-home
 
 What it does: clears what an earlier run left in the pair's step files (below), puts the test players the scenario
 names on the west server (see home), then appends each side's steps to that server's step file (the servers read it
@@ -27,6 +29,12 @@ A player the walker side expects online, and who has no client step of their own
 server accepts. A note client's 25599 or 25600 is left as written.
 The seam pair is on Tailscale, so --pair connects with Tailscale SSH to that ssh name, the same way a mesh --run does.
 A local mesh (mesh.py's, on this machine) is reached through its run folder.
+
+--crossing is a mesh --run, not --pair. It inserts the headless walker the same way and holds each
+`note await` until some side has logged that `note phase`. Two servers are west and east. With --south
+and --north as well, one walker loops west, east, south, north and back to west. On a 2x2 those cells
+are s0000, s0001, s0101 and s0100. s0100 is the southwest cell; its file is named north because the
+loop crosses it on the way back to the start.
 
 Between runs: a server remembers how many lines of its step file it has read and plays whatever comes after, and it
 reads the file from the top when it starts. So before a run each server of the pair is sent `abort` (it drops every
@@ -422,6 +430,124 @@ def insert_headless_walkers(steps, ports, lead):
         steps[side] = [seat_line(steps[side], name, side, False), f"client {name} {port}"] + steps[side]
 
 
+# A 2x2 from mesh.py plan, walked clockwise back to the start.
+# west s0000 (row 0 col 0), east s0001 (row 0 col 1), south s0101 (row 1 col 1), north s0100 (row 1 col 0).
+# north is the southwest cell: the walker crosses it on the way back north to the start.
+FOUR_SERVER_LOOP = (
+    ("west", "s0000"),
+    ("east", "s0001"),
+    ("south", "s0101"),
+    ("north", "s0100"),
+)
+
+
+def two_server_crossing_steps():
+    """A two-server mesh crossing. West watches, east walks. Not the --pair path.
+
+    The checks are the pair's: an avatar, then the line's mirror, ?ghosted, then the real
+    player after the cross. The walker has no note client; --crossing inserts one.
+    """
+    return {
+        "west": [
+            "waitlimit 90", "seenmark", "note client 25599", "?on Tester1",
+            "?sees Tester1 Tester2 avatar", "?!sees Tester1 Tester2 mirror",
+            "seenmark", "note phase line", "?sees 1", "?sees Tester1 Tester2 mirror",
+            "?!sees Tester1 Tester2 avatar", "?sameid Tester1 Tester2", "?ghosted Tester1 Tester2",
+            "seenmark", "note phase cross", "?on Tester2", "?arrived Tester2",
+            "?sees Tester1 Tester2 real", "?!sees Tester1 Tester2 mirror",
+            "?adopted Tester1 Tester2", "?!doubled 1", "?!putback Tester1 1", "?!snapped Tester1 1",
+            "console fill 2008 70 -30 2011 80 -30 minecraft:air",
+            "console setblock 2009 80 -30 minecraft:stone",
+            "?state 2010 64 -30 minecraft:stone",
+            "note done",
+        ],
+        "east": [
+            "waitlimit 90", "?on Tester2", "tp Tester2 2100 -30", "wait 20", "note await line",
+            "tp Tester2 2012 -30", "wait 20", "note await cross", "tp Tester2 1990 -30",
+            "?gone Tester2", "note done",
+        ],
+    }
+
+
+def four_server_loop_steps():
+    """One headless walker on the four cells of FOUR_SERVER_LOOP, then back to the start.
+
+    The walker is inserted on west, the same way as on a pair: relocate, then client, and no
+    note client (no window). Each next server waits until the one they are leaving has logged
+    its phase, then checks ?arrived and ?ghosted. `note cross <side>` is that arrival. West's
+    own `note cross west` is the return.
+    """
+    return {
+        "west": [
+            "waitlimit 90",
+            "?on Tester2",
+            "tp Tester2 1900 -30",
+            "wait 20",
+            "?ghosted Tester2 Tester2",
+            "seenmark",
+            "note phase leave-west",
+            "note await leave-west",
+            "tp Tester2 2100 -30",
+            "?gone Tester2",
+            "note await leave-north",
+            "?on Tester2",
+            "?arrived Tester2",
+            "?ghosted Tester2 Tester2",
+            "seenmark",
+            "note phase home",
+            "note cross west",
+            "note done",
+        ],
+        "east": [
+            "waitlimit 90",
+            "note await leave-west",
+            "?arrived Tester2",
+            "?ghosted Tester2 Tester2",
+            "seenmark",
+            "note phase leave-east",
+            "note cross east",
+            "note await leave-east",
+            "tp Tester2 2100 200",
+            "?gone Tester2",
+            "note done",
+        ],
+        "south": [
+            "waitlimit 90",
+            "note await leave-east",
+            "?arrived Tester2",
+            "?ghosted Tester2 Tester2",
+            "seenmark",
+            "note phase leave-south",
+            "note cross south",
+            "note await leave-south",
+            "tp Tester2 1900 200",
+            "?gone Tester2",
+            "note done",
+        ],
+        "north": [
+            "waitlimit 90",
+            "note await leave-south",
+            "?arrived Tester2",
+            "?ghosted Tester2 Tester2",
+            "seenmark",
+            "note phase leave-north",
+            "note cross north",
+            "note await leave-north",
+            "tp Tester2 1900 -30",
+            "?gone Tester2",
+            "note done",
+        ],
+    }
+
+
+def loop_crossings(steps, order=tuple(side for side, _server in FOUR_SERVER_LOOP)):
+    """Every `note cross <side>` in loop order. The start side is last, so its mark is the return."""
+    marks = []
+    for side in order[1:] + order[:1]:
+        marks += [line.split()[2] for line in steps.get(side, ()) if line.startswith("note cross ")]
+    return marks
+
+
 def follow(reach, server, offset, pattern, seconds):
     """The first line of the server's log past that offset that matches, or None after that long."""
     until = time.time() + seconds
@@ -616,6 +742,11 @@ def main(argv=None):
     p.add_argument("--scenario")
     p.add_argument("--west", help="the id of the server west of the line")
     p.add_argument("--east")
+    p.add_argument("--south", help="with --north and --crossing: the southeast cell of a 2x2 loop (s0101)")
+    p.add_argument("--north", help="with --south and --crossing: the southwest cell, crossed on the way back to the start (s0100)")
+    p.add_argument("--crossing", action="store_true",
+                   help="on a mesh --run, insert the headless walker and hold each note await until its note phase, as --pair does. "
+                        "West and east are the two-server crossing; with --south and --north the walker loops all four and returns")
     p.add_argument("--client-script", help="starts a game client: <script> <name> <port>, with CK_MC_HOST the server's address")
     p.add_argument("--out", help="a folder for the clients' logs and this run's record (default: <run>/scenarios/<scenario>)")
     p.add_argument("--timeout", type=int, default=1500)
@@ -643,6 +774,16 @@ def main(argv=None):
     for name in ("tests", "scenario", "west", "east"):
         if not getattr(args, name):
             p.error(f"--{name} is required")
+    if bool(args.north) != bool(args.south):
+        p.error("name both --north and --south for a four-server loop")
+    if args.north and not args.crossing:
+        p.error("a four-server loop needs --crossing")
+    if args.north and args.pair:
+        p.error("a four-server loop is a mesh --run --crossing; a --pair is west and east")
+    if args.crossing and args.pair:
+        p.error("--crossing is the mesh run; a --pair is already the one-pair scenario")
+    if args.north and len({args.west, args.east, args.north, args.south}) != 4:
+        p.error("a four-server loop names four different servers")
 
     global REMOTE_DIR, REMOTE_LOG, REMOTE_STEPS, PAIR
     if args.pair:
@@ -659,7 +800,13 @@ def main(argv=None):
         mesh = json.loads((run / "mesh.json").read_text())
     reach = Reach(run, mesh)
     by_id = {s["id"]: s for s in mesh["servers"]}
-    sides = {"west": by_id[args.west], "east": by_id[args.east]}
+    sides = {}
+    for label, server_id in (("west", args.west), ("east", args.east), ("south", args.south), ("north", args.north)):
+        if not server_id:
+            continue
+        if server_id not in by_id:
+            p.error(f"--{label} names {server_id}, which is not a server here")
+        sides[label] = by_id[server_id]
     if args.pair:
         for server in sides.values():
             server.setdefault("port", 25565)
@@ -671,7 +818,12 @@ def main(argv=None):
     out = Path(args.out) if args.out else run / "scenarios" / args.scenario
     out.mkdir(parents=True, exist_ok=True)
     token = time.strftime("r%H%M%S")
-    steps = {side: steps_of(tests / f"{args.scenario}.{side}", token) for side in sides}
+    steps = {}
+    for side in sides:
+        path = tests / f"{args.scenario}.{side}"
+        if not path.exists():
+            p.error(f"no {path}")
+        steps[side] = steps_of(path, token)
     # A scenario ends by sending its players to 0, 0: the west server's spawn where it was written, the default
     # server's chunks on a mesh. Here they go to the middle of the west server's chunks instead.
     # A pair json has id, ssh, host and port. Read chunk bounds only when this run walks players home.
@@ -707,7 +859,7 @@ def main(argv=None):
         # The headless walker is chosen from this rewritten text, not from the TesterN words.
         steps = apply_names(steps, args.names)
     nudged = []
-    if args.pair:
+    if args.pair or args.crossing:
         # The port written on a client or ?client step is left as written. 25599 and 25600
         # still choose the side for "note client". A real viewer is seated by relocate before
         # that client connects, so the login reads them on this side. The walker, who has no
@@ -737,7 +889,7 @@ def main(argv=None):
         if problem:
             print(json.dumps({"scenario": args.scenario, "result": "not run", "why": problem}))
             return 2
-    names = sorted(set(re.findall(r"\bTester[0-9]+\b", "\n".join(steps["west"] + steps["east"]))))
+    names = sorted(set(re.findall(r"\bTester[0-9]+\b", "\n".join(line for lines in steps.values() for line in lines))))
     if names and not args.no_home and not args.names:
         # A player whose last client is still closing is turned away once ("logged in from another location"), and is
         # then not there to be moved: the second time round they are.
@@ -758,9 +910,9 @@ def main(argv=None):
     # unsent until that client has logged in. Sending them together starts the 120s wait while the
     # game is still opening.
     note_users = []
-    if args.pair:
-        for side in ("west", "east"):
-            for line in steps[side]:
+    if args.pair or args.crossing:
+        for lines in steps.values():
+            for line in lines:
                 user = note_client_user(line, first_player)
                 if user and user not in note_users:
                     note_users.append(user)
@@ -791,16 +943,22 @@ def main(argv=None):
                         awaiting = named
                         break
                 if batch:
-                    ssh(server, f"cat >> {REMOTE_STEPS}", input="\n".join(batch) + "\n")
+                    text = "\n".join(batch) + "\n"
+                    # A pair's step file is on the host. A mesh --crossing writes the run folder.
+                    if args.pair:
+                        ssh(server, f"cat >> {REMOTE_STEPS}", input=text)
+                    else:
+                        reach.append(server, text)
                     sent_any = True
             if not sent_any:
                 break
 
-    if args.pair:
-        # A pair keeps one step file for every scenario. Blank it back to the line the server has
-        # already read, or the previous run's ?arrived is still in the file.
-        for server in sides.values():
-            isolate_pair_steps(reach, server)
+    if args.pair or args.crossing:
+        if args.pair:
+            # A pair keeps one step file for every scenario. Blank it back to the line the server has
+            # already read, or the previous run's ?arrived is still in the file.
+            for server in sides.values():
+                isolate_pair_steps(reach, server)
         offset = {side: reach.log_size(server) for side, server in sides.items()}
         flush_steps()
         waiting = set()
@@ -928,11 +1086,23 @@ def main(argv=None):
             except (RuntimeError, subprocess.TimeoutExpired, OSError):
                 pass
     failed = bool(misses) or (args.strict and bool(noted))
+    if args.north:
+        layout = "4-server-loop"
+    elif args.crossing:
+        layout = "2-server"
+    elif args.pair:
+        layout = "1-pair"
+    else:
+        layout = "mesh"
     record = {"scenario": args.scenario, "west": args.west, "east": args.east, "result": "fail" if failed else "pass", "seconds": seconds,
+              "layout": layout, "servers": {side: server["id"] for side, server in sides.items()},
               "steps": {side: len(lines) for side, lines in steps.items()}, "misses": misses[:20], "dropped": dropped, "shiftZ": args.shift_z,
               "unshifted": unshifted[:20], "nudgedX": nudged[:20], "strict": bool(args.strict), "stepsThatFailed": len(noted), "failedSteps": noted[:20],
               "isolated": not args.no_isolate, "heldFor": awaited, "phases": sorted(phases_open),
               "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))}
+    if args.north:
+        record["north"] = args.north
+        record["south"] = args.south
     (out / "result.json").write_text(json.dumps(record, indent=1) + "\n")
     print(json.dumps(record))
     return 1 if failed else 0
