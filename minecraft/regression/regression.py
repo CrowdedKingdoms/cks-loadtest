@@ -81,7 +81,8 @@ class Pair:
         self.lines.extend(parts)
 
     def _evidence(self):
-        interesting = [line for line in self.lines if "Server script" in line or "Headless client" in line or "unknown step" in line]
+        interesting = [line for line in self.lines if "Server script" in line or "Headless client" in line or "unknown step" in line
+                       or "System chat:" in line or "crossed into" in line]
         chosen = interesting[-15:] or self.lines[-15:]
         if not chosen:
             return ""
@@ -121,27 +122,6 @@ class Pair:
                     return text
             time.sleep(0.4)
         raise Failure(description + self._evidence())
-
-    def hotbar(self, name, index, timeout, settle=2.0):
-        """The last item the server reported in that hotbar slot, after the reports go quiet."""
-        needle = f"Headless client {name}: hotbar {index} "
-        deadline = time.time() + timeout
-        found = None
-        changed = None
-        while time.time() < deadline:
-            self.pull()
-            while self.mark < len(self.lines):
-                text = self.lines[self.mark]
-                self.mark += 1
-                if needle in text:
-                    found = text.split()[-1]
-                    changed = time.time()
-            if found is not None and changed is not None and time.time() - changed >= settle:
-                return found
-            time.sleep(0.4)
-        if found is not None:
-            return found
-        raise Failure(f"timed out waiting for hotbar {index}{self._evidence()}")
 
 
 def tests():
