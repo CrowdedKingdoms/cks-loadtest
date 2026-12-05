@@ -1,6 +1,8 @@
 # Seam regression
 
-One command runs named tests against a live pair. A test drives the server's headless client, which speaks the game protocol and follows a transfer. Adding a test is adding one module next to `regression.py` with a `run(session)` function. The command picks it up. There is no scenario file to extend.
+One command runs named tests against a live pair. A test drives the server's headless client, which speaks the game protocol and follows a transfer. Adding a test is adding one module next to `regression.py` with a `run(session)` function. The command picks it up.
+
+The driver is scenario.py's ssh and Reach.append. Steps are appended with `Reach.append`, and the server log is read with that same `ssh`. The command does not open a Tailscale session of its own, and it does not discover a script file.
 
 ```bash
 python minecraft/regression/regression.py
@@ -8,7 +10,7 @@ python minecraft/regression/regression.py hotbar --west <west-host> --east <east
 python minecraft/regression/regression.py all --west <west-host> --east <east-host> --player SeamWest1126
 ```
 
-`--west` and `--east` are Tailscale host names (or `SEAM_WEST` and `SEAM_EAST`). `--player` is an existing `Seam*` account (`SEAM_PLAYER`). The west server must already be running and already reading a script file. The command appends steps to that file. It does not restart the server. Both game servers listen on port 25565, and the client is not pointed at another port.
+`--west` and `--east` are Tailscale host names (or `SEAM_WEST` and `SEAM_EAST`). `--player` is an existing `Seam*` account (`SEAM_PLAYER`). The west server must already be running. `Reach.append` writes `/opt/mc-mesh/steps.txt` on that host, which is the step file a mesh scenario writes. The command does not restart the server. Both game servers listen on port 25565, and the client step this test appends passes that port. A mesh scenario's own client step still uses 25599.
 
 A failed step stops the run. Later tests in `all` are not started.
 

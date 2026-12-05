@@ -7,25 +7,142 @@
 
 No arguments lists the tests. `all` runs every test and stops at the first failure. Hosts come from the flags or from
 SEAM_WEST, SEAM_EAST and SEAM_PLAYER. A test is a module beside this file with a run(session) function.
+
+The driver is scenario.py's ssh and Reach.append. Steps are appended to the mesh step file. The log is read with
+that same ssh. This command does not open a Tailscale session of its own.
 """
 
 import argparse
 import importlib.util
 import os
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 
-from session import Failure, Session, redact
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "mesh"))
+from scenario import REMOTE_DIR, Reach, ssh
 
 ADDRESS = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-HERE = Path(__file__).resolve().parent
+
+
+class Failure(Exception):
+    """A step failed. The run stops."""
+
+
+def redact(text):
+    return ADDRESS.sub("[address]", text)
+
+
+class Pair:
+    """One live pair. Steps go to the west server through Reach.append; the log comes back through scenario.ssh.
+
+    The headless client follows a transfer packet itself, so the steps and the log stay on the west server. The east
+    host is the other half of the pair the command was given.
+    """
+
+    def __init__(self, west, east, player):
+        self.player = player
+        self.Failure = Failure
+        self.west = {"id": "west", "ssh": west}
+        self.east = {"id": "east", "ssh": east}
+        self.reach = Reach(HERE, {})
+        self.offset = self._log_size()
+        self.pending = ""
+        self.lines = []
+        self.mark = 0
+
+    def _ssh(self, command, timeout=60, binary=False):
+        try:
+            return ssh(self.west, command, timeout=timeout, binary=binary)
+        except RuntimeError as error:
+            raise Failure(redact(str(error))) from error
+        except subprocess.TimeoutExpired as error:
+            raise Failure("tailscale ssh to the west server timed out") from error
+
+    def _log_size(self):
+        return int(self._ssh(f"stat -c %s {REMOTE_DIR}/server.log").strip())
+
+    def pull(self):
+        chunk = self._ssh(f"tail -c +{self.offset + 1} {REMOTE_DIR}/server.log | head -c 2000000", binary=True)
+        if not chunk:
+            return
+        self.offset += len(chunk)
+        self.pending += chunk.decode(errors="replace")
+        parts = self.pending.split("\n")
+        self.pending = parts.pop()
+        self.lines.extend(parts)
+
+    def _evidence(self):
+        interesting = [line for line in self.lines if "Server script" in line or "Headless client" in line or "unknown step" in line]
+        chosen = interesting[-15:] or self.lines[-15:]
+        if not chosen:
+            return ""
+        return "\n" + "\n".join(redact(line) for line in chosen)
+
+    def step(self, line):
+        """Append one step. Raise if the server reports that step failed. Do not send another after that."""
+        try:
+            self.reach.append(self.west, line + "\n")
+        except RuntimeError as error:
+            raise Failure(redact(str(error))) from error
+        except subprocess.TimeoutExpired as error:
+            raise Failure("tailscale ssh to the west server timed out") from error
+        ack = self.wait(
+            lambda text: f"Server script: {line}" in text and not text.rstrip().endswith("failed"),
+            40,
+            f"the server did not run: {line}",
+        )
+        if " failed" in ack:
+            raise Failure(f"failed: {line}{self._evidence()}")
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            self.pull()
+            for text in self.lines[self.mark:]:
+                if f"Server script: {line}" in text and text.rstrip().endswith("failed"):
+                    raise Failure(f"failed: {line}{self._evidence()}")
+            time.sleep(0.2)
+
+    def wait(self, predicate, timeout, description):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.pull()
+            while self.mark < len(self.lines):
+                text = self.lines[self.mark]
+                self.mark += 1
+                if predicate(text):
+                    return text
+            time.sleep(0.4)
+        raise Failure(description + self._evidence())
+
+    def hotbar(self, name, index, timeout, settle=2.0):
+        """The last item the server reported in that hotbar slot, after the reports go quiet."""
+        needle = f"Headless client {name}: hotbar {index} "
+        deadline = time.time() + timeout
+        found = None
+        changed = None
+        while time.time() < deadline:
+            self.pull()
+            while self.mark < len(self.lines):
+                text = self.lines[self.mark]
+                self.mark += 1
+                if needle in text:
+                    found = text.split()[-1]
+                    changed = time.time()
+            if found is not None and changed is not None and time.time() - changed >= settle:
+                return found
+            time.sleep(0.4)
+        if found is not None:
+            return found
+        raise Failure(f"timed out waiting for hotbar {index}{self._evidence()}")
 
 
 def tests():
     found = {}
     for path in sorted(HERE.glob("*.py")):
-        if path.name in {"regression.py", "session.py"}:
+        if path.name == "regression.py":
             continue
         spec = importlib.util.spec_from_file_location(path.stem, path)
         module = importlib.util.module_from_spec(spec)
@@ -63,7 +180,7 @@ def main(argv=None):
         return 2
     print(f"pair west={args.west} east={args.east} player={args.player}", flush=True)
     try:
-        session = Session(args.west, args.east, args.player)
+        session = Pair(args.west, args.east, args.player)
     except Failure as error:
         print(f"fail: {redact(str(error))}", file=sys.stderr)
         return 1
@@ -79,5 +196,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(HERE))
     sys.exit(main())

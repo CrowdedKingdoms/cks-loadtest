@@ -5,12 +5,11 @@ survival swap a game sends. They walk onto the east server and the client follow
 stone. Brick, empty, or any other item is a failure, and the run stops there.
 
 The pair's margin is 8 blocks, so the walk ends at x = 2012, which is fully on the east. Both servers listen on 25565;
-the client dials that port and is not given another.
+the client dials that port and is not given another. The steps are appended through scenario.py's ssh and Reach.append.
+The client step names 25565. scenario.py's mesh scenarios still append their client step with 25599.
 """
 
 import sys
-
-from session import Failure
 
 BRICK = "minecraft:brick"
 STONE = "minecraft:stone"
@@ -67,7 +66,7 @@ def _cross(session, name):
     after = session.hotbar(name, SLOT, 30)
     print(f"hotbar slot {SLOT} after the cross: {after}", flush=True)
     if after != STONE:
-        raise Failure(f"hotbar slot {SLOT} after the cross is {after}")
+        raise session.Failure(f"hotbar slot {SLOT} after the cross is {after}")
 
 
 def _put(session, name, item, when):
@@ -82,4 +81,4 @@ def _put(session, name, item, when):
     reported = session.hotbar(name, SLOT, 30)
     print(f"hotbar slot {SLOT} {when}: {reported}", flush=True)
     if reported != item:
-        raise Failure(f"hotbar slot {SLOT} {when} is {reported}")
+        raise session.Failure(f"hotbar slot {SLOT} {when} is {reported}")
