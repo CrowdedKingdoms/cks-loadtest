@@ -8,8 +8,9 @@
 No arguments lists the tests. `all` runs every test and stops at the first failure. Hosts come from the flags or from
 SEAM_WEST, SEAM_EAST and SEAM_PLAYER. A test is a module beside this file with a run(session) function.
 
-The driver is scenario.py's ssh and Reach.append. Steps are appended to the mesh step file. The log is read with
-that same ssh. This command does not open a Tailscale session of its own.
+The driver is scenario.py's ssh and Reach. The hotbar command passes the pair's own log and script file into
+Reach. Mesh callers still use /opt/mc-mesh/server.log and /opt/mc-mesh/steps.txt. This command does not open a
+Tailscale session of its own.
 """
 
 import argparse
@@ -23,9 +24,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "mesh"))
-from scenario import REMOTE_DIR, Reach, ssh
+from scenario import Reach
 
 ADDRESS = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+# West of the live pair, unit mc-p4. The process cwd is /opt/mc/p4, it logs to logs/latest.log there, and
+# -Dcrowdedkingdoms.server.scriptFile names steps.txt beside that cwd.
+PAIR_LOG = "/opt/mc/p4/logs/latest.log"
+PAIR_STEPS = "/opt/mc/p4/steps.txt"
 
 
 class Failure(Exception):
@@ -37,10 +42,10 @@ def redact(text):
 
 
 class Pair:
-    """One live pair. Steps go to the west server through Reach.append; the log comes back through scenario.ssh.
+    """One live pair. Steps go to the west server through Reach.append; the log comes back through that same Reach.
 
     The headless client follows a transfer packet itself, so the steps and the log stay on the west server. The east
-    host is the other half of the pair the command was given.
+    host is the other half of the pair the command was given. Both files are the ones that west process already uses.
     """
 
     def __init__(self, west, east, player):
@@ -48,25 +53,25 @@ class Pair:
         self.Failure = Failure
         self.west = {"id": "west", "ssh": west}
         self.east = {"id": "east", "ssh": east}
-        self.reach = Reach(HERE, {})
+        self.reach = Reach(HERE, {}, log=PAIR_LOG, steps=PAIR_STEPS)
         self.offset = self._log_size()
         self.pending = ""
         self.lines = []
         self.mark = 0
 
-    def _ssh(self, command, timeout=60, binary=False):
+    def _reach(self, call):
         try:
-            return ssh(self.west, command, timeout=timeout, binary=binary)
+            return call()
         except RuntimeError as error:
             raise Failure(redact(str(error))) from error
         except subprocess.TimeoutExpired as error:
             raise Failure("tailscale ssh to the west server timed out") from error
 
     def _log_size(self):
-        return int(self._ssh(f"stat -c %s {REMOTE_DIR}/server.log").strip())
+        return self._reach(lambda: self.reach.log_size(self.west))
 
     def pull(self):
-        chunk = self._ssh(f"tail -c +{self.offset + 1} {REMOTE_DIR}/server.log | head -c 2000000", binary=True)
+        chunk = self._reach(lambda: self.reach.log_from(self.west, self.offset, 2_000_000))
         if not chunk:
             return
         self.offset += len(chunk)

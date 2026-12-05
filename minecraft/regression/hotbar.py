@@ -5,8 +5,9 @@ survival swap a game sends. They walk onto the east server and the client follow
 stone. Brick, empty, or any other item is a failure, and the run stops there.
 
 The pair's margin is 8 blocks, so the walk ends at x = 2012, which is fully on the east. Both servers listen on 25565;
-the client dials that port and is not given another. The steps are appended through scenario.py's ssh and Reach.append.
-The client step names 25565. scenario.py's mesh scenarios still append their client step with 25599.
+the client dials that port and is not given another. The steps are appended through scenario.py's Reach, which this
+command points at the pair's own script file. The client step names 25565. scenario.py's mesh scenarios still append
+their client step with 25599, and still read /opt/mc-mesh/server.log unless a caller passes another log.
 """
 
 import sys

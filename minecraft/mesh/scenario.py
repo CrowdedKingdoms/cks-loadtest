@@ -60,20 +60,33 @@ def ssh(server, command, timeout=60, input=None, binary=False):
 
 
 class Reach:
-    """A mesh's servers' logs and step files: files under the run folder for a local mesh, Tailscale SSH otherwise."""
+    """A mesh's servers' logs and step files: files under the run folder for a local mesh, Tailscale SSH otherwise.
 
-    def __init__(self, run, mesh):
+    `log` and `steps` are the remote files. Left unset, they are `/opt/mc-mesh/server.log` and
+    `/opt/mc-mesh/steps.txt`, read from `REMOTE_DIR` when the command runs. A caller that names them (the hotbar
+    regression, for the pair's own files) does not change that default for anyone else.
+    """
+
+    def __init__(self, run, mesh, log=None, steps=None):
         self.run = Path(run)
         self.local = bool(mesh.get("local"))
+        self.log = log
+        self.steps = steps
 
     def folder(self, server):
         return self.run / "local" / server["id"]
+
+    def _remote_log(self):
+        return self.log or f"{REMOTE_DIR}/server.log"
+
+    def _remote_steps(self):
+        return self.steps or f"{REMOTE_DIR}/steps.txt"
 
     def log_size(self, server):
         if self.local:
             path = self.folder(server) / "server.log"
             return path.stat().st_size if path.exists() else 0
-        return int(ssh(server, f"stat -c %s {REMOTE_DIR}/server.log").strip())
+        return int(ssh(server, f"stat -c %s {self._remote_log()}").strip())
 
     def log_from(self, server, offset, limit=4_000_000):
         """The log's bytes from that offset on, at most `limit` of them."""
@@ -84,7 +97,7 @@ class Reach:
             with open(path, "rb") as file:
                 file.seek(offset)
                 return file.read(limit)
-        return ssh(server, f"tail -c +{offset + 1} {REMOTE_DIR}/server.log | head -c {limit}", binary=True)
+        return ssh(server, f"tail -c +{offset + 1} {self._remote_log()} | head -c {limit}", binary=True)
 
     def first_match(self, server, offset, pattern):
         """The first line of the log past that offset that matches (an extended regular expression), or ""."""
@@ -94,7 +107,7 @@ class Reach:
                 if regex.search(line):
                     return line
             return ""
-        text = ssh(server, f"tail -c +{offset + 1} {REMOTE_DIR}/server.log | grep -a -E '{pattern}' | head -3")
+        text = ssh(server, f"tail -c +{offset + 1} {self._remote_log()} | grep -a -E '{pattern}' | head -3")
         return text.strip().splitlines()[0] if text.strip() else ""
 
     def append(self, server, text):
@@ -102,12 +115,12 @@ class Reach:
             with open(self.folder(server) / "steps.txt", "a") as file:
                 file.write(text)
             return
-        ssh(server, f"cat >> {REMOTE_DIR}/steps.txt", input=text)
+        ssh(server, f"cat >> {self._remote_steps()}", input=text)
 
     def step_lines(self, server):
         if self.local:
             return (self.folder(server) / "steps.txt").read_bytes().count(b"\n")
-        return int(ssh(server, f"wc -l < {REMOTE_DIR}/steps.txt").strip())
+        return int(ssh(server, f"wc -l < {self._remote_steps()}").strip())
 
     def blank_steps(self, server, count):
         """Writes the step file again as `count` empty lines, if it still has `count` lines. Whether it did."""
@@ -119,8 +132,10 @@ class Reach:
             scratch.write_text("\n" * count)
             os.replace(scratch, path)
             return True
-        done = ssh(server, f"cd {REMOTE_DIR} && [ \"$(wc -l < steps.txt)\" = \"{count}\" ] && {{ yes '' | head -n {count} > steps.txt.blank; "
-                           f"mv steps.txt.blank steps.txt; echo blanked; }} || echo changed")
+        steps = self._remote_steps()
+        directory, name = steps.rsplit("/", 1)
+        done = ssh(server, f"cd {directory} && [ \"$(wc -l < {name})\" = \"{count}\" ] && {{ yes '' | head -n {count} > {name}.blank; "
+                           f"mv {name}.blank {name}; echo blanked; }} || echo changed")
         return "blanked" in done
 
 

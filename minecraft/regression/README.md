@@ -2,7 +2,7 @@
 
 One command runs named tests against a live pair. A test drives the server's headless client, which speaks the game protocol and follows a transfer. Adding a test is adding one module next to `regression.py` with a `run(session)` function. The command picks it up.
 
-The driver is scenario.py's ssh and Reach.append. Steps are appended with `Reach.append`, and the server log is read with that same `ssh`. The command does not open a Tailscale session of its own, and it does not discover a script file.
+The driver is scenario.py's ssh and Reach. The command passes the pair's own log (`/opt/mc/p4/logs/latest.log`) and script file (`/opt/mc/p4/steps.txt`) into Reach, and reads and appends through those helpers. Reach's default for every other caller stays `/opt/mc-mesh/server.log` and `/opt/mc-mesh/steps.txt`. The command does not open a Tailscale session of its own, and it does not discover a script file.
 
 ```bash
 python minecraft/regression/regression.py
@@ -10,7 +10,7 @@ python minecraft/regression/regression.py hotbar --west <west-host> --east <east
 python minecraft/regression/regression.py all --west <west-host> --east <east-host> --player SeamWest1126
 ```
 
-`--west` and `--east` are Tailscale host names (or `SEAM_WEST` and `SEAM_EAST`). `--player` is an existing `Seam*` account (`SEAM_PLAYER`). The west server must already be running. `Reach.append` writes `/opt/mc-mesh/steps.txt` on that host, which is the step file a mesh scenario writes. The command does not restart the server. Both game servers listen on port 25565, and the client step this test appends passes that port. A mesh scenario's own client step still uses 25599.
+`--west` and `--east` are Tailscale host names (or `SEAM_WEST` and `SEAM_EAST`). `--player` is an existing `Seam*` account (`SEAM_PLAYER`). The west server must already be running. `Reach.append` writes `/opt/mc/p4/steps.txt` on that host, the script file the west process is already reading. The command does not restart the server. Both game servers listen on port 25565, and the client step this test appends passes that port. A mesh scenario's own client step still uses 25599.
 
 A failed step stops the run. Later tests in `all` are not started.
 
