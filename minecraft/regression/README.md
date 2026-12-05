@@ -1,0 +1,28 @@
+# Seam regression
+
+One command runs named tests against a live pair. A test drives the server's headless client, which speaks the game protocol and follows a transfer. Adding a test is adding one module next to `regression.py` with a `run(session)` function. The command picks it up.
+
+The driver is scenario.py's ssh and Reach. The command passes the pair's own log (`/opt/mc/p4/logs/latest.log`) and script file (`/opt/mc/p4/steps.txt`) into Reach, and reads and appends through those helpers. Reach's default for every other caller stays `/opt/mc-mesh/server.log` and `/opt/mc-mesh/steps.txt`. The command does not open a Tailscale session of its own, and it does not discover a script file.
+
+```bash
+python minecraft/regression/regression.py
+python minecraft/regression/regression.py hotbar --west <west-host> --east <east-host> --player SeamWest1126
+python minecraft/regression/regression.py all --west <west-host> --east <east-host> --player SeamWest1126
+```
+
+`--west` and `--east` are Tailscale host names (or `SEAM_WEST` and `SEAM_EAST`). `--player` is an existing `Seam*` account (`SEAM_PLAYER`). The west server must already be running. `Reach.append` writes `/opt/mc/p4/steps.txt` on that host, the script file the west process is already reading. The command does not restart the server. Both game servers listen on port 25565, and the client step this test appends passes that port. A mesh scenario's own client step still uses 25599.
+
+A failed step stops the run. Later tests in `all` are not started.
+
+## hotbar
+
+The line is block x = 2000. The player stands near x = 1990, z = -30, with one distinct item in each of hotbar.0 through hotbar.8. hotbar.3 is then replaced with a different item. `fly` moves them to x = 2012. The west log shows the handoff (`handed on`, by the relay on this pair, or `transferred to` and `playing on` when a transfer packet is sent). The same nine indexes are then read on the east, where the player is.
+
+Each write is `console item replace entity <name> hotbar.N with <item> 1`. Each read is `console data get entity <name> Inventory[{Slot:Nb}]`, which the server logs as `System chat:`. The run passes when hotbar.3 is still the replacement and the other eight are still the original items.
+
+```bash
+python minecraft/regression/regression.py hotbar --until A --west <west-host> --east <east-host> --player SeamWest1126
+python minecraft/regression/regression.py hotbar --until B --west <west-host> --east <east-host> --player SeamWest1126
+```
+
+`--until A` stops after the nine items are in place. `--until B` stops after the one replacement, before the cross. The default is the full cross.
