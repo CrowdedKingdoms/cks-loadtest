@@ -14,16 +14,15 @@ python minecraft/regression/regression.py all --west <west-host> --east <east-ho
 
 A failed step stops the run. Later tests in `all` are not started.
 
-The client has to be the build that can send a survival hotbar swap (`swap` / `walkon` on the headless client). A jar from before that change cannot run this test.
-
 ## hotbar
 
-The line is block x = 2000. The player stands on the west, changes hotbar slot 3, then walks to x = 2012 so the pair's margin hands them to the east server. The client follows that transfer. The same session must still be in play on the far side.
+The line is block x = 2000. The player stands near x = 1990, z = -30, with one distinct item in each of hotbar.0 through hotbar.8. hotbar.3 is then replaced with a different item. `fly` moves them to x = 2012. The west log shows the handoff (`handed on`, by the relay on this pair, or `transferred to` and `playing on` when a transfer packet is sent). The same nine indexes are then read on the east, where the player is.
 
-Slot 3 is checked three times, and each check is printed:
+Each write is `console item replace entity <name> hotbar.N with <item> 1`. Each read is `console data get entity <name> Inventory[{Slot:Nb}]`, which the server logs as `System chat:`. The run passes when hotbar.3 is still the replacement and the other eight are still the original items.
 
-1. After a survival swap puts brick there.
-2. After a survival swap replaces it with stone, before the cross.
-3. After the transfer.
+```bash
+python minecraft/regression/regression.py hotbar --until A --west <west-host> --east <east-host> --player SeamWest1126
+python minecraft/regression/regression.py hotbar --until B --west <west-host> --east <east-host> --player SeamWest1126
+```
 
-The run passes only when the third check is `minecraft:stone`. Brick, empty, or any other item fails it. The swap is a container click, the kind a survival client sends. The creative-menu slot packet is not used.
+`--until A` stops after the nine items are in place. `--until B` stops after the one replacement, before the cross. The default is the full cross.

@@ -3,6 +3,7 @@
 
     python minecraft/regression/regression.py
     python minecraft/regression/regression.py hotbar --west <tailscale-host> --east <tailscale-host> --player SeamWest1126
+    python minecraft/regression/regression.py hotbar --until A --west ... --east ... --player ...
     python minecraft/regression/regression.py all --west ... --east ... --player ...
 
 No arguments lists the tests. `all` runs every test and stops at the first failure. Hosts come from the flags or from
@@ -143,6 +144,8 @@ def main(argv=None):
     parser.add_argument("--west", default=os.environ.get("SEAM_WEST", ""))
     parser.add_argument("--east", default=os.environ.get("SEAM_EAST", ""))
     parser.add_argument("--player", default=os.environ.get("SEAM_PLAYER", ""))
+    parser.add_argument("--until", default="C", type=str.upper, choices=["A", "B", "C"],
+                        help="hotbar only: A fills every index, B replaces hotbar.3, C crosses. Default C.")
     args = parser.parse_args(argv)
     suite = tests()
     if not args.test:
@@ -166,6 +169,7 @@ def main(argv=None):
     print(f"pair west={args.west} east={args.east} player={args.player}", flush=True)
     try:
         session = Pair(args.west, args.east, args.player)
+        session.until = args.until
     except Failure as error:
         print(f"fail: {redact(str(error))}", file=sys.stderr)
         return 1
