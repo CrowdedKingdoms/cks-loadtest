@@ -554,7 +554,10 @@ kinds have lines of their own in the summary:
   placed on a realtime server again), `refreshes`, `carryMsP50` and `carryMsP99`, `tableFull`, `notPresent`,
   `recarried`, `tokenRefreshes`, `hubCalls`, `apiCalls` (this server's calls to CK's API for sessions and sign-ins:
   a crossing adds none) and `gqlCalls` (what its features asked as players). The line gives each count added up
-  over the servers, and each percentile as the median over servers and the worst server.
+  over the servers, and each percentile as the median over servers and the worst server. From the mod's jar of
+  2026-12-06 the group ends with `sendsDeferred`, `sendsFailed` and `messagesDropped`, what the session's socket
+  did not take: `watch` adds them up as it does any count, and the hold's report (`holdlog.py`) gives them a line
+  of their own with the servers that failed a send. `sendsFailed` and `messagesDropped` should read 0.
 - **`feat[...]`, `feat2[...]`, `feat3[...]`, what the game's features did across lines, in that one ten-second
   line:** block changes and the block mirror's edits and bytes, the redstone seam's waits, fluids, pistons, mobs,
   items and falling blocks over a line, hub mailbox calls, and what the server holds. The key says what it is: one

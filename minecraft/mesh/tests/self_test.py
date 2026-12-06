@@ -854,6 +854,21 @@ def test_holdlog():
         check("fluidConsequences 2, fluidFlows 226" in text and "fluidSources 8" in text and "Rows this stored for fluids: 10 (sources and what flows made); flowing blocks left out: 226, 22.6 for each row stored" in text,
               f"fluids stored as sources: {text[text.find('### Fluids'):][:400]}")
         check("`app token expired`: 1" in text, "tokens that ran out")
+        check("what the sessions' sockets did not take: no `sendsDeferred` in the window's `fleet[...]`" in text, "a jar without the socket's counts says so")
+        sends = lambda d, f, m: {**FLEET, "sendsDeferred": d, "sendsFailed": f, "messagesDropped": m}  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp2:
+            logs2 = {"s0000": "\n".join([meter(at="12:00:00", fleet=sends(10, 0, 0)), meter(at="12:00:10", fleet=sends(52, 1, 3))]),
+                     "s0001": "\n".join([meter(at="12:00:00", fleet=sends(0, 0, 0)), meter(at="12:00:10", fleet=sends(5, 0, 0))]),
+                     "out": "\n".join([meter(players=0, at="12:00:00", fleet=sends(0, 0, 0)), meter(players=0, at="12:00:10", fleet=sends(0, 0, 0))])}
+            _, grid2 = local_mesh(tmp2, logs=logs2)
+            folder2 = Path(tmp2) / "logs"
+            folder2.mkdir()
+            for sid, body in logs2.items():
+                (folder2 / f"{sid}.log").write_text(body + "\n")
+            rows2, under2, over2, stopped2 = holdlog.read_window(grid2, folder2, "12:00:00", "12:00:59")
+            text2 = "\n".join(holdlog.report(grid2, rows2, under2, over2, stopped2, "12:00:00", "12:00:59"))
+            check("sendsDeferred 47, sendsFailed 1, messagesDropped 3; servers that failed a send: s0000; most deferred: s0000 42, s0001 5" in text2,
+                  f"the socket's counts: what the window added over the servers, and who failed a send: {text2[text2.find('what the sessions'):][:300]}")
         check("what the stored-edits agent's watch file calls trouble: 0" in text and "orders that ran out (should be none) 0" in text, "the stored edits' own lines counted, and nothing called trouble")
         seam = holdlog.seam_lines("\n".join([
             "[11:59:00] [Server thread/INFO]: Crowded Kingdoms server: warmed up for the first player from another server in 140 ms (a ghost and a copy made and taken away)",
