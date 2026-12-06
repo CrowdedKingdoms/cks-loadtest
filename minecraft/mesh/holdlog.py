@@ -476,6 +476,17 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
             "fleet.tokenRefreshes", "fleet.tokenRefreshFailed", "fleet.tokenRefreshUnreachable", "fleet.tokenRefreshRefused", "fleet.tokenExpired", "fleet.apiUnreachable",
             "fleet.rediscovered", "fleet.fellBack", "fleet.wentBack", "fleet.leftAhead", "fleet.strays", "fleet.displaced", "fleet.releasedOther", "fleet.notPresent",
             "fleet.reassertLost", "fleet.gqlArrival", "fleet.gqlJoin", "fleet.gqlSteady", "fleet.hubCalls", "fleet.apiCalls", "fleet.reasserts")))
+    # What each fleet session's socket did not take (the mod's jar of 2026-12-06, the last three keys of fleet[...]): a
+    # send deferred went late and was kept; a send that failed lost the messages in it, an edit among them.
+    socket_keys = ("fleet.sendsDeferred", "fleet.sendsFailed", "fleet.messagesDropped")
+    if any(key in r["since"] for r in everyone.values() for key in socket_keys):
+        moved = sorted(sid for sid, r in everyone.items() if any(r["since"].get(key) for key in socket_keys[1:]))
+        late = sorted(((r["since"].get(socket_keys[0]) or 0, sid) for sid, r in everyone.items() if r["since"].get(socket_keys[0])), reverse=True)
+        out.append("- what the sessions' sockets did not take (sendsFailed and messagesDropped should read 0; a send deferred went late and was kept): "
+                   + ", ".join(f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in socket_keys)
+                   + f"; servers that failed a send: {', '.join(moved) or 'none'}; most deferred: " + (", ".join(f"{sid} {count:,}" for count, sid in late[:6]) or "none"))
+    else:
+        out.append("- what the sessions' sockets did not take: no `sendsDeferred` in the window's `fleet[...]` (a jar from before 2026-12-06, or no fleet session)")
     out.append("- sign-ins: " + ", ".join(f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in ("signin.sent", "signin.ok", "signin.told", "signin.retried", "signin.gaveUp",
                                                                                                              "signin.openFailed", "signin.waitedMs")))
 
