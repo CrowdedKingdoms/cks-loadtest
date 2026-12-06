@@ -1774,6 +1774,12 @@ static void testToldAwayWords() {
   check(readToldAway(words).what == Told::Full, "component: and it is read as the words are");
   check(componentText(nullptr, 0).empty() && componentText(literal.data(), 2).empty() && componentText(compound.data(), compound.size() - 3).empty(),
         "component: a body cut short is no text");
+  // A text the game translates has no words of its own: its key is kept, so a bot's line still says why.
+  compound = {10};
+  named(8, "translate");
+  str("multiplayer.disconnect.not_whitelisted");
+  compound.push_back(0);
+  check(componentText(compound.data(), compound.size()) == "multiplayer.disconnect.not_whitelisted", "component: a translated text's key");
   std::vector<uint8_t> junk = {99, 1, 2, 3};
   check(componentText(junk.data(), junk.size()).empty(), "component: what is not a tag is no text");
 }
@@ -1838,10 +1844,11 @@ static void testToldAway() {
   Peer first;
   first.fd = acceptWithin(lst, kPatienceMs);
   if (first.fd < 0) fail("told: the bot did not connect");
+  // From before the words are sent: the bot's wait begins when it has read them, which is later.
+  auto away = now();
   turnAway(first, "The shared world has a line, and you have a place in it.\nAbout 20 players are ahead of you.\n"
                   "Join again in about 3 seconds, when your turn should come.\nThe line keeps your place until one minute after your turn.\n"
                   "If you join before your turn, you see this message again with the new wait.");
-  auto away = now();
   waitFor([&] { return journalCount("Line1 told to wait in the sign-in line (20 ahead): joins again in 3 s, told 1 time(s)") == 1; }, kPatienceMs,
           "told: the line's line in the journal");
   ::close(first.fd);
@@ -1849,13 +1856,16 @@ static void testToldAway() {
   check(stats.lineTold == 1 && stats.lineWaiting == 1 && stats.closed == 0 && stats.lineIn == 0, "told: waiting in the line is counted, and is no failure: " + formatStats(stats));
   check(c.connectRetries.load() == retries0, "told: a wait in the line uses up no connect retry");
   check(fleet.list("connecting") == "ok Line1", "told: a bot waiting in the line is connecting");
-  check(noConnect(2000), "told: the bot joined again before the time it was told");
+  // Nothing comes for the first two of its three seconds, however long the lines above took to be seen.
+  int quiet = 2000 - static_cast<int>(secondsSince(away) * 1000.0);
+  check(quiet <= 0 || noConnect(quiet), "told: the bot joined again before the time it was told");
   // Told a second time, as a player who came a little early is: it waits again, and that is no failure either.
   Peer second;
   second.fd = acceptWithin(lst, kPatienceMs);
   double waited = secondsSince(away);
   if (second.fd < 0) fail("told: the bot did not come back");
-  check(waited >= 3.0, "told: came back after only " + std::to_string(waited) + " s of the 3 it was told");
+  // Sixty ticks and no fewer: three seconds, less what a tick that ran late and the next that made it up can take off.
+  check(waited >= 2.9, "told: came back after only " + std::to_string(waited) + " s of the 3 it was told");
   check(waited <= 3.0 + 5.0 + 10.0, "told: came back after " + std::to_string(waited) + " s");
   turnAway(second, "The shared world has a line, and you have a place in it.\nOne player is ahead of you.\n"
                    "Join again in about 1 seconds, when your turn should come.");
@@ -1897,8 +1907,8 @@ static void testToldAway() {
   Peer again;
   again.fd = acceptWithin(lst, kPatienceMs);
   if (again.fd < 0) fail("told: Full2 did not connect");
-  turnAway(again, "The shared world is full right now. There is room when other players leave. Join again later.");
   auto toldAt = now();
+  turnAway(again, "The shared world is full right now. There is room when other players leave. Join again later.");
   waitFor([&] { return fleet.stats().fullWaiting == 1; }, kPatienceMs, "told: waiting to try a full world again");
   ::close(again.fd);
   stats = fleet.stats();
@@ -1906,7 +1916,7 @@ static void testToldAway() {
   Peer room;
   room.fd = acceptWithin(lst, kPatienceMs);
   if (room.fd < 0) fail("told: Full2 did not come back");
-  check(secondsSince(toldAt) >= 2.0, "told: Full2 came back sooner than full-retry says");
+  check(secondsSince(toldAt) >= 1.9, "told: Full2 came back sooner than full-retry says");
   JoinOptions in2;
   joinWorld(room, in2);
   waitFor([&] { return fleet.stats().play == 2; }, kPatienceMs, "told: in once there is room");

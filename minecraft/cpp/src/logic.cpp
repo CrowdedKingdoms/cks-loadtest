@@ -301,11 +301,12 @@ bool nbtStrings(const uint8_t* b, size_t len, size_t& at, int type, int depth, s
         if (!need(2)) return false;
         size_t name = u16();
         if (!need(name)) return false;
-        // Of a text component only what is shown counts: its text and what is appended to it.
+        // Of a text component only what says something counts: its text, the key of a text the game translates
+        // (`multiplayer.disconnect.not_whitelisted`), and what is appended to either. Not its colour or its style.
         std::string key(reinterpret_cast<const char*>(b + at), name);
         at += name;
         std::string skipped;
-        bool shown = key == "text" || key == "extra" || key.empty();
+        bool shown = key == "text" || key == "translate" || key == "extra";
         if (!nbtStrings(b, len, at, inner, depth + 1, shown ? out : skipped)) return false;
       }
     }
