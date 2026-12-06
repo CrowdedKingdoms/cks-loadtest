@@ -324,10 +324,11 @@ left to flow) and `--activity-points <role>=x,y,z;x,y,z` (as often as needed; or
 lever or button within six blocks of another role's point and of no `redstone` point is not the redstone role's either:
 no dust is laid beside it and it is not thrown, so a stage that only has guard points (a `clock`, a `pistonline` ring)
 keeps running under the redstone role while the lever stages take the dust. A load client that does not know them answers `err
-unknown`; `bots` prints that with the generator's name and exits 1. A bot a server turns away at its first login is
-closed for good (the load client does not try it again): a few seconds after the last wave (`--check-seconds`)
-`bots` names the ones of this call that are closed already, with the reason, so that they can be added again
-(`--first`, `--count`) rather than found missing later. On a local mesh `up` waits for each server's first meter
+unknown`; `bots` prints that with the generator's name and exits 1. A bot whose first connect is refused or
+closed is tried again up to ten times (`connect_retries`) and then closed for good: a few seconds after the last
+wave (`--check-seconds`) `bots` names the ones of this call that are closed already, with the reason, so that
+they can be added again (`--first`, `--count`) rather than found missing later. A bot told the shared world is
+full is named apart, as told and not as failed ("Bots the sign-in line holds, and a full world"). On a local mesh `up` waits for each server's first meter
 line before it returns, because the game says "Done" a moment before the mod takes logins. `botctl` sends any one line the same way
 (`botctl --run $RUN activity off`), and `botctl --sum stats` adds up every `key=number` it is answered with, the
 activities' `act_<role>_sent`, `_ok`, `_refused` and `act_skipped_no_item` among them (a key ending `_max` keeps the
@@ -407,6 +408,28 @@ switch is on that the payload did not ask for; the exit is then 1. It reads each
 start, on a local mesh from its folder and otherwise over Tailscale SSH, and changes nothing. `--json` adds what
 each server said.
 
+**Bots the sign-in line holds, and a full world.** A CrowdyCraft server signs a player in to CK while they log
+in. Since Application API v2.99.0 a sign-in CK cannot take yet stands in a line, and the server turns the joining
+player away with their place and when to join again; at the app's compute ceiling it tells them the shared world
+is full. The game's own client shows those words and does nothing more: the player joins again by hand. Until
+2026-12-06 the load client read neither. A bot told to wait joined again 2, 4, 8, 16 and 30 s later, six joins
+where a player makes two, each one more sign-in for a CK that had just said it was busy, and after ten it was
+closed and counted with the failed. On dev's retest of 2026-11-26 new players were told to wait from 38 joins a
+second, so a ramp to 3,000 can meet the line. Now (`minecraft/cpp/CK-MC-LOAD.md`, "Turned away with words"):
+
+- **Told to wait:** the bot stays away for the time the words name and joins again then, never sooner. It uses
+  up no retry and is not closed. It is given no ticket, as a player's client is given none: the place is CK's.
+- **Told the world is full:** the bot stops and is counted as told full, apart from the bots that failed. `bots
+  --full-retry SECONDS` has such bots join again that much later instead. Which of the two a mesh should run is
+  its owner's choice: with bots that stop, the players in play are the ceiling's own number and stay there; with
+  bots that come back, the run also measures how the world refills as players leave, and puts a join every so
+  many seconds for each waiting bot on a CK that is at its ceiling.
+- **What to read.** `look` and `watch --with-bots` have one line from the load clients: how many bots wait in
+  the line now, how many got in after waiting and how long that took on average and at the longest, how many
+  were told busy, how many were told full. `holdlog.py` has the servers' side of it under "Fleet sessions and
+  sign-ins": joins held at login, joins turned away with a place (and how many players were turned away more
+  than twice, which bots that wait as told are not), joins told the world is full.
+
 **A look.** `mesh.py look --run $RUN --versions-cmd <command>` prints in a dozen lines what a join or a hold needs
 looked at: how many play; how evenly they stand (least, middle, most, and every server more than half again over
 or under the average); what each role did since the last look, with a role that did nothing while others acted
@@ -425,8 +448,9 @@ the players when there were 80 or more, and what the mean tick was made of); the
 ticks counted and summed by cause, a server; fluids stored as sources (`feat9`); the block cache and stored
 edits (the reads, CK's mark, a server's own reads and any CK refused, the rows a read left alone after an edit
 with the most a server may remember, `feat11`, and edits sent again); players left standing on a closed
-connection, tokens that ran out, lookups that failed; fleet sessions and sign-ins, with CK's sign-in line, the
-hubs' calls (a hub that could not start, the compute ceiling), stacks a full region left on their server's
+connection, tokens that ran out, lookups that failed; fleet sessions and sign-ins, with CK's sign-in line (joins
+held at login, joins turned away with a place and how long they were told to wait, joins told the world is
+full), the hubs' calls (a hub that could not start, the compute ceiling), stacks a full region left on their server's
 ground and the order of the world's writes (`feat10`); the seam (let-gos with and without the neighbour's own
 long tick, the head room's cuts, the warm-up); the servers by place. A group or a key an older jar does not
 write is said as missing and the rest is read: a mesh may hold two jars during a roll. `--seam-rounds <the mod's tools/seam-rounds.py>` adds the rings' rounds, `--fleet-watch

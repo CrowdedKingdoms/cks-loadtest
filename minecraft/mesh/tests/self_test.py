@@ -135,7 +135,9 @@ class Bots:
 
     def __init__(self, old=False, play=100, drop_after=None, turn_away=()):
         self.lines, self.old, self.play, self.asked, self.drop_after = [], old, play, 0, drop_after
-        self.turn_away, self.closed = set(turn_away), ["Load1:stopped"]
+        self.turn_away, self.told_full, self.closed = set(turn_away), set(), ["Load1:stopped"]
+        # More keys for `stats`, as a load client of 2026-12-06 has them (the sign-in line, the world full).
+        self.extra = ""
         self.lock = threading.Lock()
         outer = self
 
@@ -165,13 +167,15 @@ class Bots:
                 play = self.play if self.drop_after is None or n <= self.drop_after else self.play - 5
                 return (f"ok total={self.play} connecting={self.play - play} login=0 config=0 play={play} placed={play} closed=0 transfers=0 rejoins={0 if play == self.play else 5} "
                         f"deaths=0 respawns=0 crossings={n * 50} tick_ms_max={3 + n % 2} act_blocks_sent={n * 12} act_blocks_ok={n * 10} act_blocks_refused={n * 2} "
-                        f"act_skipped_no_item={n}")
+                        f"act_skipped_no_item={n}{self.extra}")
             if self.old and line.split()[0].startswith("activity"):
                 return "err unknown"
             if line == "list closed":
                 return "ok " + ",".join(self.closed) if self.closed else "ok"
             if line.startswith("add ") and line.split()[1] in self.turn_away:
                 self.closed.append(line.split()[1] + ":connection closed")
+            if line.startswith("add ") and line.split()[1] in self.told_full:
+                self.closed.append(line.split()[1] + ":told the shared world is full")
             return "ok"
 
     def close(self):
@@ -820,6 +824,25 @@ def test_bots():
             with quiet() as (_, err):
                 mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "7", "--wave-seconds", "0", "--check-seconds", "0"])
             check("closed already" not in err.getvalue(), "an earlier closing of the same name is not counted again")
+            # A bot told the shared world is full stopped and is counted as told: said apart from the bots that failed.
+            bots.turn_away, bots.told_full = {"Load31"}, {"Load32", "Load33"}
+            bots.lines.clear()
+            with quiet() as (_, err):
+                mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "31", "--wave-seconds", "0", "--check-seconds", "0", "--full-retry", "0"])
+            check("2 of the 3 were told the shared world is full and stopped: Load32, Load33" in err.getvalue() and "counted as told" in err.getvalue()
+                  and "1 of the 3 are closed already and will not be tried again (connection closed: 1): Load31" in err.getvalue(),
+                  f"bots told the world is full are said apart from the ones a server turned away: {err.getvalue()}")
+            check("full-retry off" in bots.lines and bots.lines.index("full-retry off") < next(i for i, line in enumerate(bots.lines) if line.startswith("add ")),
+                  "--full-retry 0 tells the load clients a bot told full stops, before the first bot is added")
+            bots.turn_away, bots.told_full = set(), set()
+            bots.lines.clear()
+            with quiet():
+                mesh.main(["bots", "--run", str(run), "--count", "1", "--first", "40", "--wave-seconds", "0", "--check-seconds", "0", "--full-retry", "600"])
+            check("full-retry 600" in bots.lines, "--full-retry 600: such a bot joins again ten minutes later")
+            bots.lines.clear()
+            with quiet():
+                mesh.main(["bots", "--run", str(run), "--count", "1", "--first", "41", "--wave-seconds", "0", "--check-seconds", "0"])
+            check(not any(line.startswith("full-retry") for line in bots.lines), "without the flag nothing is said: the load client's own rule stands")
             bots.play, bots.asked = 100, 0
             with quiet() as (out, _):
                 mesh.main(["botctl", "--run", str(run), "--sum", "stats"])
@@ -927,6 +950,13 @@ def test_look():
     check(any(line.startswith("blocks: 400 sent") and "300 sent in the 3.0 min since the last look" in line and "NONE" not in line for line in lines), f"what a role did since the last look: {lines}")
     check(any(line.startswith("redstone:") and "NONE: no redstone bot acted while others did" in line for line in lines), "and one that did nothing while others acted")
     check(any("CHANGED since the first look (t0): came: api-3" in line for line in lines), f"an API instance that came is said: {lines}")
+    # Bots a server turned away with words (the load client of 2026-12-06): waiting in CK's sign-in line, in after it, told the world is full.
+    told = dict(bots, connect_retries=3, line_told=640, line_waiting=120, line_in=500, line_waited_s=21000, line_waited_s_max=95, busy_told=2, full_told=7, full_stopped=7, full_waiting=0)
+    lines = mesh.look_lines(dict(first, bots=told), {})
+    equal(lines[1], "CK's sign-in line: 120 waiting now, told to wait 640 time(s); 500 got in after waiting, 42 s on average and 95 s at the longest; told the world is busy 2 time(s); "
+                    "told the world is full 7 time(s) (7 stopped, 0 waiting to try again)", "a look says how many bots wait in the line, how long the wait was, and how many were told full")
+    check("got in after waiting;" in mesh.told_line(dict(told, line_in=0)), "nobody in yet: no average of nothing")
+    equal(mesh.told_line(bots), "", "a load client from before has no such counts, and the look has no such line")
     gone = dict(later, api={"api-1": "ReadyForClients", "api-2": "Offline"})
     check(any("CHANGED since the first look (t0): went: api-2" in line for line in mesh.look_lines(gone, {"first": first, "last": later})), "and one that went")
     same = dict(later, seconds=360.0, api=first["api"])
@@ -1006,7 +1036,8 @@ def test_holdlog():
                   f"the socket's counts: what the window added over the servers, and who failed a send: {text2[text2.find('what the sessions'):][:300]}")
         check("what the stored-edits agent's watch file calls trouble: 0" in text and "orders that ran out (should be none) 0" in text, "the stored edits' own lines counted, and nothing called trouble")
         check("CK's mark: no `editMarked` in the window's `feat8[...]`" in text and "rows a read left alone after an edit: no `feat11` group in the window" in text
-              and "a server's own reads (`blocks.editServerReads`): 0 of 3 servers say they read as themselves" in text and "hub calls" not in text and "`feat10`" not in text,
+              and "a server's own reads (`blocks.editServerReads`): 0 of 3 servers say they read as themselves" in text and "hub calls" not in text and "`feat10`" not in text
+              and "turned away with a place in the line: 0 join(s) of 0 player(s)**; turned away busy" in text and "joins told the shared world is full: 0 of 0 player(s)**" in text,
               f"a jar from before the two switches: the report says what it lacks and prints no line for a group it has not: {text[text.find('### Block cache'):][:900]}")
         # The jar of 2026-12-06: the mark, a server's own reads, the rows left alone after an edit (feat11) against
         # the most a server may remember, edits sent again, the sign-in line, the hubs and the order of writes.
@@ -1029,7 +1060,25 @@ def test_holdlog():
                 groups[3] = {"moves": 9, "dropShared": 7, "dropKept": 1, "dropRefused": 0}
                 return meter(at=at, feat=groups, extra=extra).replace("codes=-]", f"codes=- lined={lined} ticketed=0 early=0]")
 
-            logs3 = {"s0000": "\n".join([head, mark, reads, started, newer("12:00:00", calls=10), refused, newer("12:00:10", calls=25, full=2, lined=4)]),
+            # Joining players CK's sign-in could not take at once: held at login; turned away with a place in the line
+            # (Load7 three times: it came back sooner than told); turned away busy; told the world is full.
+            def away(at, name, ahead, wait):
+                return (f"[{at}] [crowdedkingdoms-cluster-login/WARN]: Crowded Kingdoms refused {name} at login: The service is busy. Please try again in a moment. "
+                        f"(PLATFORM_BUSY; {ahead} ahead in Crowded Kingdoms' sign-in line, about {wait} s)")
+
+            joins = ["[12:00:01] [crowdedkingdoms-cluster-login/WARN]: Crowded Kingdoms told Load5 to wait at login: The service is busy. Please try again in a moment. "
+                     "(PLATFORM_BUSY; 12 ahead in Crowded Kingdoms' sign-in line, about 4 s); sending their sign-in again in 3800 ms",
+                     away("12:00:02", "Load6", 600, 60), away("12:00:02", "Load7", 601, 60), away("12:00:04", "Load7", 580, 58), away("12:00:08", "Load7", 540, 54),
+                     "[12:00:03] [crowdedkingdoms-cluster-login/WARN]: Crowded Kingdoms refused Load8 at login: The service is busy. Please try again in a moment. (PLATFORM_BUSY)",
+                     "[12:00:05] [crowdedkingdoms-cluster-login/WARN]: Crowded Kingdoms refused Load9 at login: Not allowed. (FORBIDDEN)",
+                     "[12:00:06] [Server thread/INFO]: Load10 (0992312c-c078-3fb3-907d-03a0edcf65ef) lost connection: The shared world is full right now. There is room when other players leave. Join again later.",
+                     "[12:00:07] [Server thread/INFO]: Load10 (0992312c-c078-3fb3-907d-03a0edcf65ef) lost connection: The shared world is full right now. There is room when other players leave. Join again later.",
+                     away("11:59:00", "Load4", 9, 20)]
+            got = holdlog.turned_away("\n".join(joins), "12:00:00", "12:00:59")
+            equal((dict(got["held"]), dict(got["lined"]), sorted(got["waits"]), got["ahead"], dict(got["busy"]), dict(got["full"])),
+                  ({"Load5": 1}, {"Load6": 1, "Load7": 3}, [54, 58, 60, 60], 601, {"Load8": 1}, {"Load10": 2}),
+                  "a server's own lines of joins it could not take at once: held, turned away with a place, busy, full; another refusal and a line outside the window are neither")
+            logs3 = {"s0000": "\n".join([head, mark, reads, started, newer("12:00:00", calls=10), refused] + joins + [newer("12:00:10", calls=25, full=2, lined=4)]),
                      "s0001": "\n".join([meter(at="12:00:00", feat=late()), meter(at="12:00:10", feat=late())]),
                      "out": "\n".join([head, mark, reads, newer("12:00:00", kept=0, heard=0), newer("12:00:10", kept=0, heard=65536, lined=4)])}
             _, grid3 = local_mesh(tmp3, logs=logs3)
@@ -1047,7 +1096,25 @@ def test_holdlog():
                   "**rows behind the mark (`editBehindMark`, must read 0): 0**" in part, f"CK's mark: {part}")
             check("a server's own reads (`blocks.editServerReads`): 2 of 3 servers say they read as themselves; 1 read their own ground as they started (9 areas); "
                   "**CK refused a server's read in the window: 1 time(s) on 1 server(s)** (ORG_TOKEN_NOT_ALLOWED 1: s0000), taken again 0; the switch on with no fleet session on 0; "
-                  "reads made for another server (`editReadsFor`) 0, not made because it read its own (`editReadsNotMade`) 8." in part, f"a server's own reads: {part}")
+                  "reads made for another server (`editReadsFor`) 0, not made because it read its own (`editReadsNotMade`) 8. "
+                  "Counted from the servers' log lines: this jar's meter does not count the pages a server asked as itself" in part, f"a server's own reads, from log lines: {part}")
+            # The mod's PR 133: the meter counts a server's own reads. They are read from its keys where a server writes
+            # them, and the line says so; s0001 is still on the older jar.
+            keyed = lambda at, asked, refused_, fell, now_: newer(at).replace("feat11[", f"feat11[editAsServer={asked} editAsServerRefused={refused_} editAsServerFailed=1 editFellBack={fell} editAsServerNow={now_} ")  # noqa: E731
+            logs4 = {"s0000": "\n".join([head, mark, reads, started, keyed("12:00:00", 9, 0, 0, 1), keyed("12:00:10", 4, 1, 6, 0)]),
+                     "s0001": logs3["s0001"], "out": "\n".join([head, mark, reads, keyed("12:00:00", 2, 0, 0, 1), keyed("12:00:10", 2, 0, 0, 1)])}
+            with tempfile.TemporaryDirectory() as tmp4:
+                _, grid4 = local_mesh(tmp4, logs=logs4)
+                folder4 = Path(tmp4) / "logs"
+                folder4.mkdir()
+                for sid, body in logs4.items():
+                    (folder4 / f"{sid}.log").write_text(body + "\n")
+                rows4, under4, over4, stopped4 = holdlog.read_window(grid4, folder4, "12:00:00", "12:00:59")
+                text4 = "\n".join(holdlog.report(grid4, rows4, under4, over4, stopped4, "12:00:00", "12:00:59"))
+                check("**From the meter (`feat11`, on 2 of 3 servers): pages asked as itself 17, refused by CK 1, failed 4, reads that fell back to a player's token (`editFellBack`) 6; "
+                      "reading their own ground with no player at the window's end (`editAsServerNow`) 1 server(s)**; the servers without these keys are counted from their log lines above" in text4,
+                      f"a server's own reads, from the meter's keys where the jar has them: {text4[text4.find('- a server'):][:900]}")
+                check("s0000: CK refused its read as itself 1 time(s)" in text4, "and a refusal counted by the meter is trouble, with no log line of it")
             check("rows a read left alone after an edit (`feat11`, on 2 of 3 servers): after an own edit 4, after a heard one 8; heard edits noted 16; "
                   "**own edits remembered: most on one server 210 of 65,536 (0.3%, s0000), at the window's end 210 in all; heard edits remembered: most on one server 65,536 of "
                   "65,536 (100.0%, out), at the window's end 65,539 in all**" in part, f"feat11, with the most a server may remember beside what it remembers: {part}")
@@ -1055,6 +1122,11 @@ def test_holdlog():
             check("out: as many heard edits remembered as it may hold (65,536)" in part and "s0000: CK refused its read as itself 1 time(s)" in part
                   and "what the stored-edits agent's watch file calls trouble: 2" in part, f"a server that is full, and one CK refused, are trouble: {part}")
             check("lined 6, ticketed 0, early 0" in text3, "the sign-in line's counts, since the window began")
+            check("joins CK's sign-in line held: at login, their sign-in asked again, 1 of 1 player(s); **turned away with a place in the line: 4 join(s) of 2 player(s)**, "
+                  "told to wait 60 s at the median and 60 s at the longest, 601 ahead at the most; one player at the most 3 time(s) (Load7), 1 player(s) more than twice "
+                  "(a player who waits as told is turned away once or twice); turned away busy with no place 1 of 1 player(s)" in text3,
+                  f"the joins the sign-in line held, in the report: {text3[text3.find('- joins CK'):][:500]}")
+            check("**joins told the shared world is full: 2 of 1 player(s)**, one player at the most 2 time(s) (Load10)" in text3, "and the joins told the world is full")
             check("hub calls (startFailed: a hub that could not start; full: the app's compute ceiling, where a player is told the world is full; both should read 0): "
                   "calls 15, told 0, unanswered 0, startFailed 0, full 2; servers with a start that failed or the ceiling met: s0000" in text3, f"the hubs' calls: {text3[text3.find('- hub calls'):][:300]}")
             check("stacks players threw (`feat4`): shared 28, kept on their own server's ground because the region was full (`dropKept`) 4, refused 0" in text3, "thrown stacks, and those a full region left where they fell")
@@ -1138,6 +1210,14 @@ def test_watch():
             check("-- features, in the last 1 meter line(s) a server, sum(server with the most): mirBytes=3000(s0000:3000)" in text and "seamWaits=5(s0000:5)" in text,
                   f"the features line: the first reading counts a log's last line only\n{text}")
             check("-- bots: total=100" in text and "act_blocks_ok=" in text, "the bots line")
+            check("bots turned away with words" not in text, "a load client from before 2026-12-06 has no counts of bots turned away, and watch has no line for them")
+            bots.extra = " connect_retries=3 line_told=12 line_waiting=4 line_in=8 line_waited_s=400 line_waited_s_max=75 busy_told=0 full_told=2 full_stopped=2 full_waiting=0"
+            with quiet() as (told, _):
+                mesh.main(["watch", "--run", str(run), "--all", "--with-bots"])
+            check("-- bots turned away with words: CK's sign-in line: 4 waiting now, told to wait 12 time(s); 8 got in after waiting, 50 s on average and 75 s at the longest; "
+                  "told the world is busy 0 time(s); told the world is full 2 time(s) (2 stopped, 0 waiting to try again)" in told.getvalue(),
+                  f"watch --with-bots: the bots the sign-in line holds and the ones told the world is full: {told.getvalue()[-600:]}")
+            bots.extra = ""
             lines = [json.loads(line) for line in out_file.read_text().splitlines()]
             equal(len(lines), 2, "--out: one object a sample")
             one = lines[0]

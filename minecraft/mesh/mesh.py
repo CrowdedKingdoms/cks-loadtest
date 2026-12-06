@@ -1576,6 +1576,8 @@ def print_watch(one, args):
                                                                               ("started (`Done`)", ended["started"])) if count))
     if one["bots"] is not None:
         print("-- bots: " + " ".join(f"{k}={show(v)}" for k, v in one["bots"].items()))
+        if told_line(one["bots"]):
+            print("-- bots turned away with words: " + told_line(one["bots"]))
 
 
 def read_versions(command):
@@ -1782,6 +1784,9 @@ def look_lines(now, before):
     if bots and "error" not in bots:
         lines.append(f"players: {show(bots.get('play', 0), True)} in play of {show(bots.get('total', 0), True)} added, {show(bots.get('closed', 0))} closed, "
                      f"{show(bots.get('rejoins', 0))} rejoin(s), {show(bots.get('stuck_now', 0))} stuck now")
+        if told_line(bots):
+            # Bots a server turned away with words are waiting or were told, and are not among the failed.
+            lines.append(told_line(bots))
     counts = sorted(now["players"].items(), key=lambda item: item[1])
     if counts:
         values = [count for _, count in counts]
@@ -2813,6 +2818,23 @@ def points_of(args_points, files, guards=True):
     return points
 
 
+# The reason the load client gives for a bot that stopped because a server told it the shared world is full.
+TOLD_FULL = "told the shared world is full"
+
+
+def told_line(bots):
+    """What the load clients' `stats` say of bots a server turned away with words, on one line: CK's sign-in line
+    (waiting now, times told, how many got in after waiting and how long that took), the world busy, the world
+    full. "" for load clients from before 2026-12-06, which counted every such bot as a connect retry."""
+    if "line_told" not in bots:
+        return ""
+    got_in = bots.get("line_in", 0)
+    return (f"CK's sign-in line: {show(bots.get('line_waiting', 0))} waiting now, told to wait {show(bots['line_told'])} time(s); {show(got_in)} got in after waiting"
+            + (f", {show(round(bots.get('line_waited_s', 0) / got_in, 1))} s on average and {show(bots.get('line_waited_s_max', 0))} s at the longest" if got_in else "")
+            + f"; told the world is busy {show(bots.get('busy_told', 0))} time(s); told the world is full {show(bots.get('full_told', 0))} time(s) "
+            f"({show(bots.get('full_stopped', 0))} stopped, {show(bots.get('full_waiting', 0))} waiting to try again)")
+
+
 def closed_bots(run, mesh):
     """{name: [reasons]} of the bots every load client lists as closed (ended, not retried), `stopped` ones left out."""
     gens = generators(run, mesh)
@@ -2936,6 +2958,10 @@ def cmd_bots(args):
             # How many blocks up a walking bot goes in one step (0: any height, the walk as it was): with none the
             # ground lets a bot up everywhere and down only by short drops, and the bots end on the high ground.
             first_lines.append(f"rise {args.rise:g}" if args.rise else "rise off")
+        if args.full_retry is not None:
+            # A bot told the shared world is full stops and is counted as told (the load client's own rule, and what
+            # this sends as `off`); with a time it joins again that many seconds later, as a player who comes back.
+            first_lines.append(f"full-retry {args.full_retry}" if args.full_retry else "full-retry off")
         for line, reply in zip(first_lines, control(host, port, first_lines)):
             if not reply.startswith("ok"):
                 print(f"{gen['id']}: `{line}` was answered {reply}")
@@ -2987,6 +3013,14 @@ def cmd_bots(args):
     after = closed_bots(run, mesh)
     names = {f"{settings['botPrefix']}{i}" for i in range(first, last + 1)}
     gone = {name: reasons[len(before.get(name, [])):] for name, reasons in after.items() if name in names and len(reasons) > len(before.get(name, []))}
+    # A bot told the shared world is full has not failed: the app is at its compute ceiling (or the organization at its
+    # player limit), and the bot stopped rather than ask again. Said apart from the bots a server turned away.
+    full = sorted(name for name, why in gone.items() if why[-1] == TOLD_FULL)
+    if full:
+        gone = {name: why for name, why in gone.items() if name not in full}
+        print(f"bots: {len(full)} of the {args.count} were told the shared world is full and stopped: {', '.join(full[:8])}{', ...' if len(full) > 8 else ''}. "
+              "The app is at its compute ceiling: there is room when players leave. They are counted as told (`full_told`, `full_stopped`), not as failed; "
+              "--full-retry SECONDS has such bots join again later", file=sys.stderr)
     if gone:
         reasons = {}
         for name, why in gone.items():
@@ -3298,6 +3332,9 @@ def main(argv=None):
                    help="the load client's `hazards`: on, the walk that keeps off lava, fire, cactus, deep water and drops (its own default); off, "
                         "the walk of the rungs before 2026-11-30, for a step that is compared with one of them")
     p.add_argument("--start", action="store_true", help="start (or restart) the load client first")
+    p.add_argument("--full-retry", type=int,
+                   help="the load client's `full-retry`: a bot told the shared world is full joins again so many seconds later (30 to 3600); "
+                        "0, or without the flag, it stops and is counted as told full (the load client's own default)")
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--check-seconds", type=float, default=5.0, help="how long after the last wave to ask which of the bots are closed already")
     p.add_argument("--ground", action="store_true", help="the bots walk: no altitude and no clearance (a payload made with --ground)")

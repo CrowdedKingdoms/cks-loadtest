@@ -172,6 +172,158 @@ int rejoinDelayTicks(int attempt, double unit) {
   return static_cast<int>(std::lround(rejoinBaseSeconds(attempt) * 20.0 * (0.75 + 0.5 * u)));
 }
 
+int spanSeconds(const std::string& text) {
+  size_t at = 0;
+  long total = 0;
+  bool any = false;
+  for (;;) {
+    size_t start = at;
+    long n = 0;
+    while (at < text.size() && text[at] >= '0' && text[at] <= '9' && n < 100000000) n = n * 10 + (text[at++] - '0');
+    if (at == start || at >= text.size() || text[at] != ' ') break;
+    size_t unit = at + 1;
+    long each = 0;
+    size_t len = 0;
+    if (text.compare(unit, 4, "hour") == 0) each = 3600, len = 4;
+    else if (text.compare(unit, 6, "minute") == 0) each = 60, len = 6;
+    else if (text.compare(unit, 6, "second") == 0) each = 1, len = 6;
+    else break;
+    at = unit + len;
+    if (at < text.size() && text[at] == 's') at++;
+    total += n * each;
+    any = true;
+    if (at < text.size() && text[at] == ' ') at++;
+    else break;
+  }
+  if (!any) return -1;
+  return static_cast<int>(std::min<long>(total, 24L * 3600L));
+}
+
+ToldAway readToldAway(const std::string& text) {
+  ToldAway out;
+  if (text.find("The shared world has a line") != std::string::npos) {
+    out.what = Told::Line;
+    static const std::string kAgain = "Join again in about ";
+    size_t at = text.find(kAgain);
+    if (at != std::string::npos) {
+      int seconds = spanSeconds(text.substr(at + kAgain.size(), 64));
+      if (seconds > 0) out.waitSeconds = seconds;
+    } else if (text.find("Join again within 50 minutes") != std::string::npos) {
+      out.waitSeconds = kLineAwayMaxSeconds;
+    }
+    static const std::string kAbout = "About ";
+    static const std::string kAhead = " players are ahead of you";
+    size_t ahead = text.find(kAhead);
+    if (text.find("One player is ahead of you") != std::string::npos) {
+      out.ahead = 1;
+    } else if (ahead != std::string::npos) {
+      size_t from = text.rfind(kAbout, ahead);
+      if (from != std::string::npos) {
+        long n = 0;
+        for (size_t i = from + kAbout.size(); i < ahead; i++) {
+          if (text[i] >= '0' && text[i] <= '9' && n < 100000000) n = n * 10 + (text[i] - '0');
+          else if (text[i] != ',') {
+            n = 0;
+            break;
+          }
+        }
+        out.ahead = n;
+      }
+    }
+    return out;
+  }
+  if (text.find("The shared world is full") != std::string::npos) {
+    out.what = Told::Full;
+    return out;
+  }
+  if (text.find("The shared world is busy") != std::string::npos) out.what = Told::Busy;
+  return out;
+}
+
+int lineWaitTicks(int toldSeconds, double unit) {
+  double u = std::clamp(unit, 0.0, 1.0);
+  return std::max(1, toldSeconds) * 20 + static_cast<int>(u * kLineLateTicks);
+}
+
+namespace {
+
+// One NBT payload of `type` at `at`: every string in it is added to `out`. False when the bytes run out or the
+// type is not one.
+bool nbtStrings(const uint8_t* b, size_t len, size_t& at, int type, int depth, std::string& out) {
+  auto need = [&](size_t n) { return len - at >= n; };
+  auto u16 = [&]() { uint16_t v = static_cast<uint16_t>((b[at] << 8) | b[at + 1]); at += 2; return v; };
+  auto i32 = [&]() {
+    int32_t v = static_cast<int32_t>((static_cast<uint32_t>(b[at]) << 24) | (static_cast<uint32_t>(b[at + 1]) << 16) |
+                                     (static_cast<uint32_t>(b[at + 2]) << 8) | static_cast<uint32_t>(b[at + 3]));
+    at += 4;
+    return v;
+  };
+  if (depth > 16) return false;
+  switch (type) {
+    case 1: if (!need(1)) return false; at += 1; return true;
+    case 2: if (!need(2)) return false; at += 2; return true;
+    case 3: case 5: if (!need(4)) return false; at += 4; return true;
+    case 4: case 6: if (!need(8)) return false; at += 8; return true;
+    case 7: case 11: case 12: {
+      if (!need(4)) return false;
+      int32_t n = i32();
+      size_t each = type == 7 ? 1 : type == 11 ? 4 : 8;
+      if (n < 0 || !need(static_cast<size_t>(n) * each)) return false;
+      at += static_cast<size_t>(n) * each;
+      return true;
+    }
+    case 8: {
+      if (!need(2)) return false;
+      size_t n = u16();
+      if (!need(n)) return false;
+      if (n > 0) {
+        if (!out.empty()) out += ' ';
+        out.append(reinterpret_cast<const char*>(b + at), n);
+      }
+      at += n;
+      return true;
+    }
+    case 9: {
+      if (!need(5)) return false;
+      int inner = b[at++];
+      int32_t n = i32();
+      if (n < 0) return false;
+      for (int32_t i = 0; i < n; i++) {
+        if (!nbtStrings(b, len, at, inner, depth + 1, out)) return false;
+      }
+      return true;
+    }
+    case 10: {
+      for (;;) {
+        if (!need(1)) return false;
+        int inner = b[at++];
+        if (inner == 0) return true;
+        if (!need(2)) return false;
+        size_t name = u16();
+        if (!need(name)) return false;
+        // Of a text component only what says something counts: its text, the key of a text the game translates
+        // (`multiplayer.disconnect.not_whitelisted`), and what is appended to either. Not its colour or its style.
+        std::string key(reinterpret_cast<const char*>(b + at), name);
+        at += name;
+        std::string skipped;
+        bool shown = key == "text" || key == "translate" || key == "extra";
+        if (!nbtStrings(b, len, at, inner, depth + 1, shown ? out : skipped)) return false;
+      }
+    }
+    default: return false;
+  }
+}
+
+}  // namespace
+
+std::string componentText(const uint8_t* body, size_t len) {
+  if (body == nullptr || len < 1) return "";
+  size_t at = 1;
+  std::string out;
+  if (!nbtStrings(body, len, at, body[0], 0, out)) return "";
+  return out;
+}
+
 int gridCell(const Grid& grid, double x, double z) {
   if (!grid.enabled || !(grid.cell > 0.0) || grid.cols <= 0 || grid.rows <= 0) return -1;
   double col = std::floor((x - grid.originX) / grid.cell);
@@ -212,6 +364,15 @@ std::string formatStats(const FleetStats& s) {
   field("act_items_picked", s.actItemsPicked);
   field("act_escapes", s.actEscapes);
   field("connect_retries", s.connectRetries);
+  field("line_told", s.lineTold);
+  field("line_waiting", s.lineWaiting);
+  field("line_in", s.lineIn);
+  field("line_waited_s", s.lineWaitedSeconds);
+  field("line_waited_s_max", s.lineWaitedSecondsMax);
+  field("busy_told", s.busyTold);
+  field("full_told", s.fullTold);
+  field("full_stopped", s.fullStopped);
+  field("full_waiting", s.fullWaiting);
   field("stuck_now", s.stuckNow);
   field("stuck_total", s.stuckTotal);
   for (size_t kind = 1; kind < 10; kind++) field((std::string("haz_avoided_") + kHazardNames[kind]).c_str(), s.hazAvoided[kind]);
