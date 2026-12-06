@@ -542,6 +542,15 @@ static void testStatsFormat() {
   s.actItemsPicked = 43;
   s.actEscapes = 44;
   s.connectRetries = 51;
+  s.lineTold = 81;
+  s.lineWaiting = 82;
+  s.lineIn = 83;
+  s.lineWaitedSeconds = 84;
+  s.lineWaitedSecondsMax = 85;
+  s.busyTold = 86;
+  s.fullTold = 87;
+  s.fullStopped = 88;
+  s.fullWaiting = 89;
   s.stuckNow = 52;
   s.stuckTotal = 53;
   s.hazAvoided = {0, 61, 62, 63, 64, 65, 66, 67, 68, 70};
@@ -555,7 +564,8 @@ static void testStatsFormat() {
                      "act_mobs_sent=14 act_mobs_ok=24 act_mobs_refused=34 "
                      "act_items_sent=15 act_items_ok=25 act_items_refused=35 "
                      "act_skipped_no_item=41 act_skipped_no_target=42 act_items_picked=43 act_escapes=44 "
-                     "connect_retries=51 stuck_now=52 stuck_total=53 "
+                     "connect_retries=51 line_told=81 line_waiting=82 line_in=83 line_waited_s=84 line_waited_s_max=85 "
+                     "busy_told=86 full_told=87 full_stopped=88 full_waiting=89 stuck_now=52 stuck_total=53 "
                      "haz_avoided_lava=61 haz_avoided_fire=62 haz_avoided_magma=63 haz_avoided_cactus=64 haz_avoided_berry=65 "
                      "haz_avoided_powder_snow=66 haz_avoided_drop=67 haz_avoided_water=68 haz_avoided_rise=70 haz_retreats=69";
   check(got == want, "formatStats: " + got);
@@ -574,7 +584,7 @@ static void testStatsFormat() {
     check(value == "0", "formatStats: a value that is not a number: " + value);
     fields++;
   }
-  check(fields == 13 + 15 + 4 + 3 + 10, "formatStats: " + std::to_string(fields) + " fields");
+  check(fields == 13 + 15 + 4 + 3 + 9 + 10, "formatStats: " + std::to_string(fields) + " fields");
   for (int role = 0; role < kRoles; role++) {
     check(std::string(roleName(static_cast<Role>(role))) == kRoleNames[role], "role names");
   }
@@ -1679,6 +1689,246 @@ static void testFourHundred() {
 }
 
 // Bots that cannot connect end as closed, with a reason, and their memory is given back.
+// The words a CrowdyCraft server turns a joining player away with, to the letter (cks-minecraft-mod at its dev of
+// 2026-12-06: session/LineMessage, hubs/WorldFull, "The shared world is busy."), and what a bot reads in them.
+static void testToldAwayWords() {
+  check(spanSeconds("40 seconds, when") == 40 && spanSeconds("10 seconds.") == 10, "span: seconds");
+  check(spanSeconds("2 minutes, when") == 120 && spanSeconds("1 minute 30 seconds.") == 90, "span: minutes");
+  check(spanSeconds("1 hour 20 minutes. Join") == 4800 && spanSeconds("2 hours") == 7200, "span: hours");
+  check(spanSeconds("soon") == -1 && spanSeconds("") == -1 && spanSeconds("40") == -1 && spanSeconds("40 blocks") == -1, "span: what is none");
+  const std::string line = "The shared world has a line, and you have a place in it.\nAbout 420 players are ahead of you.\n"
+                           "Join again in about 40 seconds, when your turn should come.\n"
+                           "The line keeps your place until one minute after your turn.\n"
+                           "If you join before your turn, you see this message again with the new wait.";
+  ToldAway told = readToldAway(line);
+  check(told.what == Told::Line && told.waitSeconds == 40 && told.ahead == 420, "told: the line's message, a wait and how many are ahead");
+  // In the login state the text is JSON: a line break is two characters there.
+  std::string json = "{\"text\":\"The shared world has a line, and you have a place in it.\\nAbout 1,500 players are ahead of you.\\n"
+                     "Join again in about 2 minutes 30 seconds, when your turn should come.\"}";
+  told = readToldAway(json);
+  check(told.what == Told::Line && told.waitSeconds == 150 && told.ahead == 1500, "told: the same as JSON, a count with a comma");
+  told = readToldAway("The shared world has a line, and you have a place in it.\nOne player is ahead of you.\nJoin again in about 30 seconds.\n"
+                      "The line keeps your place until one minute after your turn.");
+  check(told.what == Told::Line && told.waitSeconds == 30 && told.ahead == 1, "told: one ahead, a wait CK did not estimate");
+  told = readToldAway("The shared world has a line, and you have a place in it.\nJoin again in about 10 seconds, when your turn should come.");
+  check(told.what == Told::Line && told.waitSeconds == 10 && told.ahead == 0, "told: nobody ahead");
+  told = readToldAway("The shared world has a line, and you have a place in it.\nAbout 99,000 players are ahead of you.\n"
+                      "The wait is about 1 hour 20 minutes. Join again within 50 minutes to keep your place.\n"
+                      "When you join again, you see this message with the new wait.");
+  check(told.what == Told::Line && told.waitSeconds == kLineAwayMaxSeconds && told.ahead == 99000 && kLineAwayMaxSeconds < 50 * 60,
+        "told: a wait longer than CK keeps a place: back inside the 50 minutes");
+  check(readToldAway("The shared world is full right now. There is room when other players leave. Join again later.").what == Told::Full, "told: the world is full");
+  check(readToldAway("The shared world is full for this server's operator.").what == Told::Full, "told: the operator's player limit");
+  told = readToldAway("The shared world is busy.");
+  check(told.what == Told::Busy && told.waitSeconds == 0, "told: busy, no place named");
+  for (const char* other : {"", "You are not white-listed on this server!", "Could not read your place in the shared world. Try again in a moment.",
+                            "Server closed", "Join again in about 40 seconds"}) {
+    check(readToldAway(other).what == Told::Other, std::string("told: not one of the three: ") + other);
+  }
+  // Never sooner than told, and at most five seconds later.
+  check(lineWaitTicks(40, 0.0) == 800 && lineWaitTicks(40, 0.999999) < 800 + kLineLateTicks + 1 && lineWaitTicks(40, 0.5) == 850, "told: the wait in ticks");
+  check(lineWaitTicks(0, 0.0) == 20, "told: a wait of nothing is still a second");
+
+  // A text component as the configuration and play states send it: a literal is one string tag.
+  auto nbtString = [](const std::string& s) {
+    std::vector<uint8_t> b;
+    b.push_back(8);
+    b.push_back(static_cast<uint8_t>(s.size() >> 8));
+    b.push_back(static_cast<uint8_t>(s.size() & 0xff));
+    b.insert(b.end(), s.begin(), s.end());
+    return b;
+  };
+  std::vector<uint8_t> literal = nbtString(line);
+  check(componentText(literal.data(), literal.size()) == line, "component: a literal's words");
+  // A compound: {text: "The shared world", color: "red", extra: [{text: "is full right now."}, {text: "Join again later.", bold: 1b}]}.
+  std::vector<uint8_t> compound = {10};
+  auto named = [&](uint8_t type, const std::string& name) {
+    compound.push_back(type);
+    compound.push_back(static_cast<uint8_t>(name.size() >> 8));
+    compound.push_back(static_cast<uint8_t>(name.size() & 0xff));
+    compound.insert(compound.end(), name.begin(), name.end());
+  };
+  auto str = [&](const std::string& s) {
+    compound.push_back(static_cast<uint8_t>(s.size() >> 8));
+    compound.push_back(static_cast<uint8_t>(s.size() & 0xff));
+    compound.insert(compound.end(), s.begin(), s.end());
+  };
+  named(8, "text");
+  str("The shared world");
+  named(8, "color");
+  str("red");
+  named(9, "extra");
+  compound.push_back(10);
+  for (uint8_t byte : {0, 0, 0, 2}) compound.push_back(byte);
+  named(8, "text");
+  str("is full right now.");
+  compound.push_back(0);
+  named(8, "text");
+  str("Join again later.");
+  named(1, "bold");
+  compound.push_back(1);
+  compound.push_back(0);
+  compound.push_back(0);
+  std::string words = componentText(compound.data(), compound.size());
+  check(words == "The shared world is full right now. Join again later.", "component: a compound's text and what is appended, not its style: " + words);
+  check(readToldAway(words).what == Told::Full, "component: and it is read as the words are");
+  check(componentText(nullptr, 0).empty() && componentText(literal.data(), 2).empty() && componentText(compound.data(), compound.size() - 3).empty(),
+        "component: a body cut short is no text");
+  std::vector<uint8_t> junk = {99, 1, 2, 3};
+  check(componentText(junk.data(), junk.size()).empty(), "component: what is not a tag is no text");
+}
+
+// Handshake and login, then the configuration state up to where a CrowdyCraft server signs the player in, and
+// there a disconnect with `words`, as that server turns a joining player away.
+static void turnAway(Peer& p, const std::string& words) {
+  setRecvTimeout(p.fd, kPatienceMs);
+  std::vector<uint8_t> packet;
+  if (!readFrame(p.fd, p.acc, -1, packet)) fail("told: handshake");
+  if (!readFrame(p.fd, p.acc, -1, packet)) fail("told: hello");
+  Buf comp;
+  comp.wVar(256);
+  sendAll(p.fd, encodeFrame(-1, pid(CbLogin::LOGIN_COMPRESSION), comp));
+  p.compression = 256;
+  sendPacket(p, pid(CbLogin::LOGIN_FINISHED), Buf{});
+  bool ack = false;
+  for (int i = 0; i < 6 && !ack; i++) {
+    int id = -1;
+    Buf body;
+    if (!nextPacket(p, id, body)) fail("told: no login acknowledged");
+    if (id == pid(SbLogin::LOGIN_ACKNOWLEDGED)) ack = true;
+  }
+  Buf text;
+  text.wU8(8);
+  text.wU16(static_cast<uint16_t>(words.size()));
+  text.wRaw(reinterpret_cast<const uint8_t*>(words.data()), words.size());
+  sendPacket(p, pid(CbConfig::DISCONNECT), text);
+}
+
+// A bot told to wait in CK's sign-in line stays away as long as it was told and joins again then; one told the
+// world is full stops, or with `full-retry` joins again later; one told the world is busy tries again as before.
+static void testToldAway() {
+  Counters& c = counters();
+  uint64_t retries0 = c.connectRetries.load();
+  uint64_t rejoins0 = c.rejoins.load();
+  int port = 0;
+  int lst = listenEphemeral(port);
+  Fleet fleet(1);
+  fleet.start();
+  auto add = [&](const std::string& name) {
+    BotSpec spec;
+    spec.name = name;
+    spec.host = "127.0.0.1";
+    spec.port = port;
+    spec.path = "wander";
+    spec.bps = 2;
+    spec.clearance = 8;
+    spec.maxSeconds = 120;
+    spec.logPath = "/dev/null";
+    fleet.add(spec);
+  };
+  auto noConnect = [&](int ms) {
+    pollfd on{};
+    on.fd = lst;
+    on.events = POLLIN;
+    return ::poll(&on, 1, ms) == 0;
+  };
+
+  // The line. The server's own words, with a wait short enough for a test.
+  add("Line1");
+  Peer first;
+  first.fd = acceptWithin(lst, kPatienceMs);
+  if (first.fd < 0) fail("told: the bot did not connect");
+  turnAway(first, "The shared world has a line, and you have a place in it.\nAbout 20 players are ahead of you.\n"
+                  "Join again in about 3 seconds, when your turn should come.\nThe line keeps your place until one minute after your turn.\n"
+                  "If you join before your turn, you see this message again with the new wait.");
+  auto away = now();
+  waitFor([&] { return journalCount("Line1 told to wait in the sign-in line (20 ahead): joins again in 3 s, told 1 time(s)") == 1; }, kPatienceMs,
+          "told: the line's line in the journal");
+  ::close(first.fd);
+  FleetStats stats = fleet.stats();
+  check(stats.lineTold == 1 && stats.lineWaiting == 1 && stats.closed == 0 && stats.lineIn == 0, "told: waiting in the line is counted, and is no failure: " + formatStats(stats));
+  check(c.connectRetries.load() == retries0, "told: a wait in the line uses up no connect retry");
+  check(fleet.list("connecting") == "ok Line1", "told: a bot waiting in the line is connecting");
+  check(noConnect(2000), "told: the bot joined again before the time it was told");
+  // Told a second time, as a player who came a little early is: it waits again, and that is no failure either.
+  Peer second;
+  second.fd = acceptWithin(lst, kPatienceMs);
+  double waited = secondsSince(away);
+  if (second.fd < 0) fail("told: the bot did not come back");
+  check(waited >= 3.0, "told: came back after only " + std::to_string(waited) + " s of the 3 it was told");
+  check(waited <= 3.0 + 5.0 + 10.0, "told: came back after " + std::to_string(waited) + " s");
+  turnAway(second, "The shared world has a line, and you have a place in it.\nOne player is ahead of you.\n"
+                   "Join again in about 1 seconds, when your turn should come.");
+  waitFor([&] { return journalCount("Line1 told to wait in the sign-in line (1 ahead): joins again in 1 s, told 2 time(s)") == 1; }, kPatienceMs,
+          "told: told a second time");
+  ::close(second.fd);
+  Peer third;
+  third.fd = acceptWithin(lst, kPatienceMs);
+  if (third.fd < 0) fail("told: the bot did not come back the second time");
+  JoinOptions in;
+  joinWorld(third, in);
+  check(third.nextState == 2, "told: the join after the wait is a fresh login");
+  waitFor([&] { return fleet.stats().lineIn == 1; }, kPatienceMs, "told: in the world after the line");
+  stats = fleet.stats();
+  check(stats.lineTold == 2 && stats.lineWaiting == 0 && stats.lineIn == 1 && stats.lineWaitedSeconds >= 4 && stats.lineWaitedSecondsMax == stats.lineWaitedSeconds &&
+            stats.play == 1 && stats.closed == 0,
+        "told: in after the line: " + formatStats(stats));
+  check(c.connectRetries.load() == retries0 && c.rejoins.load() == rejoins0, "told: still no retry and no rejoin used");
+  check(journalHasPrefix("Line1 in the world "), "told: the line that says how long it took");
+
+  // Full: the bot stops, is counted as told and not as failed, and does not come back.
+  add("Full1");
+  Peer full;
+  full.fd = acceptWithin(lst, kPatienceMs);
+  if (full.fd < 0) fail("told: Full1 did not connect");
+  turnAway(full, "The shared world is full right now. There is room when other players leave. Join again later.");
+  waitFor([&] { return fleet.stats().fullStopped == 1; }, kPatienceMs, "told: stopped when told the world is full");
+  ::close(full.fd);
+  stats = fleet.stats();
+  check(stats.fullTold == 1 && stats.fullStopped == 1 && stats.fullWaiting == 0 && stats.closed == 1, "told: full: " + formatStats(stats));
+  check(c.connectRetries.load() == retries0, "told: told full is no connect retry");
+  check(fleet.list("closed") == "ok Full1:told the shared world is full", "told: the closed list names it: " + fleet.list("closed"));
+  check(journalCount("Full1 told the shared world is full: it stops") == 1, "told: the full line");
+  check(noConnect(3500), "told: a bot told the world is full came back");
+
+  // `full-retry`: the same words, and the bot waits and joins again, and is in when there is room.
+  fleet.setFullRetry(2);
+  add("Full2");
+  Peer again;
+  again.fd = acceptWithin(lst, kPatienceMs);
+  if (again.fd < 0) fail("told: Full2 did not connect");
+  turnAway(again, "The shared world is full right now. There is room when other players leave. Join again later.");
+  auto toldAt = now();
+  waitFor([&] { return fleet.stats().fullWaiting == 1; }, kPatienceMs, "told: waiting to try a full world again");
+  ::close(again.fd);
+  stats = fleet.stats();
+  check(stats.fullTold == 2 && stats.fullStopped == 1 && stats.closed == 1, "told: full-retry: " + formatStats(stats));
+  Peer room;
+  room.fd = acceptWithin(lst, kPatienceMs);
+  if (room.fd < 0) fail("told: Full2 did not come back");
+  check(secondsSince(toldAt) >= 2.0, "told: Full2 came back sooner than full-retry says");
+  JoinOptions in2;
+  joinWorld(room, in2);
+  waitFor([&] { return fleet.stats().play == 2; }, kPatienceMs, "told: in once there is room");
+  check(fleet.stats().fullWaiting == 0 && c.connectRetries.load() == retries0, "told: no longer waiting, and no retry used");
+  fleet.setFullRetry(0);
+
+  // Busy with no place: tried again as a connect that did not get in always was, and counted.
+  add("Busy1");
+  Peer busy;
+  busy.fd = acceptWithin(lst, kPatienceMs);
+  if (busy.fd < 0) fail("told: Busy1 did not connect");
+  turnAway(busy, "The shared world is busy.");
+  waitFor([&] { return journalCount("Busy1 connect retry 1 after: config disconnect The shared world is busy.") == 1; }, kPatienceMs, "told: busy is a connect retry");
+  ::close(busy.fd);
+  check(fleet.stats().busyTold == 1 && c.connectRetries.load() == retries0 + 1, "told: busy counted: " + formatStats(fleet.stats()));
+
+  fleet.stop();
+  ::close(third.fd);
+  ::close(room.fd);
+  ::close(lst);
+}
+
 static void testClosedBots() {
   int port = closedPort();
   Fleet fleet(2);
@@ -1832,7 +2082,7 @@ int main(int argc, char** argv) {
   Journal::get().open(kJournalPath);
 
   // With no argument every section runs. One argument names the only section to run:
-  // unit, basics, ground, activity, hazards, survival, rejoin, closed or mass.
+  // unit, basics, ground, activity, hazards, survival, rejoin, told, closed or mass.
   std::string only = argc > 1 ? argv[1] : "";
   auto wanted = [&](const char* section) { return only.empty() || only == section; };
 
@@ -1846,6 +2096,7 @@ int main(int argc, char** argv) {
     testWander();
     testAltitudeRamp();
     testRejoinBackoff();
+    testToldAwayWords();
     testGrid();
     testRespawnPacket();
     testStatusCadence();
@@ -1881,6 +2132,10 @@ int main(int argc, char** argv) {
   if (wanted("rejoin")) {
     testTransferAndRejoin();
     std::cout << "protocol_test: transfer and rejoin ok\n";
+  }
+  if (wanted("told")) {
+    testToldAway();
+    std::cout << "protocol_test: told to wait, told full ok\n";
   }
   if (wanted("closed")) {
     testClosedBots();

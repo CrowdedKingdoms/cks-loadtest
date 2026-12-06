@@ -50,6 +50,13 @@ ASKED_AGAIN = re.compile(r"redstone seam: (\S+) tick=.* askedAgain=(\d+)")
 LOST = re.compile(r"Crowded Kingdoms cluster: lost (\S+) to another server")
 NOT_SAVED = re.compile(r"could not save (\S+?)'s record: NO_SESSION")
 TIMED_OUT = re.compile(r"\]: (\S+) \(/[^)]*\) lost connection: Timed out")
+# A joining player CK's sign-in could not take at once (the mod's ClusterPlayers): held at login and asked again, or
+# turned away. A place in CK's sign-in line is named with how many are ahead and the wait CK estimated.
+SIGN_IN_HELD = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*Crowded Kingdoms told (\S+) to wait at login: ")
+SIGN_IN_REFUSED = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*Crowded Kingdoms refused (\S+) at login: .*\((\w+)(?:; (\d+) ahead in Crowded Kingdoms' sign-in line, about (\d+) s)?\)\s*$")
+# A joining player told the shared world is full: the app at its compute ceiling (the mod's PR 127), or the
+# organization at its player limit.
+TOLD_FULL = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*\]: (\S+) \([^)]*\) lost connection: The shared world is full")
 # A server begins to miss the p95 line at about this many players (the full mesh of 2026-12-01: 7.6% of the lines at
 # 80 to 84 players, 22.9% at 85 or more, 2 of 26,060 under 70).
 MANY_PLAYERS = 80
@@ -231,6 +238,33 @@ def shares(line, most=4):
     return ", ".join(f"{name} {value:.1f} ms" for name, value in found) or "nothing of half a millisecond"
 
 
+def turned_away(text, start="00:00:00", end="99:99:99"):
+    """What a server's log says of joining players it could not take at once: {"held": {name: logins held at login
+    while their sign-in was asked again}, "lined": {name: times turned away with a place in CK's sign-in line},
+    "waits": [the seconds CK estimated, one a time], "ahead": the most that were ahead, "busy": {name: times turned
+    away busy with no place}, "full": {name: times told the shared world is full}}."""
+    out = {"held": collections.Counter(), "lined": collections.Counter(), "waits": [], "ahead": 0, "busy": collections.Counter(), "full": collections.Counter()}
+    for line in text.splitlines():
+        if "at login: " in line:
+            found = SIGN_IN_HELD.match(line)
+            if found and start <= found.group(1) <= end:
+                out["held"][found.group(2)] += 1
+                continue
+            found = SIGN_IN_REFUSED.match(line)
+            if found and start <= found.group(1) <= end:
+                if found.group(4) is not None:
+                    out["lined"][found.group(2)] += 1
+                    out["waits"].append(int(found.group(5)))
+                    out["ahead"] = max(out["ahead"], int(found.group(4)))
+                elif found.group(3) == "PLATFORM_BUSY":
+                    out["busy"][found.group(2)] += 1
+        elif "lost connection: The shared world is full" in line:
+            found = TOLD_FULL.match(line)
+            if found and start <= found.group(1) <= end:
+                out["full"][found.group(2)] += 1
+    return out
+
+
 def pct(values, q):
     values = sorted(values)
     return values[min(len(values) - 1, int(q * len(values)))] if values else 0
@@ -286,6 +320,7 @@ def read_window(grid, folder, start, end):
                # server is said when it happens: counted in the window.
                "switches": mesh.switch_said(mesh.since_start(text)),
                "switchesInWindow": mesh.switch_said("\n".join(line for line in text.splitlines() if "as itself" in line and start <= line[1:9] <= end)),
+               "turnedAway": turned_away(text, start, end),
                "tokenExpired": sum(1 for line in text.splitlines() if "app token expired" in line and start <= line[1:9] <= end),
                "lookupsFailed": sum(1 for line in text.splitlines() if "Could not resolve hostname" in line and start <= line[1:9] <= end)}
         for tick in ticks:
@@ -461,8 +496,10 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
                    + (f"; CK does not answer the mark on {', '.join(unanswered[:12])}" if unanswered else ""))
     else:
         out.append("- CK's mark: no `editMarked` in the window's `feat8[...]` (a jar from before 2026-12-03, or the meter off)")
-    # A server's own reads (blocks.editServerReads, PR 128). The meter has no count of the pages a server asked as
-    # itself: what it says of them is in its log, and in the reads its neighbours no longer make for it.
+    # A server's own reads (blocks.editServerReads, PR 128). A jar from the mod's PR 133 on counts them in the meter
+    # (feat11: editAsServer, editAsServerRefused, editAsServerFailed, editFellBack, editAsServerNow), and those keys
+    # are read where a server writes them. A jar before it does not: what it says of them is in its log, and in the
+    # reads its neighbours no longer make for it. The line says which it used.
     reading = sum(1 for r in everyone.values() if r["switches"]["reads"])
     started = [r for r in everyone.values() if r["switches"]["startRead"]]
     no_fleet = sorted(sid for sid, r in everyone.items() if r["switches"]["readsNoFleet"])
@@ -477,7 +514,14 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
                + f", taken again {sum(r['switchesInWindow']['readsAgain'] for r in everyone.values())}; the switch on with no fleet session on {len(no_fleet)}"
                + (f" ({', '.join(no_fleet[:12])})" if no_fleet else "")
                + f"; reads made for another server (`editReadsFor`) {total('editReadsFor', 'sum', everyone):,}, not made because it read its own "
-               f"(`editReadsNotMade`) {total('editReadsNotMade', 'sum', everyone):,}. The meter does not count the pages a server asked as itself")
+               f"(`editReadsNotMade`) {total('editReadsNotMade', 'sum', everyone):,}. "
+               + (f"**From the meter (`feat11`, on {has('editAsServer')} of {len(everyone)} servers): pages asked as itself {total('editAsServer', 'sum', everyone):,}, "
+                  f"refused by CK {total('editAsServerRefused', 'sum', everyone):,}, failed {total('editAsServerFailed', 'sum', everyone):,}, reads that fell back to a "
+                  f"player's token (`editFellBack`) {total('editFellBack', 'sum', everyone):,}; reading their own ground with no player at the window's end "
+                  f"(`editAsServerNow`) {total('editAsServerNow', 'now', everyone):,} server(s)**"
+                  + ("; the servers without these keys are counted from their log lines above" if has("editAsServer") < len(everyone) else "; the counts before it are from "
+                     "the servers' log lines")
+                  if has("editAsServer") else "Counted from the servers' log lines: this jar's meter does not count the pages a server asked as itself (the mod's PR 133 does)"))
     # The row a read leaves alone for 35 seconds after an edit (feat11, PRs 130 and 132): a server remembers up to
     # mesh.HELD_CAP edits of each kind, and one that is full judges the rows of the edits it dropped as before.
     if has("editHeardKeptNow", "now") or has("editReplacedKeptNow", "now"):
@@ -514,8 +558,10 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
         for key, words in (("editReplacedKeptNow", "own edits"), ("editHeardKeptNow", "heard edits")):
             if (r["most"].get(key) or 0) >= mesh.HELD_CAP:
                 trouble.append(f"{sid}: as many {words} remembered as it may hold ({mesh.HELD_CAP:,}): the oldest are dropped, and their rows judged as before the rule")
-        if r["switchesInWindow"]["readsRefused"]:
-            trouble.append(f"{sid}: CK refused its read as itself {r['switchesInWindow']['readsRefused']} time(s)")
+        # A read CK refused the server: from the meter where the jar counts it, else from its log (said once a refusal).
+        refusals = r["sum"]["editAsServerRefused"] if "editAsServerRefused" in r["sum"] else r["switchesInWindow"]["readsRefused"]
+        if refusals:
+            trouble.append(f"{sid}: CK refused its read as itself {refusals} time(s)")
     out.append(f"- what the stored-edits agent's watch file calls trouble: {len(trouble)}" + ("".join(f"\n  - {line}" for line in trouble[:40]) + (f"\n  - ... and {len(trouble) - 40} more" if len(trouble) > 40 else "")))
 
     out.append("\n### Players a handoff lost, tokens, lookups\n")
@@ -559,6 +605,33 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
         out.append("- CK's sign-in line and early sign-ins (lined: answers that named a place in the line; ticketed stays 0 while `signIn.queueTicket` is off; early: "
                    "sessions changed over ahead of a sign-in's 23 hours, 0 on a shorter run): "
                    + ", ".join(f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in line_keys))
+    # Joining players a server could not take at once, from its own lines: held at login, turned away with a place in
+    # CK's sign-in line, turned away busy, told the world is full. A player turned away with a place is told when to
+    # join again; one who is turned away again and again came back sooner than told, and each time cost CK a sign-in.
+    held, lined, busy, full = collections.Counter(), collections.Counter(), collections.Counter(), collections.Counter()
+    waits, ahead = [], 0
+    for r in everyone.values():
+        away = r["turnedAway"]
+        held.update(away["held"])
+        lined.update(away["lined"])
+        busy.update(away["busy"])
+        full.update(away["full"])
+        waits += away["waits"]
+        ahead = max(ahead, away["ahead"])
+
+    def most_often(counts):
+        name, times = counts.most_common(1)[0]
+        return f"{times} time(s) ({name})"
+
+    out.append(f"- joins CK's sign-in line held: at login, their sign-in asked again, {sum(held.values()):,} of {len(held):,} player(s); **turned away with a place in the "
+               f"line: {sum(lined.values()):,} join(s) of {len(lined):,} player(s)**"
+               + (f", told to wait {pct(waits, 0.5)} s at the median and {max(waits)} s at the longest, {ahead:,} ahead at the most; one player at the most "
+                  f"{most_often(lined)}, {sum(1 for times in lined.values() if times > 2):,} player(s) more than twice (a player who waits as told is turned away once "
+                  f"or twice)" if lined else "")
+               + f"; turned away busy with no place {sum(busy.values()):,} of {len(busy):,} player(s)")
+    out.append(f"- **joins told the shared world is full: {sum(full.values()):,} of {len(full):,} player(s)**"
+               + (f", one player at the most {most_often(full)}" if full else "") + " (the app at its compute ceiling, or the organization at its player limit; "
+               "`hubs full` below counts the calls)")
     # The hubs' calls (hubs[...], since each server started): a hub that could not start, and the app's compute ceiling,
     # at which a player is told the world is full (the mod's PR 127).
     hub_keys = ("hubs.calls", "hubs.told", "hubs.unanswered", "hubs.startFailed", "hubs.full")

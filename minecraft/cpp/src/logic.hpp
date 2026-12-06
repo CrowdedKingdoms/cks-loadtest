@@ -120,6 +120,51 @@ double rejoinBaseSeconds(int attempt);
 // The base delay, jittered by 25% either way, in ticks. `unit` is in [0, 1).
 int rejoinDelayTicks(int attempt, double unit);
 
+// ----- What a server said as it turned a bot away -----
+//
+// A CrowdyCraft server (cks-minecraft-mod) disconnects a joining player with words when Crowded Kingdoms' sign-in line
+// holds their sign-in for longer than a login can wait, when CK is busy and names no place, and when the app is at its
+// compute ceiling and no hub starts for them. The game's own client shows the words on its disconnect screen and does
+// nothing more: the player reads them and joins again by hand. It is given no ticket: the place in the line is CK's,
+// kept by player. So a bot does what a player who does as told does: it stays away for the time the words name and
+// joins again then, never sooner.
+
+enum class Told : uint8_t { Other = 0, Line = 1, Busy = 2, Full = 3 };
+
+struct ToldAway {
+  Told what = Told::Other;
+  // Line: the seconds the words say to stay away before joining again; 0 when they name none.
+  int waitSeconds = 0;
+  // Line: the players the words say are ahead; 0 when they name none.
+  long ahead = 0;
+};
+
+// Reads the words that server turns a joining player away with (its session/LineMessage and hubs/WorldFull, as of
+// its dev of 2026-12-06): "The shared world has a line, ..." with "Join again in about <time>" or "Join again within
+// 50 minutes"; "The shared world is busy."; "The shared world is full ...". `text` is the disconnect's text as it
+// came: a JSON text in the login state (a line break is the two characters \n there), the words of a text
+// component otherwise. Anything else is Other.
+ToldAway readToldAway(const std::string& text);
+
+// A length of time as that server writes one, at the start of `text`: "40 seconds", "2 minutes 30 seconds",
+// "1 hour 20 minutes". In seconds; -1 when `text` does not begin with one.
+int spanSeconds(const std::string& text);
+
+// The words of a disconnect in the configuration or the play state: a text component as network NBT (no name). A
+// literal is one string; of a compound, every string in it, in order, a space between. Empty when it is not one.
+std::string componentText(const uint8_t* body, size_t len);
+
+// A player told to join again "within 50 minutes" to keep their place comes back inside the 50.
+inline constexpr int kLineAwayMaxSeconds = 45 * 60;
+// The wait when the line's words name no time (they always do today).
+inline constexpr int kLineUnnamedSeconds = 30;
+// A bot comes back up to this many ticks after the time it was told (5 s), so that bots told the same time do not
+// all join in one tick. Never before it: a join made early is one more sign-in for CK and the same words again.
+inline constexpr int kLineLateTicks = 100;
+
+// The ticks a bot told to stay away `toldSeconds` waits. `unit` is in [0, 1).
+int lineWaitTicks(int toldSeconds, double unit);
+
 // The mesh as a grid of square cells, one per server. Cell (0, 0) starts at the origin.
 struct Grid {
   bool enabled = false;
@@ -181,6 +226,19 @@ struct FleetStats {
   uint64_t actItemsPicked = 0;
   uint64_t actEscapes = 0;
   uint64_t connectRetries = 0;
+  // CK's sign-in line: times a bot was told to wait, bots waiting now, bots that got into the world after
+  // waiting, and for those the seconds from first being told to being in, added up and the longest.
+  uint64_t lineTold = 0;
+  uint64_t lineWaiting = 0;
+  uint64_t lineIn = 0;
+  uint64_t lineWaitedSeconds = 0;
+  uint64_t lineWaitedSecondsMax = 0;
+  // Times a bot was told the shared world is busy (no place named), and that it is full; bots that stopped
+  // because it is full, and bots waiting to try a full world again (`full-retry`).
+  uint64_t busyTold = 0;
+  uint64_t fullTold = 0;
+  uint64_t fullStopped = 0;
+  uint64_t fullWaiting = 0;
   uint64_t stuckNow = 0;
   uint64_t stuckTotal = 0;
   // By kind: none (never counted), lava, fire, magma, cactus, berry, powder_snow, drop, water, rise.

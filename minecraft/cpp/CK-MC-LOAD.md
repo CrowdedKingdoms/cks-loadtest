@@ -269,9 +269,27 @@ A bot that has been placed at least once logs in again when it loses its connect
 - After ten attempts in a row the bot ends with `Load1 closed: <reason> (10 rejoins used)`.
 - A bot waiting to rejoin has no socket. `stats` counts it as `connecting`.
 
-**The first connect.** A bot that has never been in the world and loses its connection (refused, closed at login by a server that is still coming up, a disconnect in login or configuration) connects again the same way: the same waits, up to ten times, to the host and port of its `add` line. The line is `Load1 connect retry N after: <reason>`, and `stats` counts these as `connect_retries`, apart from `rejoins`. After the last it ends with `Load1 closed: <reason> (connect retries used: 10)`. `connect-retries N` (`--connect-retries`, 0 to 10) sets how many; with 0 such a bot ends at once, as every bot used to. A login disconnect's line carries what the server said, up to 120 characters: `login disconnect {"translate":"multiplayer.disconnect.not_whitelisted"}` will not pass by itself, and is tried ten times all the same. On the local pair, 8 bots added one second after a server was started again were all in play 50 s later, after two or three retries each (`connect failed` while nothing listened, then `connection closed` from the server that was not ready).
+**The first connect.** A bot that has never been in the world and loses its connection (refused, closed at login by a server that is still coming up, a disconnect in login or configuration) connects again the same way: the same waits, up to ten times, to the host and port of its `add` line. The line is `Load1 connect retry N after: <reason>`, and `stats` counts these as `connect_retries`, apart from `rejoins`. After the last it ends with `Load1 closed: <reason> (connect retries used: 10)`. `connect-retries N` (`--connect-retries`, 0 to 10) sets how many; with 0 such a bot ends at once, as every bot used to. A disconnect's line carries what the server said, up to 160 characters, in the login state as the JSON it came as and in the configuration and play states as the words of its text component: `login disconnect {"translate":"multiplayer.disconnect.not_whitelisted"}` will not pass by itself, and is tried ten times all the same. On the local pair, 8 bots added one second after a server was started again were all in play 50 s later, after two or three retries each (`connect failed` while nothing listened, then `connection closed` from the server that was not ready).
 
 `stop`, `stop-all`, the maximum runtime, a server that asks for encryption, and a transfer packet that names no usable host end a bot for good.
+
+## Turned away with words: the sign-in line, the world busy, the world full
+
+A CrowdyCraft server (cks-minecraft-mod) signs a player in to Crowded Kingdoms while they log in, and there are three things it says as it turns one away. It says them in a disconnect in the configuration state. Until 2026-12-06 the bot did not read a disconnect's words there: each was a lost connection, tried again 2, 4, 8, 16 and 30 s later and closed after ten tries.
+
+**What the game's own client does.** It shows the words on its disconnect screen, with a button back to the server list, and does nothing more. It does not join again by itself and it is given nothing to send back: the place in CK's line is kept by CK, by player. A player reads the words and joins again by hand. So the most a real player can do is what the words say, and the bot does that and no better.
+
+| The server's words | What the bot did before | What it does now |
+| --- | --- | --- |
+| `The shared world has a line, and you have a place in it.` ... `Join again in about 2 minutes, when your turn should come.` (CK's sign-in line holds the sign-in for longer than a login can wait) | A connect retry after 2 s, then 4, 8, 16, 30, 30 ... s, each one more sign-in for CK and the same words again. Closed after ten, about three and a half minutes: a line longer than that lost the bot | It stays away for the time the words name and joins again then, up to 5 s later and never sooner. No retry is used and it is not closed. Told again, it waits again. `Join again within 50 minutes to keep your place` (a wait of more than 50 minutes): it comes back after 45 |
+| `The shared world is busy.` (CK busy and no place named: an API with no line, or a line that is full) | A connect retry, as above | The same, and counted (`busy_told`) |
+| `The shared world is full right now. There is room when other players leave. Join again later.` (the app at its compute ceiling: no hub starts for the player), and `The shared world is full for this server's operator.` (the organization's player limit) | A connect retry, as above: ten joins in three and a half minutes, then closed like a bot that failed | It stops and is counted as told full (`full_told`, `full_stopped`); `list closed` gives `told the shared world is full`. With `full-retry N` it joins again N seconds later instead, for as long as it is told so |
+
+A login the server holds while a short wait in the line passes (18 s at the most) is waited out: the bot has no timeout of its own there, and the game's is 30 s.
+
+The lines: `Load1 told to wait in the sign-in line (420 ahead): joins again in 40 s, told 1 time(s)`, `Load1 in the world 43 s after it was first told to wait in the sign-in line (told 1 time(s))`, `Load1 told the shared world is full: it stops`, `Load1 told the shared world is full: joins again in 600 s`. A bot that is away has no socket, and `stats` counts it as `connecting`.
+
+The words are read as the mod writes them on its `dev` of 2026-12-06 (`session/LineMessage`, `hubs/WorldFull`). If they change there, the bot reads them as any other disconnect again, which is what it did before: a connect retry. `protocol_test` holds them to the letter.
 
 ## Crossing counter
 
@@ -322,6 +340,9 @@ These are the lines to count.
 | `Load1 reconfigured on the same connection` | The server sent the bot back to configuration. |
 | `Load1 rejoin 1 after: connection closed` | The connection was lost. The bot will log in again after the wait for attempt 1. |
 | `Load1 connect retry 1 after: connect failed` | The same for a bot that has not been in the world yet. |
+| `Load1 told to wait in the sign-in line (420 ahead): joins again in 40 s, told 1 time(s)` | The server turned the bot away with a place in CK's sign-in line. It stays away that long. See "Turned away with words". |
+| `Load1 in the world 43 s after it was first told to wait in the sign-in line (told 1 time(s))` | It is in, and how long that took. |
+| `Load1 told the shared world is full: it stops` | The app is at its compute ceiling. The bot ends, counted as told and not as failed. With `full-retry` the line ends `joins again in N s`. |
 | `Load1 died` / `Load1 respawned` | A death, and the position that ended it. |
 | `Load1 respawn packet, waiting for a position` | A `RESPAWN` that was not a death. |
 | `Load1 no position after respawn, flying on` | 3 s passed after a `RESPAWN` with no position. |
@@ -476,6 +497,7 @@ quit
 | `unrally` | `ok` | Every rallied bot goes back to the box it had. |
 | `speed bps` | `ok` | Wander speed for every bot now and later, 0.05 to 100, or 0: the wander bots stand ("Standing still"). `speed off` gives each bot its own `bps` back. |
 | `connect-retries N` | `ok` | How many times a bot that has never been in the world connects again, 0 to 10, for every bot now and later. 10 unless set. |
+| `full-retry N` or `full-retry off` | `ok` | A bot told the shared world is full joins again N seconds later (30 to 3600), for every bot now and later. `off`, which it is unless set: such a bot stops and is counted as told full. |
 | `hazards on` / `hazards off` | `ok` | Whether walking bots keep off what a player would. On unless set. |
 | `rise N` / `rise off` | `ok` | With hazards on, how many blocks up a walking bot goes in one step, 1 to 64, for every bot now and later. Off (any height) unless set. |
 | `altitude y` | `ok` | Every bot now and later flies at feet Y `y`, -2048 to 100000. `altitude off` goes back to the clearance rule. |
@@ -519,6 +541,13 @@ The first seven are how many bots are in each phase now.
 | `act_items_picked` | Items picked up by bots that have a role. |
 | `act_escapes` | Blocks broken by walled-in and held bots to get out. |
 | `connect_retries` | First connects made again, since the process started. One per `connect retry N after:` line. |
+| `line_told` | Times a server turned a bot away with a place in CK's sign-in line, since the process started. A bot that waits as told is turned away once, or twice when CK's estimate was short. |
+| `line_waiting` | Bots away now because they were told to wait in the line. They are among `connecting`. |
+| `line_in` | Bots that got into the world after being told to wait. |
+| `line_waited_s` / `line_waited_s_max` | For those, the seconds from first being told to being in the world: added up, and the longest. `line_waited_s / line_in` is the average wait. |
+| `busy_told` | Times a bot was told the shared world is busy, with no place named. Each is also a connect retry or a rejoin. |
+| `full_told` | Times a bot was told the shared world is full. |
+| `full_stopped` / `full_waiting` | Bots that stopped because of it (they are among `closed`) / bots away now, to join again later (`full-retry`). |
 | `stuck_now` | Bots the server is holding in one place at this moment ("Held in one place"). A run that measures can wait for 0. |
 | `stuck_total` | Times a bot came to be held, since the process started. |
 | `haz_avoided_<kind>` | Times a bot came up to something and did not step on: `lava`, `fire`, `magma`, `cactus`, `berry`, `powder_snow`, `drop`, `water`, `rise` ("Hazards"). One for each time it comes up to it, not one a tick. |
