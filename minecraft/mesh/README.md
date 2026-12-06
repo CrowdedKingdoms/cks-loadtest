@@ -704,8 +704,19 @@ nothing else: an organization can hold other tests' players (dev's held 100 of a
 worker comes to each within a round (two and a half minutes on dev at 4,600 rows waiting); the app's manager then
 asks every hub of the app, and the players' own hubs go. An account's erasure stays open while any app of the
 organization holds stored state of a node type it no longer deploys (CK's rule): on dev none of the
-organization's erasures had closed since 2026-11-26 for that reason, behind an app that is not the mesh's.
-Read what waits before deleting by the thousand, and say what you found.
+organization's erasures closed from 2026-11-26 to 2026-12-04 for that reason, behind an app that is not the
+mesh's, until CK removed that state. Read what waits before deleting by the thousand, and say what you found.
+
+**A deletion by the thousand, measured** (dev, 2026-12-06, 12,082 players in fourteen batches, about 10,000 hubs
+in the app at the start). Delete in batches and begin the next only when every erasure of the one before is done:
+a batch of 1,000 closed in 339 to 435 s, an erasure in 81 to 826 s (the middle one 328 s). For such a batch the
+app's hubs were asked within 51 to 83 s and done by 83 to 179 s; in that pass the two hub hosts stood at 3 to 4.4
+of 8 cores for about two and a half minutes. The API answered a small read in 0.20 to 0.52 s throughout, and
+servers of the mesh ran live pairs on the tier meanwhile. **Start a batch in a minute's first seconds and keep it
+shorter than the minute** (1,000 at 50 a second is 19 s): once, a call in flight when the erasures were first
+asked of the apps was refused for 32 players ("the account row is not deleted"), and that app's part of the batch
+then went one account at a time for eleven minutes before the rest was taken at once. Nothing was lost; it closed
+by itself.
 
 ## Rows a run stored
 
