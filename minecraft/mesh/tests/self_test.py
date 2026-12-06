@@ -258,15 +258,16 @@ def local_mesh(tmp, cols=2, rows=1, logs=None, origin_x=113, origin_z=-66):
     return run, grid
 
 
-def fake_jar(path, fleet_config=False, fake_fleet=False, load_fields=("names", "flyAtY"), locator=False, sources=False, mark=False):
+def fake_jar(path, fleet_config=False, fake_fleet=False, load_fields=("names", "flyAtY"), locator=False, sources=False, mark=False, reads=False):
     """A zip with the class names and words jar_support looks for; nothing in it runs."""
     base = "com/crowdedkingdoms/minecraft/server/"
     with zipfile.ZipFile(path, "w") as jar:
         jar.writestr(base + "config/ServerConfig$Cluster.class", b"\xca\xfe sessionAtHome " + (b"fleetSession " if fleet_config else b"") + (b"locatorBar" if locator else b""))
         jar.writestr(base + "config/ServerConfig$LoadAccounts.class", b"\xca\xfe " + " ".join(load_fields).encode())
         jar.writestr(base + "ck/FakeTransport.class", b"\xca\xfe sessions " + (b"openFleetSession" if fake_fleet else b""))
-        if sources or mark:
-            jar.writestr(base + "config/ServerConfig$Blocks.class", b"\xca\xfe" + (b" fluidSourcesOnly" if sources else b"") + (b" editCompleteThrough" if mark else b""))
+        if sources or mark or reads:
+            jar.writestr(base + "config/ServerConfig$Blocks.class", b"\xca\xfe" + (b" fluidSourcesOnly" if sources else b"") + (b" editCompleteThrough" if mark else b"")
+                         + (b" editServerReads" if reads else b""))
     return path
 
 
@@ -540,6 +541,140 @@ def test_payload():
         equal(config()["blocks"], {"fluidSourcesOnly": True, "editCompleteThrough": True}, "and both are written")
         equal(exits(mesh.main, base + ["--mod-jar", str(marked)]), None, "neither asked")
         check("blocks" not in config(), "and with neither asked the config has no blocks at all, as before")
+        # A server's own reads of stored edits: the same shape, and one thing more. The mod's switch does nothing
+        # without a fleet session, so a payload without one is refused.
+        check("no blocks.editServerReads" in str(exits(mesh.main, base + ["--mod-jar", str(marked), "--edit-server-reads"])), "server reads on a jar without the switch are refused")
+        reading = fake_jar(tmp / "reads.jar", fleet_config=True, fake_fleet=True, locator=True, sources=True, mark=True, reads=True)
+        refused = str(exits(mesh.main, base + ["--mod-jar", str(reading), "--edit-server-reads", "--session-mode", "home"]))
+        check("does nothing without a fleet session" in refused and "--session-mode home" in refused and "Ask for --session-mode fleet" in refused,
+              f"server reads without a fleet session are refused, and the mode is named: {refused}")
+        check("does nothing without a fleet session" in str(exits(mesh.main, base + ["--mod-jar", str(reading), "--edit-server-reads", "--cluster-json", '{"fleetSession": false}'])),
+              "and with the fleet session switched off by --cluster-json too")
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(reading), "--edit-server-reads"])
+        equal((config()["blocks"], mesh.run_record(run)["blocks"], mesh.run_record(run)["tier"]), ({"editServerReads": True}, {"editServerReads": True}, {}),
+              "alone, the config and run.json say it alone; on the in-memory CK there is no tier to read")
+        check("stored edits read by the server rule, by each server as itself (its org token);" in out.getvalue() and err.getvalue() == "", f"and the payload's line says it: {out.getvalue()} {err.getvalue()}")
+        equal(exits(mesh.main, base + ["--mod-jar", str(reading), "--edit-complete-through", "--edit-server-reads"]), None, "the mark and server reads together: the next mesh's two")
+        equal(config()["blocks"], {"editCompleteThrough": True, "editServerReads": True}, "and both are written")
+        equal(exits(mesh.main, base + ["--mod-jar", str(reading), "--fluid-sources-only", "--edit-complete-through", "--edit-server-reads"]), None, "all three")
+        equal((config()["blocks"], config()["cluster"]["fleetSession"]), ({"fluidSourcesOnly": True, "editCompleteThrough": True, "editServerReads": True}, True),
+              "all three are written, beside the fleet session server reads need")
+        with quiet() as (out, _):
+            mesh.main(base + ["--mod-jar", str(reading)])
+        check("blocks" not in config() and "stored edits read by the server rule, with players' tokens;" in out.getvalue(), "none asked: no blocks, and the line says how edits are read")
+        # On live CK a switch can be written for a tier whose API does not take it yet. With a versions command the
+        # tier is read and an older API refuses the payload; without one that is said, loudly. The secrets file is a
+        # stand-in: no key of it is a real one.
+        (tmp / "secrets.env").write_text("CROWDY_ORG_TOKEN=stand-in\nCROWDY_ID_PEPPER=stand-in\nCROWDY_CLUSTER_SECRET=stand-in\n")
+        live = [word for word in base if word != "--fake"] + ["--secrets-env", str(tmp / "secrets.env"), "--mod-jar", str(reading)]
+
+        def tier(*lines):
+            script = tmp / "versions.sh"
+            script.write_text("#!/bin/sh\n" + "".join(f"echo '{line}'\n" for line in lines))
+            script.chmod(0o755)
+            return ["--versions-cmd", str(script)]
+
+        with quiet() as (out, err):
+            mesh.main(live + ["--edit-complete-through", "--edit-server-reads"])
+        check("NOT CHECKED: --edit-server-reads needs an Application API of v2.101.0 or later" in err.getvalue()
+              and "NOT CHECKED: --edit-complete-through needs an Application API of v2.97.0 or later" in err.getvalue() and "mesh.py switches" in err.getvalue(),
+              f"with no versions command each switch is said as not checked, and what to run after the first start: {err.getvalue()}")
+        equal(mesh.run_record(run)["tier"], {"editCompleteThrough": {"least": "v2.97.0", "checked": False}, "editServerReads": {"least": "v2.101.0", "checked": False}},
+              "and run.json says it was not checked")
+        check("the same token reads the app's stored edits" in out.getvalue(), "the org token's part is said")
+        old_api = tier("ck-api host-1 v2.100.0 since Sat 2026-12-05 19:00:26 UTC", "api-instance api-1 ReadyForClients v2.100.0 last written t", "api-instance api-3 Offline v2.94.0")
+        refused = str(exits(mesh.main, live + ["--edit-server-reads"] + old_api))
+        check("--edit-server-reads needs an Application API of v2.101.0 or later" in refused and "api-1 v2.100.0" in refused and "api-3" not in refused and "Leave --edit-server-reads out" in refused,
+              f"an API that takes players and is older than the switch needs refuses the payload; an instance that is offline is not counted: {refused}")
+        equal(exits(mesh.main, live + ["--edit-complete-through"] + old_api), None, "the mark needs v2.97.0, which that tier has")
+        equal(mesh.run_record(run)["tier"], {"editCompleteThrough": {"least": "v2.97.0", "checked": True, "instances": {"api-1": "v2.100.0"}}}, "and run.json names what was read")
+        check("--edit-complete-through needs an Application API of v2.97.0" in str(exits(mesh.main, live + ["--edit-complete-through"] + tier("api-instance api-1 ReadyForClients v2.96.1"))),
+              "the mark on a tier before v2.97.0 is refused the same way")
+        with quiet() as (_, err):
+            mesh.main(live + ["--edit-complete-through", "--edit-server-reads"] + tier("api-instance api-1 ReadyForClients v2.101.0", "api-instance api-2 ReadyForClients v2.101.0"))
+        equal((err.getvalue(), mesh.run_record(run)["tier"]["editServerReads"]), ("", {"least": "v2.101.0", "checked": True, "instances": {"api-1": "v2.101.0", "api-2": "v2.101.0"}}),
+              "a tier that takes both: nothing is said as unchecked, and run.json names the instances")
+        with quiet() as (_, err):
+            mesh.main(live + ["--edit-server-reads"] + tier("ck-api host-1 v2.101.0 since Sat 2026-12-05 19:00:26 UTC"))
+        check("NOT CHECKED: --edit-server-reads" in err.getvalue() and "printed no line" in err.getvalue(), "a versions command with no `api-instance` line: not checked, and said")
+        check("stand-in" not in json.dumps(mesh.run_record(run)) and "CROWDY" not in json.dumps(mesh.run_record(run)), "and still no secret in run.json")
+
+
+def test_switches():
+    """What the servers' logs say of the two stored-edit switches, against what the payload asked: `switches`."""
+    equal(mesh.api_versions("ck-api one v1 since x\napi-instance api-1 ReadyForClients v2.101.0 last written t\napi-instance api-3 Offline v2.94.0\napi-instance api-4 Starting\n"),
+          {"api-1": ("ReadyForClients", (2, 101, 0)), "api-3": ("Offline", (2, 94, 0)), "api-4": ("Starting", None)}, "the API's instances with their versions, as a versions command prints them")
+    head = "[12:00:00] [main/INFO]: Loading Minecraft 26.3 with Fabric Loader 0.19.5"
+    mark = ("[12:00:02] [Server thread/INFO]: Crowded Kingdoms server: reads of stored edits ask from CK's mark of how far the read before was complete "
+            "(blocks.editCompleteThrough), and each area is read by the server's own rule every 1800 s as a check")
+    reads = ("[12:00:03] [Server thread/INFO]: Crowded Kingdoms server: reads stored block edits as itself, with its org token, where Crowded Kingdoms takes that, "
+             "and with a player's token where it does not (blocks.editServerReads)")
+    no_fleet = ("[12:00:03] [Server thread/INFO]: Crowded Kingdoms server: blocks.editServerReads is on and does nothing without a fleet session (cluster.fleetSession): "
+                "stored block edits are read with players' tokens")
+    started = "[12:00:04] [Server thread/INFO]: Stored block edits: this server reads its own ground as it starts, as itself: 9 areas"
+    refused = ("[12:00:05] [crowdedkingdoms-edits/INFO]: Stored block edits: Crowded Kingdoms does not let this server read them as itself here (ORG_TOKEN_NOT_ALLOWED; an "
+               "Application API from v2.101.0 takes an org token that holds fleet:session). It reads with its players' tokens, as before, and asks as itself again every 30 minutes")
+    again = "[12:31:00] [crowdedkingdoms-edits/INFO]: Stored block edits: Crowded Kingdoms lets this server read them as itself now; it reads with its org token"
+    unanswered = ("[12:00:06] [crowdedkingdoms-edits/INFO]: Crowded Kingdoms does not say how far a read of stored edits is complete here (completeThrough, an Application API "
+                  "before v2.97.0)")
+    text = "\n".join([head, no_fleet, meter(), head, mark, reads, started, refused, meter()])
+    equal(mesh.since_start(text).count("Loading Minecraft"), 1, "a log is read from its last start")
+    said = mesh.switch_said(mesh.since_start(text))
+    equal((said["mark"], said["reads"], said["readsNoFleet"], said["startRead"], said["startAreas"], said["readsRefused"], said["refusedCodes"], said["readsAgain"], said["markUnanswered"]),
+          (1, 1, 0, 1, 9, 1, {"ORG_TOKEN_NOT_ALLOWED": 1}, 0, 0), "the lines of the last start: the mark, the server's own reads, its ground read as it started, a refusal with CK's code")
+    equal(mesh.switch_said(text)["readsNoFleet"], 1, "and the whole log has the earlier start's line too")
+    good = mesh.switch_said("\n".join([head, mark, reads, started]))
+    default = mesh.switch_said("\n".join([head, mark, reads]))
+    both = {"editCompleteThrough": True, "editServerReads": True}
+    lines, problems = mesh.switch_findings(both, {"out": default, "s0000": good, "s0001": good})
+    equal(problems, [], "every server says both: nothing to tell")
+    check("blocks.editCompleteThrough asked: 3 of 3 servers say they read stored edits from CK's mark" in lines[0]
+          and "blocks.editServerReads asked: 3 of 3 servers say they read stored edits as themselves; 2 read their own ground as they started (18 areas" in lines[1]
+          and "CK refused the read on 0" in lines[1], f"and the two lines say how many: {lines}")
+    lines, problems = mesh.switch_findings(both, {"out": default, "s0000": said, "s0001": mesh.switch_said(head), "s0002": mesh.switch_said("\n".join([head, mark, no_fleet])),
+                                                  "s0003": mesh.switch_said("\n".join([head, mark, unanswered, reads, refused, again])), "s0004": None})
+    check(any(line.startswith("s0004: its log was not read") for line in problems), "a server whose log was not read is a problem")
+    check(any(line.startswith("s0000: CK refused its read as itself (ORG_TOKEN_NOT_ALLOWED 1") for line in problems), f"a server CK refuses reads the old way, and that is named: {problems}")
+    check(sum(1 for line in problems if line.startswith("s0001: says nothing of")) == 2, "a server that says nothing of a switch that was asked: once for each switch")
+    check(any(line.startswith("s0002: blocks.editServerReads is on and does nothing") for line in problems), "a server with the switch on and no fleet session")
+    check(any(line.startswith("s0003: CK does not answer the mark here") for line in problems) and not any(line.startswith("s0003: CK refused") for line in problems)
+          and any(line.startswith("s0003: CK refused its read as itself (ORG_TOKEN_NOT_ALLOWED 1) and has taken it again since") for line in lines),
+          f"an API that does not answer the mark is a problem; a refusal CK has taken back since is told and is none: {problems} {lines}")
+    lines, problems = mesh.switch_findings({}, {"s0000": good, "s0001": mesh.switch_said(head)})
+    check(len(problems) == 2 and all(line.startswith("s0000: says it reads") and "did not ask for" in line for line in problems), f"a switch on that the payload did not ask for is told too: {problems}")
+    equal(mesh.switch_findings({}, {"s0000": mesh.switch_said(head)})[1], [], "nothing asked and nothing said: no problem")
+    with tempfile.TemporaryDirectory() as tmp:
+        logs = {"out": "\n".join([head, mark, reads, meter(players=0)]), "s0000": "\n".join([head, no_fleet, head, mark, reads, started, meter()]),
+                "s0001": "\n".join([head, mark, reads, started, meter()])}
+        run, grid = local_mesh(tmp, logs=logs)
+        (run / "run.json").write_text(json.dumps({"blocks": both}))
+        with quiet() as (out, _):
+            mesh.main(["switches", "--run", str(run)])
+        check("switches: blocks.editServerReads asked: 3 of 3 servers" in out.getvalue() and "switches: every server says what the payload asked" in out.getvalue(),
+              f"a local mesh's logs, read from each server's last start: {out.getvalue()}")
+        (run / "local" / "s0001" / "server.log").write_text("\n".join([head, mark, reads, started, refused, meter()]) + "\n")
+        equal(exits(mesh.main, ["switches", "--run", str(run)]), 1, "a server on which a switch does nothing: the exit is 1")
+        with quiet() as (out, _):
+            try:
+                mesh.main(["switches", "--run", str(run), "--json"])
+            except SystemExit:
+                pass
+        check("switches: NOT AS ASKED: s0001: CK refused its read as itself (ORG_TOKEN_NOT_ALLOWED 1" in out.getvalue() and '"problems": ["s0001: CK refused' in out.getvalue(),
+              f"and it is named, on a line and in --json: {out.getvalue()}")
+        (run / "run.json").write_text(json.dumps({"blocks": {}}))
+        equal(exits(mesh.main, ["switches", "--run", str(run)]), 1, "a payload that asked for neither, on servers that say both: told, exit 1")
+    # `watch` shows the rows left alone after an edit on a line of their own, with the most a server may remember.
+    with tempfile.TemporaryDirectory() as tmp:
+        held = " feat11[editReplacedLeft=1 editReplacedKeptNow={} editHeardNoted=4 editHeardLeft=2 editHeardKeptNow={}]"
+        logs = {"out": meter(players=0), "s0000": meter(extra=held.format(210, 3)), "s0001": meter(extra=held.format(40, 0))}
+        run, _ = local_mesh(tmp, logs=logs)
+        with quiet() as (out, _):
+            mesh.main(["watch", "--run", str(run), "--all"])
+        check("-- rows a read left alone after an edit (feat11), in the meter lines since the reading before: after an own edit 2, after a heard one 4; heard edits noted 8; "
+              "remembered now: own 250 (most on one server 210 of 65,536, 0.3%, s0000), heard 3 (most on one server 3 of 65,536, 0.0%, s0000)" in out.getvalue(),
+              f"watch's line for feat11: {out.getvalue()}")
+        equal(mesh.held_line({"seamWaits": {"sum": 3, "worst": 3, "worstServer": "s0000", "servers": 1}}), "", "and none on a mesh whose jars have no feat11")
 
 
 def test_hosts():
@@ -870,6 +1005,61 @@ def test_holdlog():
             check("sendsDeferred 47, sendsFailed 1, messagesDropped 3; servers that failed a send: s0000; most deferred: s0000 42, s0001 5" in text2,
                   f"the socket's counts: what the window added over the servers, and who failed a send: {text2[text2.find('what the sessions'):][:300]}")
         check("what the stored-edits agent's watch file calls trouble: 0" in text and "orders that ran out (should be none) 0" in text, "the stored edits' own lines counted, and nothing called trouble")
+        check("CK's mark: no `editMarked` in the window's `feat8[...]`" in text and "rows a read left alone after an edit: no `feat11` group in the window" in text
+              and "a server's own reads (`blocks.editServerReads`): 0 of 3 servers say they read as themselves" in text and "hub calls" not in text and "`feat10`" not in text,
+              f"a jar from before the two switches: the report says what it lacks and prints no line for a group it has not: {text[text.find('### Block cache'):][:900]}")
+        # The jar of 2026-12-06: the mark, a server's own reads, the rows left alone after an edit (feat11) against
+        # the most a server may remember, edits sent again, the sign-in line, the hubs and the order of writes.
+        # s0001 runs an older jar (a mesh may mix jars during a roll): its lines have none of it and are still read.
+        with tempfile.TemporaryDirectory() as tmp3:
+            head = "[11:59:00] [main/INFO]: Loading Minecraft 26.3 with Fabric Loader 0.19.5"
+            mark = "[11:59:02] [Server thread/INFO]: Crowded Kingdoms server: reads of stored edits ask from CK's mark of how far the read before was complete (blocks.editCompleteThrough)"
+            reads = "[11:59:03] [Server thread/INFO]: Crowded Kingdoms server: reads stored block edits as itself, with its org token, where Crowded Kingdoms takes that"
+            started = "[11:59:04] [Server thread/INFO]: Stored block edits: this server reads its own ground as it starts, as itself: 9 areas"
+            refused = ("[12:00:05] [crowdedkingdoms-edits/INFO]: Stored block edits: Crowded Kingdoms does not let this server read them as itself here (ORG_TOKEN_NOT_ALLOWED; an "
+                       "Application API from v2.101.0 takes an org token that holds fleet:session)")
+
+            def newer(at, kept=210, heard=3, calls=10, full=0, lined=1):
+                extra = (f" hubs[calls={calls} told=0 unanswered=0 toldBy=- unansweredBy=- startFailed=0 startFailedBy=- full={full} fullBy={'player:' + str(full) if full else '-'}]"
+                         " feat8[editLate=0 editLateMsNow=0 editMissed=0 editSentAgain=1 editNotHeld=0 editFailed=0 editReadsFor=0 editReadsNotMade=2 editMarked=5 editOwnRule=1"
+                         " editBehindMark=0 editBehindMarkMsNow=0]"
+                         " feat10[orderWrites=4 orderWaits=2 orderWaitMaxUs=4000 orderGives=3 orderTakenBack=0 orderHeld=3 orderHeldMaxUs=250000 orderWentOn=0]"
+                         f" feat11[editReplacedLeft=1 editReplacedKeptNow={kept} editHeardNoted=4 editHeardLeft=2 editHeardKeptNow={heard}]")
+                groups = late()
+                groups[3] = {"moves": 9, "dropShared": 7, "dropKept": 1, "dropRefused": 0}
+                return meter(at=at, feat=groups, extra=extra).replace("codes=-]", f"codes=- lined={lined} ticketed=0 early=0]")
+
+            logs3 = {"s0000": "\n".join([head, mark, reads, started, newer("12:00:00", calls=10), refused, newer("12:00:10", calls=25, full=2, lined=4)]),
+                     "s0001": "\n".join([meter(at="12:00:00", feat=late()), meter(at="12:00:10", feat=late())]),
+                     "out": "\n".join([head, mark, reads, newer("12:00:00", kept=0, heard=0), newer("12:00:10", kept=0, heard=65536, lined=4)])}
+            _, grid3 = local_mesh(tmp3, logs=logs3)
+            folder3 = Path(tmp3) / "logs"
+            folder3.mkdir()
+            for sid, body in logs3.items():
+                (folder3 / f"{sid}.log").write_text(body + "\n")
+            rows3, under3, over3, stopped3 = holdlog.read_window(grid3, folder3, "12:00:00", "12:00:59")
+            equal((rows3["s0001"]["lines"], "editHeardKeptNow" in rows3["s0001"]["now"], rows3["s0000"]["now"]["editReplacedKeptNow"], rows3["s0000"]["sum"]["editHeardNoted"],
+                   rows3["s0000"]["switches"]["startAreas"], rows3["s0000"]["switchesInWindow"]["refusedCodes"]), (2, False, 210, 8, 9, {"ORG_TOKEN_NOT_ALLOWED": 1}),
+                  "an older server's meter line without feat11 is read as before; a newer one's feat11, and what its log says of the switches")
+            text3 = "\n".join(holdlog.report(grid3, rows3, under3, over3, stopped3, "12:00:00", "12:00:59"))
+            part = text3[text3.find("### Block cache"):text3.find("### Players a handoff lost")]
+            check("CK's mark (`blocks.editCompleteThrough`): 2 of 3 servers say they read from it; reads that asked from the mark 20, checks by the server's own rule 4, "
+                  "**rows behind the mark (`editBehindMark`, must read 0): 0**" in part, f"CK's mark: {part}")
+            check("a server's own reads (`blocks.editServerReads`): 2 of 3 servers say they read as themselves; 1 read their own ground as they started (9 areas); "
+                  "**CK refused a server's read in the window: 1 time(s) on 1 server(s)** (ORG_TOKEN_NOT_ALLOWED 1: s0000), taken again 0; the switch on with no fleet session on 0; "
+                  "reads made for another server (`editReadsFor`) 0, not made because it read its own (`editReadsNotMade`) 8." in part, f"a server's own reads: {part}")
+            check("rows a read left alone after an edit (`feat11`, on 2 of 3 servers): after an own edit 4, after a heard one 8; heard edits noted 16; "
+                  "**own edits remembered: most on one server 210 of 65,536 (0.3%, s0000), at the window's end 210 in all; heard edits remembered: most on one server 65,536 of "
+                  "65,536 (100.0%, out), at the window's end 65,539 in all**" in part, f"feat11, with the most a server may remember beside what it remembers: {part}")
+            check("edits CK held none of when they were looked up: sent again 4, still not held after three tries (`editNotHeld`) 0" in part, "edits sent again")
+            check("out: as many heard edits remembered as it may hold (65,536)" in part and "s0000: CK refused its read as itself 1 time(s)" in part
+                  and "what the stored-edits agent's watch file calls trouble: 2" in part, f"a server that is full, and one CK refused, are trouble: {part}")
+            check("lined 6, ticketed 0, early 0" in text3, "the sign-in line's counts, since the window began")
+            check("hub calls (startFailed: a hub that could not start; full: the app's compute ceiling, where a player is told the world is full; both should read 0): "
+                  "calls 15, told 0, unanswered 0, startFailed 0, full 2; servers with a start that failed or the ceiling met: s0000" in text3, f"the hubs' calls: {text3[text3.find('- hub calls'):][:300]}")
+            check("stacks players threw (`feat4`): shared 28, kept on their own server's ground because the region was full (`dropKept`) 4, refused 0" in text3, "thrown stacks, and those a full region left where they fell")
+            check("things given to the world 12, answered for by CK 12, taken back 0, **records that went on with a give unanswered (`orderWentOn`, should read 0): 0**; "
+                  "longest hold 250 ms (" in text3, f"the order of the world's writes: {text3[text3.find('(`feat10`)') - 60:][:300]}")
         seam = holdlog.seam_lines("\n".join([
             "[11:59:00] [Server thread/INFO]: Crowded Kingdoms server: warmed up for the first player from another server in 140 ms (a ghost and a copy made and taken away)",
             "[12:00:01] [Server thread/WARN]: Crowded Kingdoms redstone seam: s0001's tick 900 was late: tick 901 went on without it after 200 ms; it is not waited for until it has kept up for 80 ticks",
@@ -2018,7 +2208,7 @@ def test_ladder_walk():
 
 
 SECTIONS = {
-    "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_look, test_boxes, test_watch, test_watch_places,
+    "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_switches, test_hosts, test_bots, test_look, test_boxes, test_watch, test_watch_places,
              test_down, test_remote_stop, test_stage],
     "holdlog": [test_holdlog],
     "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],

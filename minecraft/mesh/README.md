@@ -79,6 +79,11 @@ Read "The rules" first. A run starts when its owner says so and says what it may
 - `execInstances(appId, heldBack: true)` is empty. A hub that cannot start answers every call Unavailable: on
   2026-12-02 the `names` hub refused 46,431 calls of a run that had not looked.
 - The app's stored rows (`voxelUpdateCount`), which every server reads back as its ground.
+- With `payload --edit-complete-through` or `--edit-server-reads`: every API instance that takes players is at
+  v2.97.0 (the mark) or v2.101.0 (a server's own reads) or later. `payload --versions-cmd` reads that and refuses
+  an older tier ("The next mesh: both stored-edit switches", below).
+- The organization's compute ceiling, where it has one, leaves room for the run's players. At the ceiling a
+  joining player is told the world is full, and the meter counts it (`hubs[... full=]`, which `holdlog.py` prints).
 - The provider lists no machine of yours, and nobody else loads the organization.
 
 **The run, as it went** (minutes from the word; `source mesh-2026-12-02/env.sh` with `SIZE=9`, then `SIZE=100`):
@@ -103,6 +108,54 @@ finish                                     # 150: bots stopped at once, servers 
 vms_down                                   # 155: every machine and both state files; then read the provider's own list
 read_hold hold 18:35:23 19:20:23           # afterwards, from the copied logs: holdlog.py and the seam by direction
 ```
+
+**The next mesh: both stored-edit switches.** The mod has two switches for how a server reads the app's stored
+edits. Both are off in the mod unless a server's config sets them, and the next mesh sets both:
+`blocks.editCompleteThrough` (a read asks from the mark CK answers with; cks-minecraft-mod PR 100) and
+`blocks.editServerReads` (a server reads as itself, with the org token that opens its fleet session, so it reads
+with no player on it and no neighbour reads for it; PR 128). No mesh has run with either. The recipe is the second
+mesh's with one variable set:
+
+```
+export PAYLOAD_EXTRA="--edit-complete-through --edit-server-reads --versions-cmd $VERS"
+```
+
+- **At the payload.** A jar without a switch is refused. `--edit-server-reads` without a fleet session is refused:
+  the mod says the switch does nothing then and reads with players' tokens. With `--versions-cmd` a tier whose
+  API is older than a switch needs is refused (the instances that take players, from the command's `api-instance
+  <name> <status> ... v<version>` lines). Without the command, or with one that names no version, the payload's
+  last lines say `NOT CHECKED` for each switch. `run.json` keeps what was read (`tier`).
+- **After every start: `mesh.py switches --run $RUN`** (`up_mesh` runs it). It reads what each server's log says
+  since its start. Wanted: every server says it reads from CK's mark and as itself; every game server read its
+  own ground as it started (a cell of 12 chunks is four to nine areas; the default server's ground has no bound
+  and it reads none then); CK refused no read. It names each server on which a switch does nothing and exits 1:
+  a jar or a config without the switch, no fleet session, an API that does not answer the mark, a read CK
+  refused the server (`ORG_TOKEN_NOT_ALLOWED`: an API before v2.101.0; `FORBIDDEN`: a token without
+  `fleet:session`, or an archived app; `SCOPE_MISSING`: an app outside the token's list). The jar's first start,
+  on eleven machines, is where to find that out.
+- **During the run** `watch` has a line for the rows left alone after an edit, with the most a server may
+  remember beside what the fullest one remembers.
+
+What to read afterwards, to decide the two defaults. All of it is in `holdlog.py`'s part "Block cache and stored
+edits":
+
+| | What the report says | A reason to leave the switch off |
+| --- | --- | --- |
+| The mark | `rows behind the mark (editBehindMark, must read 0)` | Anything but 0: CK stored a row later than its mark allowed. Tell the platform the same day |
+| | Servers that say they read from it; reads that asked from the mark (`editMarked`); checks by the server's own rule (`editOwnRule`) | Fewer than all the servers, or no read from the mark: the run did not measure it. No check at all (a hold under half an hour): the mark was used and never checked, which decides nothing |
+| | Rows read, against the second mesh's (about a million rows read in its 45-minute hold) | No fewer rows for the same load: the mark buys nothing here |
+| | `missed`, `late`, un-echoed edits | Edits only a whole read brought (`editMissed`) above 0 |
+| A server's own reads | Servers that say they read as themselves, and that read their own ground as they started | Fewer than all: not measured |
+| | `CK refused a server's read in the window` | Any: the tier or the token does not take it, and that server ran the old way for half an hour |
+| | Reads made for another server (`editReadsFor`, and `read for another server` in the reads' own lines). The second mesh made 521 of them, 1,211,745 rows, in the first two minutes of its join | Anything but 0 with no refusal: a neighbour still read for a server that reads its own |
+| | `reads failed`; edits waiting for their chunks at the window's end; five-minute lines of waiting edits | Failed reads in number where the second mesh had few: one org token now asks for every server. Waiting edits that do not go down: a server has its ground before its first player and puts it in as chunks load |
+| Both | The pace lines, against the second mesh's 97 of 100 servers that kept both | Fewer servers keep both lines at the same load |
+
+Two more lines of that part are of no switch and are read all the same. `rows a read left alone after an edit
+(feat11)` gives, for own edits and for heard ones, the most one server remembered against the 65,536 it may: a
+server at 65,536 drops its oldest and is listed as trouble. A count above 0 of rows left alone is no fault: it is
+a row CK stored late, seen on a tier for the first time, and worth telling the platform. `edits CK held none of`
+counts the edits sent again.
 
 **What it loads.** 30 players a server, each in the cell it joined and 48 blocks over its lines (`--reach 48
 --inset 8 --rise 3`). A fifth of the bots each role. Blocks, mobs and items act 12 times a bot a minute; fluids
@@ -333,7 +386,26 @@ are not. Refused on a jar without the switch, and `run.json` says how the run st
 server's config (cks-minecraft-mod PR 100, off in the mod unless said): a read of stored edits asks from the mark
 the Application API answers with (`completeThrough`, v2.97.0 and later), and each area is still read by the
 server's own rule every half hour as a check. Refused on a jar without the switch; `run.json` says it under
-`blocks`. The mod's owner asked that the next mesh sets it (2026-12-03); no mesh has run with it yet.
+`blocks`. The mod's owner asked that the next mesh sets it (2026-12-03); no mesh has run with it yet. On live CK,
+`--versions-cmd <command>` has the tier's API read first: an instance that takes players and is older than
+v2.97.0 refuses the payload, because on it every server is refused the field once and reads by its own rule.
+
+**A server reads stored edits as itself: `payload --edit-server-reads`.** `blocks.editServerReads` in every
+server's config (cks-minecraft-mod PR 128, off in the mod unless said): a server reads the app's stored edits
+with the org token that opens its fleet session. It reads with no player on it, it reads its own ground as it
+starts where the cluster's map bounds that ground (every game server of a mesh), and no neighbour reads for it.
+Refused on a jar without the switch, and refused without a fleet session (`--session-mode home` or `everywhere`,
+or `--cluster-json '{"fleetSession": false}'`), where the mod says the switch does nothing. The Application API
+takes an org token for this read since v2.101.0: `--versions-cmd` refuses an older tier, and without it the
+payload says `NOT CHECKED`. The token needs `fleet:session` and the app in its list, which nothing here checks
+before the servers start. No mesh has run with it yet.
+
+**What the servers say of the switches: `mesh.py switches --run $RUN`.** After an `up`, one line for each switch:
+how many servers say it is on, how many read their own ground as they started, how many CK refused. A server on
+which a switch that the payload asked for does nothing is named (`NOT AS ASKED`), and so is one that says a
+switch is on that the payload did not ask for; the exit is then 1. It reads each server's log from its last
+start, on a local mesh from its folder and otherwise over Tailscale SSH, and changes nothing. `--json` adds what
+each server said.
 
 **A look.** `mesh.py look --run $RUN --versions-cmd <command>` prints in a dozen lines what a join or a hold needs
 looked at: how many play; how evenly they stand (least, middle, most, and every server more than half again over
@@ -351,9 +423,13 @@ is put down to (what the meter line names, the ticks of 100 ms or more in its te
 of each, the block cache's hand-overs of a millisecond or more, seam waits and writes too short to be one tick,
 the players when there were 80 or more, and what the mean tick was made of); the default server apart; the long
 ticks counted and summed by cause, a server; fluids stored as sources (`feat9`); the block cache and stored
-edits; players left standing on a closed connection, tokens that ran out, lookups that failed; fleet sessions and
-sign-ins; the seam (let-gos with and without the neighbour's own long tick, the head room's cuts, the warm-up);
-the servers by place. `--seam-rounds <the mod's tools/seam-rounds.py>` adds the rings' rounds, `--fleet-watch
+edits (the reads, CK's mark, a server's own reads and any CK refused, the rows a read left alone after an edit
+with the most a server may remember, `feat11`, and edits sent again); players left standing on a closed
+connection, tokens that ran out, lookups that failed; fleet sessions and sign-ins, with CK's sign-in line, the
+hubs' calls (a hub that could not start, the compute ceiling), stacks a full region left on their server's
+ground and the order of the world's writes (`feat10`); the seam (let-gos with and without the neighbour's own
+long tick, the head room's cuts, the warm-up); the servers by place. A group or a key an older jar does not
+write is said as missing and the rest is read: a mesh may hold two jars during a roll. `--seam-rounds <the mod's tools/seam-rounds.py>` adds the rings' rounds, `--fleet-watch
 <script>` the fleet agent's own report, `--json` writes the rows. It judges the game servers and reports the
 default server apart, which the ladder's own verdict does not. Give it a window that is fixed before the hold
 starts (the ladder's): two servers missed lines minutes outside the second mesh's.
@@ -909,5 +985,8 @@ runs it on the mod's in-memory CK: `up`, `bots --start`, `watch`, `stage`, `scen
 on it (`CK_MC_LOAD` names the load client's binary). `plan --local-port` and `CK_MC_CONTROL_PORT` keep two local
 meshes on one machine apart: look at what is listening before you start one. `down` waits for each local server to
 be gone (`--wait`, 60 s) and keeps the pid file of one that is not, so that `up` does not start a second server
-beside it; `--kill` ends it. Build the jar in a worktree of your own, and never run `gradlew --stop` on a shared
+beside it; `--kill` ends it. A payload's switches can be checked this way with no machine: `payload --fake
+--edit-complete-through --edit-server-reads`, `up`, `switches`. The in-memory CK keeps an edit log only when
+asked (`payload --flag=-Dcrowdedkingdoms.server.fakeEditLog=true`); with it a server started over rows reads
+them as itself with nobody online. Build the jar in a worktree of your own, and never run `gradlew --stop` on a shared
 machine: it stops every Gradle daemon there, and other people's servers run inside them.
