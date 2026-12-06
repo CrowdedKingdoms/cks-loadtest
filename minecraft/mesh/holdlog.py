@@ -14,9 +14,12 @@ clock, one day). It prints markdown:
   largest part of each, the block cache's hand-overs of a millisecond or more in them, and how many players the
   server held;
 - the long ticks counted and summed by cause, a server;
-- fluids stored as sources (`feat9`, the mod's PR 61), the block cache and the stored edits;
+- fluids stored as sources (`feat9`, the mod's PR 61), the block cache and the stored edits: the reads, CK's mark
+  (`blocks.editCompleteThrough`), a server's own reads (`blocks.editServerReads`), the rows a read leaves alone
+  after an edit (`feat11`, each server's fullest count against the most it may hold), edits sent again;
 - players a closed connection kept (the mod's PR 56), tokens that ran out, lookups that failed;
-- fleet sessions and sign-ins, the seam, the servers by place;
+- fleet sessions and sign-ins, the hubs' calls, the order of the world's writes (`feat10`), the seam, the servers by
+  place;
 - the rings' rounds, when the mod's `tools/seam-rounds.py` is named, and the fleet agent's own report, when its
   script is.
 
@@ -279,6 +282,10 @@ def read_window(grid, folder, start, end):
                "loadedHere": sum(1 for line in text.splitlines() if "chunks for more than 300 s" in line and "loaded here" in line and start <= line[1:9] <= end),
                "longEdit": sum(1 for tick in ticks if "edit-loader" in tick["parts"]),
                "readLines": mesh.edit_reads("\n".join(line for line in text.splitlines() if "block edits in area" in line and start <= line[1:9] <= end)) or {},
+               # Said once, as a server starts: read from its last start, wherever the window begins. A read CK refused the
+               # server is said when it happens: counted in the window.
+               "switches": mesh.switch_said(mesh.since_start(text)),
+               "switchesInWindow": mesh.switch_said("\n".join(line for line in text.splitlines() if "as itself" in line and start <= line[1:9] <= end)),
                "tokenExpired": sum(1 for line in text.splitlines() if "app token expired" in line and start <= line[1:9] <= end),
                "lookupsFailed": sum(1 for line in text.splitlines() if "Could not resolve hostname" in line and start <= line[1:9] <= end)}
         for tick in ticks:
@@ -303,7 +310,7 @@ def read_window(grid, folder, start, end):
                 peers = {beside[side]: slots[beside[side]] for side in ("west", "east", "north", "south") if beside.get(side) and slots.get(beside[side])}
                 why = attribute(m, slots.get(sid), peers, ticks, slow)
                 (under if m["tps"] < mesh.SLOW_TPS else over).append((m["at"], sid, m["tps"], m["p95"], m["max"], m["players"], why))
-        for name in ("fleet", "signin"):
+        for name in ("fleet", "signin", "hubs"):
             first, last = (m["groups"].get(name) or {} for m in (meters[0], meters[-1]))
             for key, value in last.items():
                 row["since"][f"{name}.{key}"] = value if key in mesh.NOW.get(name, ()) or mesh.READING.search(key) else value - first.get(key, 0)
@@ -437,6 +444,57 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
                + f", most on one server in the window {max((r['most'].get('editWaitingNow') or 0) for r in everyone.values()):,}; late {total('editLate')}, missed {total('editMissed')}, "
                f"un-echoed {total('editUnechoed')} (now {total('editUnechoedNow', 'now')})")
 
+    def has(key, where="sum"):
+        return sum(1 for r in everyone.values() if key in r[where])
+
+    def most(key, where="most"):
+        value, sid = max(((r[where].get(key) or 0, sid) for sid, r in everyone.items()), default=(0, "-"))
+        return value, sid
+
+    # CK's mark (blocks.editCompleteThrough, the mod's PR 100): off in the mod unless a payload asks.
+    marked = sum(1 for r in everyone.values() if r["switches"]["mark"])
+    unanswered = sorted(sid for sid, r in everyone.items() if r["switches"]["markUnanswered"])
+    if has("editMarked"):
+        out.append(f"- CK's mark (`blocks.editCompleteThrough`): {marked} of {len(everyone)} servers say they read from it; reads that asked from the mark "
+                   f"{total('editMarked', 'sum', everyone):,}, checks by the server's own rule {total('editOwnRule', 'sum', everyone):,}, **rows behind the mark "
+                   f"(`editBehindMark`, must read 0): {total('editBehindMark', 'sum', everyone):,}**, the furthest {most('editBehindMarkMsNow')[0]:,} ms"
+                   + (f"; CK does not answer the mark on {', '.join(unanswered[:12])}" if unanswered else ""))
+    else:
+        out.append("- CK's mark: no `editMarked` in the window's `feat8[...]` (a jar from before 2026-12-03, or the meter off)")
+    # A server's own reads (blocks.editServerReads, PR 128). The meter has no count of the pages a server asked as
+    # itself: what it says of them is in its log, and in the reads its neighbours no longer make for it.
+    reading = sum(1 for r in everyone.values() if r["switches"]["reads"])
+    started = [r for r in everyone.values() if r["switches"]["startRead"]]
+    no_fleet = sorted(sid for sid, r in everyone.items() if r["switches"]["readsNoFleet"])
+    refused = sorted(sid for sid, r in everyone.items() if r["switchesInWindow"]["readsRefused"])
+    codes = collections.Counter()
+    for r in everyone.values():
+        codes.update(r["switchesInWindow"]["refusedCodes"])
+    out.append(f"- a server's own reads (`blocks.editServerReads`): {reading} of {len(everyone)} servers say they read as themselves; {len(started)} read their own "
+               f"ground as they started ({sum(r['switches']['startAreas'] for r in started):,} areas); **CK refused a server's read in the window: "
+               f"{sum(r['switchesInWindow']['readsRefused'] for r in everyone.values())} time(s) on {len(refused)} server(s)**"
+               + (f" ({', '.join(f'{code} {count}' for code, count in sorted(codes.items()))}: {', '.join(refused[:12])})" if refused else "")
+               + f", taken again {sum(r['switchesInWindow']['readsAgain'] for r in everyone.values())}; the switch on with no fleet session on {len(no_fleet)}"
+               + (f" ({', '.join(no_fleet[:12])})" if no_fleet else "")
+               + f"; reads made for another server (`editReadsFor`) {total('editReadsFor', 'sum', everyone):,}, not made because it read its own "
+               f"(`editReadsNotMade`) {total('editReadsNotMade', 'sum', everyone):,}. The meter does not count the pages a server asked as itself")
+    # The row a read leaves alone for 35 seconds after an edit (feat11, PRs 130 and 132): a server remembers up to
+    # mesh.HELD_CAP edits of each kind, and one that is full judges the rows of the edits it dropped as before.
+    if has("editHeardKeptNow", "now") or has("editReplacedKeptNow", "now"):
+        own, own_at = most("editReplacedKeptNow")
+        heard, heard_at = most("editHeardKeptNow")
+        reporting = max(has("editHeardKeptNow", "now"), has("editReplacedKeptNow", "now"))
+        out.append(f"- rows a read left alone after an edit (`feat11`, on {reporting} of {len(everyone)} servers): after an own edit "
+                   f"{total('editReplacedLeft', 'sum', everyone):,}, after a heard one {total('editHeardLeft', 'sum', everyone):,}; heard edits noted "
+                   f"{total('editHeardNoted', 'sum', everyone):,}; **own edits remembered: most on one server {own:,} of {mesh.HELD_CAP:,} ({100 * own / mesh.HELD_CAP:.1f}%"
+                   f"{', ' + own_at if own else ''}), at the window's end {total('editReplacedKeptNow', 'now', everyone):,} in all; heard edits remembered: most on one server {heard:,} of "
+                   f"{mesh.HELD_CAP:,} ({100 * heard / mesh.HELD_CAP:.1f}%{', ' + heard_at if heard else ''}), at the window's end {total('editHeardKeptNow', 'now', everyone):,} in all**")
+    else:
+        out.append("- rows a read left alone after an edit: no `feat11` group in the window (a jar from before 2026-12-06, or the meter off)")
+    if has("editSentAgain"):
+        out.append(f"- edits CK held none of when they were looked up: sent again {total('editSentAgain', 'sum', everyone):,}, still not held after three tries "
+                   f"(`editNotHeld`) {total('editNotHeld', 'sum', everyone):,}")
+
     lines_of = {name: sum(r["editLines"][name] for r in everyone.values()) for _, name in EDIT_LINES}
     out.append("- lines kept: " + ", ".join(f"{name} {count:,}" for name, count in lines_of.items()) + f"; five-minute lines that name a chunk `loaded here` (a defect): "
                f"{sum(r['loadedHere'] for r in everyone.values())}; long ticks the reads had a part in (`edit-loader=`): {sum(r['longEdit'] for r in everyone.values())}")
@@ -446,12 +504,18 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
                                   ("cacheQueueMaxUs", 1_000, "the cache's append of 1 ms or more"), ("editLateMsNow", 30_000, "an edit 30 s or more behind its read")):
             if (r["most"].get(key) or 0) >= limit:
                 trouble.append(f"{sid}: {words} ({(r['most'][key]) / 1000:.1f} ms)")
-        for key, words in (("editMissed", "edits only a whole read brought"), ("fluidOrderRanOut", "orders that ran out"), ("fluidAreasRanOut", "areas whose order ran out")):
+        for key, words in (("editMissed", "edits only a whole read brought"), ("fluidOrderRanOut", "orders that ran out"), ("fluidAreasRanOut", "areas whose order ran out"),
+                           ("editBehindMark", "rows CK recorded later than its mark allows"), ("editNotHeld", "edits CK still held none of after three tries")):
             if r["sum"].get(key):
                 trouble.append(f"{sid}: {words} {r['sum'][key]}")
         for key, words in (("editPeersOldNow", "linked servers on an older jar"), ("fluidPeersOtherNow", "linked servers that store fluids the other way")):
             if r["now"].get(key):
                 trouble.append(f"{sid}: {words} {r['now'][key]}")
+        for key, words in (("editReplacedKeptNow", "own edits"), ("editHeardKeptNow", "heard edits")):
+            if (r["most"].get(key) or 0) >= mesh.HELD_CAP:
+                trouble.append(f"{sid}: as many {words} remembered as it may hold ({mesh.HELD_CAP:,}): the oldest are dropped, and their rows judged as before the rule")
+        if r["switchesInWindow"]["readsRefused"]:
+            trouble.append(f"{sid}: CK refused its read as itself {r['switchesInWindow']['readsRefused']} time(s)")
     out.append(f"- what the stored-edits agent's watch file calls trouble: {len(trouble)}" + ("".join(f"\n  - {line}" for line in trouble[:40]) + (f"\n  - ... and {len(trouble) - 40} more" if len(trouble) > 40 else "")))
 
     out.append("\n### Players a handoff lost, tokens, lookups\n")
@@ -489,6 +553,31 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
         out.append("- what the sessions' sockets did not take: no `sendsDeferred` in the window's `fleet[...]` (a jar from before 2026-12-06, or no fleet session)")
     out.append("- sign-ins: " + ", ".join(f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in ("signin.sent", "signin.ok", "signin.told", "signin.retried", "signin.gaveUp",
                                                                                                              "signin.openFailed", "signin.waitedMs")))
+    # The sign-in line and the sign-in made ahead of the old one's end (the mod's jars of 2026-12-04 and 2026-12-06).
+    line_keys = ("signin.lined", "signin.ticketed", "signin.early")
+    if any(key in r["since"] for r in everyone.values() for key in line_keys):
+        out.append("- CK's sign-in line and early sign-ins (lined: answers that named a place in the line; ticketed stays 0 while `signIn.queueTicket` is off; early: "
+                   "sessions changed over ahead of a sign-in's 23 hours, 0 on a shorter run): "
+                   + ", ".join(f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in line_keys))
+    # The hubs' calls (hubs[...], since each server started): a hub that could not start, and the app's compute ceiling,
+    # at which a player is told the world is full (the mod's PR 127).
+    hub_keys = ("hubs.calls", "hubs.told", "hubs.unanswered", "hubs.startFailed", "hubs.full")
+    if any(key in r["since"] for r in everyone.values() for key in hub_keys):
+        ceiling = sorted(sid for sid, r in everyone.items() if r["since"].get("hubs.full") or r["since"].get("hubs.startFailed"))
+        out.append("- hub calls (startFailed: a hub that could not start; full: the app's compute ceiling, where a player is told the world is full; both should read 0): "
+                   + ", ".join(f"{key.split('.')[1]} {total(key, 'since', everyone):,}" for key in hub_keys if any(key in r["since"] for r in everyone.values()))
+                   + f"; servers with a start that failed or the ceiling met: {', '.join(ceiling[:12]) or 'none'}")
+    # Stacks a player threw (feat4): shared through CK's region, or kept on the thrower's own server because the region
+    # holds as many as it may (the mod's PR 105).
+    if has("dropShared"):
+        out.append(f"- stacks players threw (`feat4`): shared {total('dropShared', 'sum', everyone):,}, kept on their own server's ground because the region was full "
+                   f"(`dropKept`) {total('dropKept', 'sum', everyone):,}, refused {total('dropRefused', 'sum', everyone):,}")
+    # The order of the world's writes and a player's record (feat10, the mod's jar of 2026-12-04 and its PR 119).
+    if has("orderGives"):
+        out.append(f"- the world's writes and a player's record (`feat10`): things given to the world {total('orderGives', 'sum', everyone):,}, answered for by CK "
+                   f"{total('orderHeld', 'sum', everyone):,}, taken back {total('orderTakenBack', 'sum', everyone):,}, **records that went on with a give unanswered "
+                   f"(`orderWentOn`, should read 0): {total('orderWentOn', 'sum', everyone):,}**; longest hold {most('orderHeldMaxUs')[0] / 1000:,.0f} ms"
+                   f"{' (' + most('orderHeldMaxUs')[1] + ')' if most('orderHeldMaxUs')[0] else ''}; records that waited for a write {total('orderWaits', 'sum', everyone):,}, the longest {most('orderWaitMaxUs')[0] / 1000:,.0f} ms")
 
     out.append("\n### Seam\n")
     steps = sorted((r["stepPct"], sid) for sid, r in game.items() if r["stepPct"] is not None)
