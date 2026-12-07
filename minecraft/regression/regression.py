@@ -9,7 +9,7 @@
     python minecraft/regression/regression.py all --west ... --east ... --player ...
 
 No arguments lists the tests. `all` runs every test and stops at the first failure. Hosts come from the flags or from
-SEAM_WEST, SEAM_EAST and SEAM_PLAYER. `blocks` with no player uses SeamBlock1207. `ride` with no player uses SeamRide1207. A test is a module beside this file with a run(session) function.
+SEAM_WEST, SEAM_EAST and SEAM_PLAYER. `blocks` with no player uses SeamBlock1207. `ride` with no player uses a new Seam name from ride.fresh_player. A test is a module beside this file with a run(session) function.
 
 The driver is scenario.py's ssh and Reach. The hotbar command passes the pair's own log and script file into
 Reach. Mesh callers still use /opt/mc-mesh/server.log and /opt/mc-mesh/steps.txt. This command does not open a
@@ -128,13 +128,16 @@ class Pair:
 
 
 def chosen_player(test, player):
-    """The name a run was given. `blocks` and `ride` with none use their own Seam player. The caller still checks the shape."""
+    """The name a run was given. `blocks` with none uses its own Seam player. `ride` with none uses a new one. The caller still checks the shape."""
     if player:
         return player
     if test == "blocks":
         return "SeamBlock1207"
     if test == "ride":
-        return "SeamRide1207"
+        spec = importlib.util.spec_from_file_location("seam_ride_player", HERE / "ride.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.fresh_player()
     return ""
 
 
@@ -157,7 +160,7 @@ def main(argv=None):
     parser.add_argument("--west", default=os.environ.get("SEAM_WEST", ""))
     parser.add_argument("--east", default=os.environ.get("SEAM_EAST", ""))
     parser.add_argument("--player", default=os.environ.get("SEAM_PLAYER", ""),
-                        help="existing Seam player (or SEAM_PLAYER). blocks defaults to SeamBlock1207; ride defaults to SeamRide1207")
+                        help="existing Seam player (or SEAM_PLAYER). blocks defaults to SeamBlock1207; ride with none uses a new Seam name")
     parser.add_argument("--until", default="C", type=str.upper, choices=["A", "B", "C"],
                         help="hotbar only: A fills every index, B replaces hotbar.3, C crosses. Default C.")
     args = parser.parse_args(argv)

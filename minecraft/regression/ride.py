@@ -1,10 +1,11 @@
 """One Seam player rides a horse from the west server onto the east server and is still on it.
 
-The saved place is west of the line (block x = 2000), so the login itself does not hand them across. A brand-new
-player has record version 0. Faults.relocated ignores relocate for that record, and there is no Faults line, so
-they log in at world spawn (about -4.5, 107, 8.5). That is still west of the line, so an x < 2000 check is not
-enough. When the login is not near x = 1900 and z = -30, `tp` puts them at x = 1990, z = -30, the stand `move`
-uses. The run requires that stand before `mount`.
+The saved place is west of the line (block x = 2000), so the login itself does not hand them across. With no
+`--player`, each run uses `fresh_player()` (`Seam` plus eight hex digits), a name that has no cluster record and no
+saved horse. A brand-new player has record version 0. Faults.relocated ignores relocate for that record, and there
+is no Faults line, so they log in at world spawn (about -4.5, 107, 8.5). That is still west of the line, so an
+x < 2000 check is not enough. When the login is not near x = 1900 and z = -30, `tp` puts them at x = 1990, z = -30,
+the stand `move` uses. The run requires that stand before `mount`.
 
 `mount <name> minecraft:horse saddle tame` is the jar's mount step: the horse is created at the player's feet,
 saddled and tamed, and they are seated. The dev scenarios name the type `minecraft:horse` and then `fly … ride`.
@@ -18,7 +19,17 @@ The run is a pass when those lines are in the logs and `things minecraft:horse` 
 `riders: <name>` on the east only. It fails if, during the ride, the west log shows `Headless client <name>:
 disconnected:`, or either log shows `<name> moved too quickly!` or `<name> moved wrongly!`, or `could not get on
 the`, or they arrive on foot (the east line lacks the vehicle, or a log says `arrive on foot`), or that horse
-UUID is still on the west. The cleanup `quit` is sent only after those checks.
+UUID is still on the west. `things` only lists loaded horses, so it can say 0 on both servers while a named
+player's record still has the horse (`with the vehicle they rode`). That login is `startRiding`, and the seat is
+wherever the horse was. `getoff` dismounts them, `console data remove entity <name> RootVehicle` drops the saved
+seat, and `console kill <uuid>` runs on both servers for that horse only. The UUID is one `things` lists with
+`riders: <name>`, or the vehicle from this run's `with the vehicle they rode` / startRiding login (this jar puts
+it on the following `view <name> … horse:<uuid>@` line, not on the phrase itself). `quit` saves the record
+without the horse. `relocate` is sent again, and the login the stand check reads is the next one. A fresh name
+has no record, so it logs in once. Before that login, that horse is removed the same way, and `things` must then
+omit it on both sides. A horse with no rider, or another rider, does not fail the run. `kill @e[type=minecraft:horse]`
+is not that removal: it leaves seam stand-ins that `things` still lists, and those are not this mount. After the
+checks, the same dismount and kill run, and then `quit` is sent.
 
 Steps before the cross go to /opt/mc/p4/steps.txt and are read from /opt/mc/p4/logs/latest.log. The east read
 uses /opt/mc/p5/steps.txt and /opt/mc/p5/logs/latest.log. Mesh callers still use /opt/mc-mesh/server.log and
@@ -27,6 +38,7 @@ lines were there.
 """
 
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -49,6 +61,8 @@ NEAR = 2
 WALK = 0.2158
 # How long the horse may take to leave the west and show up under the rider on the east.
 SETTLE = 20
+# The leave save is a CK write after `quit` returns. The next login must not read the old seat.
+SAVE_WAIT = 5
 # The east process of this pair. Its cwd is /opt/mc/p5, the same layout the west paths use for /opt/mc/p4.
 EAST_LOG = "/opt/mc/p5/logs/latest.log"
 EAST_STEPS = "/opt/mc/p5/steps.txt"
@@ -57,11 +71,15 @@ _POS = re.compile(
     r"has the following entity data:\s*\[(-?\d+(?:\.\d+)?)d?,\s*(-?\d+(?:\.\d+)?)d?,\s*(-?\d+(?:\.\d+)?)d?\]"
 )
 _VERSION0 = re.compile(r"record version 0(?:\D|$)")
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _HORSE = re.compile(
     r"Server script: thing minecraft:horse "
-    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}) "
+    rf"({_UUID}) "
     r".*; riders: ([^;]*);"
 )
+# `view <name> after horse:<uuid>@1`. Not the stand-in line, which is `standin minecraft:horse <uuid> on …`.
+_RIDDEN = re.compile(rf"horse:({_UUID})@")
+_UUID_ON_LINE = re.compile(_UUID)
 
 
 def _redact(text):
@@ -72,6 +90,17 @@ def _near(pos, x, z):
     return abs(pos[0] - x) <= NEAR and abs(pos[2] - z) <= NEAR
 
 
+def fresh_player():
+    """A Seam name this run has never logged in as: no cluster record and no saved horse.
+
+    Eight hex digits keeps it inside Seam plus 1–12 letters, digits, or underscores.
+    """
+    name = "Seam" + secrets.token_hex(4)
+    if re.fullmatch(r"Seam[A-Za-z0-9_]{1,12}", name) is None:
+        raise RuntimeError("the generated ride player is not a Seam name")
+    return name
+
+
 def run(session):
     name = session.player
     connected = False
@@ -80,17 +109,47 @@ def run(session):
     if problem:
         raise session.Failure(_redact(problem))
     east = _East(session)
+    # The horse from the last pass is on the east. Clear that step file too, before this run appends a kill there.
+    problem = isolate_steps(east.reach, [east.server])
+    if problem:
+        raise session.Failure(_redact(problem))
+    east.note()
     try:
-        # Drop a client left from an earlier run, then answer the age gate before this login. The saved place is on
-        # this side of the line: a login whose place is on the east is transferred at once, and that is not the
-        # cross this test makes.
+        # This player's loaded horse, when this run can already name it. The saved seat is not loaded until login.
+        _clear_horses(session, east, name)
+        # Drop a client left from an earlier run. The saved place is on this side of the line: a login whose place
+        # is on the east is transferred at once, and that is not the cross this test makes.
         session.step(f"quit {name}")
         session.step(f"age {name} 1990-04")
         session.step(f"relocate {name} {RELOCATE_X} {GROUND_Y} {STAND_Z}")
         # Set before the client step is sent, so a login that times out inside that step is still quit.
         connected = True
+        west_from = len(session.lines)
+        east_from = len(east.lines)
         session.step(f"client {name} {PORT}")
         session.wait(lambda text: f"Headless client {name}: playing on " in text, 60, f"{name} did not finish logging in")
+        if _restored_vehicle(session, east, name, west_from, east_from):
+            # This login already startRiding. Take the seat out of the record, then log in again for the stand.
+            try:
+                _release_ride(session, east, name)
+                _clear_horses(session, east, name)
+            finally:
+                try:
+                    session.step(f"quit {name}")
+                except Exception as error:
+                    print(f"could not quit {name}: {_redact(str(error))}", file=sys.stderr)
+                connected = False
+            # `quit` captures the player and saves that to CK after this step returns. relocate only
+            # moves Pos on the next read, so the read has to be the record this quit saved.
+            session.step(f"wait {SAVE_WAIT}")
+            session.step(f"relocate {name} {RELOCATE_X} {GROUND_Y} {STAND_Z}")
+            connected = True
+            west_from = len(session.lines)
+            east_from = len(east.lines)
+            session.step(f"client {name} {PORT}")
+            session.wait(lambda text: f"Headless client {name}: playing on " in text, 60, f"{name} did not finish logging in")
+            if _restored_vehicle(session, east, name, west_from, east_from):
+                raise session.Failure(f"{name} logged in with the vehicle they rode")
         y = _stand(session, name)
         mount_from = len(session.lines)
         # The horse is created at their feet. saddle and tame are the gear the dev horse scenario gives a mount.
@@ -109,11 +168,23 @@ def run(session):
             print(f"  {_redact(line)}", flush=True)
         _horse(session, east, name, walk_from)
     finally:
+        cleanup_error = None
         if connected:
+            try:
+                # The horse this run mounted is still on the east under the rider. Take them off it, drop the
+                # saved seat, and kill it before quit, so the next login is not seated on it.
+                _release_ride(session, east, name)
+                _clear_horses(session, east, name)
+            except Exception as error:
+                cleanup_error = error
             try:
                 session.step(f"quit {name}")
             except Exception as error:
                 print(f"could not quit {name}: {_redact(str(error))}", file=sys.stderr)
+        if cleanup_error is not None and sys.exc_info()[1] is None:
+            raise cleanup_error
+        if cleanup_error is not None:
+            print(f"could not remove the horse: {_redact(str(cleanup_error))}", file=sys.stderr)
 
 
 def _stand(session, name):
@@ -259,6 +330,163 @@ def _horse(session, east, name, walk_from):
                 f"{name} is not riding a horse on the east: {_redact(last_east)}"
                 + (f" west: {_redact(last_west)}" if last_west else ""))
         time.sleep(0.8)
+
+
+def _restored_vehicle(session, east, name, west_from, east_from):
+    """Whether this login's record still had the horse. The west line is enough; the east line is the handoff."""
+    phrase = "with the vehicle they rode"
+    session.pull()
+    for text in session.lines[west_from:]:
+        if phrase in text and name in text:
+            print(f"record: {_redact(text)}", flush=True)
+            return True
+    east.pull()
+    for text in east.lines[east_from:]:
+        if phrase in text and name in text:
+            print(f"record: {_redact(text)}", flush=True)
+            return True
+    return False
+
+
+def _release_ride(session, east, name):
+    """Dismount `name` and drop RootVehicle, on the server that still has them.
+
+    `getoff` is stopRiding. The record saved at quit is the live player, so a quit while they still ride keeps
+    the horse and the next login is startRiding. `console data remove entity <name> RootVehicle` clears that tag.
+    The player is on one side: a getoff on the other fails at once and is not an error.
+    """
+    west_off = _attempt(session, session.west, f"getoff {name}")
+    if west_off:
+        _attempt(session, session.west, f"console data remove entity {name} RootVehicle")
+    east_off = _attempt(east, east.server, f"getoff {name}")
+    if east_off:
+        _attempt(east, east.server, f"console data remove entity {name} RootVehicle")
+    if not west_off and not east_off:
+        print(f"could not dismount {name}", file=sys.stderr)
+
+
+def _attempt(io, server, line):
+    """Append one step. False when this server reports that step failed, or does not run it.
+
+    A missing player fails `getoff` in the same tick. Waiting that out on the normal step timeout holds the
+    other server's dismount until after the handoff.
+    """
+    start = len(io.lines)
+    try:
+        io.reach.append(server, line + "\n")
+    except RuntimeError as error:
+        raise io.Failure(_redact(str(error))) from error
+    except subprocess.TimeoutExpired as error:
+        raise io.Failure(f"tailscale ssh to the {server['id']} server timed out") from error
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        io.pull()
+        for text in io.lines[start:]:
+            if f"Server script: {line}" not in text:
+                continue
+            if text.rstrip().endswith("failed"):
+                print(f"could not run {line}: {_redact(text)}", file=sys.stderr)
+                return False
+            # The script logs the step, then runs it. A throw is a second line, in that same tick.
+            fail_by = time.time() + 2
+            while time.time() < fail_by:
+                io.pull()
+                for later in io.lines[start:]:
+                    if f"Server script: {line}" in later and later.rstrip().endswith("failed"):
+                        print(f"could not run {line}: {_redact(later)}", file=sys.stderr)
+                        return False
+                time.sleep(0.2)
+            return True
+        time.sleep(0.3)
+    print(f"could not run {line}: the server did not answer", file=sys.stderr)
+    return False
+
+
+def _line_vehicle_ids(text, name):
+    """UUIDs of `name`'s horse on one log line.
+
+    `with the vehicle they rode` and `startRiding` do not carry the UUID. The view line that follows does
+    (`horse:<uuid>@`). A `things` line counts when `riders:` names this player. A stand-in line does not.
+    """
+    if name not in text:
+        return set()
+    found = set()
+    for match in _RIDDEN.finditer(text):
+        found.add(match.group(1).lower())
+    if "with the vehicle they rode" in text or "startRiding" in text:
+        for match in _UUID_ON_LINE.finditer(text):
+            found.add(match.group(0).lower())
+    horse = _HORSE.search(text)
+    if horse and name in horse.group(2).split():
+        found.add(horse.group(1).lower())
+    return found
+
+
+def _vehicle_ids(session, east, name):
+    """Horse UUIDs this run has tied to `name`, from both logs read so far."""
+    session.pull()
+    east.pull()
+    found = set()
+    for text in list(session.lines) + list(east.lines):
+        found.update(_line_vehicle_ids(text, name))
+    return found
+
+
+def _listed_player_uuids(listed, known, name):
+    """UUIDs in this snapshot that are `name`'s horse: the current rider, or a vehicle UUID from this run."""
+    found = []
+    for _io, _side, horses, _summary in listed:
+        for uuid, riders, _text in horses:
+            if uuid in known or name in riders.split():
+                found.append(uuid)
+    return sorted(set(found))
+
+
+def _clear_horses(session, east, name):
+    """Kill this player's horse on both sides, and require `things` to stop listing it.
+
+    `getoff` has usually already cleared `riders:`, so the vehicle UUID from this run's login is what still
+    names the horse. A horse with no rider, or another rider, is left where it is. One pass that still leaves
+    this player's horse is sent again.
+    """
+    listed = _horse_snapshot(session, east)
+    for _ in range(2):
+        uuids = _listed_player_uuids(listed, _vehicle_ids(session, east, name), name)
+        if not uuids:
+            break
+        _kill_player_horses(listed, uuids)
+        listed = _horse_snapshot(session, east)
+    known = _vehicle_ids(session, east, name)
+    for io, side, horses, summary in listed:
+        print(f"horses on {side}: {_redact(summary)}", flush=True)
+        still = [uuid for uuid, riders, _text in horses if uuid in known or name in riders.split()]
+        if still:
+            raise io.Failure(f"{name}'s horse is still on the {side} ({', '.join(still)}): {_redact(summary)}")
+
+
+def _horse_snapshot(session, east):
+    """Each side's horses from one `things`, and the summary line."""
+    found = []
+    for io, side in ((session, "west"), (east, "east")):
+        horses, summary = _horses(io)
+        for _, _, text in horses:
+            print(f"horse on {side}: {_redact(text)}", flush=True)
+        found.append((io, side, horses, summary))
+    return found
+
+
+def _kill_player_horses(listed, uuids):
+    """`console kill <uuid>` for this player's horse on every side, then one second.
+
+    The same horse is a different UUID on each side of the seam, and a listing on one side can be the other
+    side's entity, so each UUID is sent to both. `kill @e[type=minecraft:horse]` is not used: it does not
+    remove seam stand-ins, and the horses it leaves are not this player's.
+    """
+    for uuid in uuids:
+        for io, _side, _horses, _summary in listed:
+            io.step(f"console kill {uuid}")
+    for io, _side, _horses, _summary in listed:
+        io.step("wait 1")
 
 
 def _horses(io):
@@ -471,6 +699,34 @@ def _invariants():
         raise RuntimeError("the seam stand show logged does not count as the stand")
     if _near((1990.5, 70.0, -29.5), RELOCATE_X, STAND_Z):
         raise RuntimeError("the seam stand counts as the relocate target")
+    name = "SeamRide"
+    mount = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    mirror = "11111111-2222-3333-4444-555555555555"
+    stand = "3d7832c5-7e24-41de-87ff-6054467840c7"
+    if _line_vehicle_ids(f"view {name} after horse:{mount}@1", name) != {mount}:
+        raise RuntimeError("the view line is not this player's horse")
+    if _line_vehicle_ids(f"view {name} after horse:{mirror}@1,horse:{mount}@1", name) != {mount, mirror}:
+        raise RuntimeError("a mirrored vehicle id on the view line was dropped")
+    phrase = f"{name} plays on west (joined, with the vehicle they rode)"
+    if _line_vehicle_ids(phrase, name) or _line_vehicle_ids(f"{name} ServerPlayer.startRiding:2293 ride", name):
+        raise RuntimeError("the vehicle phrase was read as a horse uuid")
+    standin = f"{name} standin minecraft:horse {stand} on west"
+    idle = (
+        "Server script: thing minecraft:horse "
+        f"{stand} in minecraft:overworld at 1999, 69, -108: not held; riders: none; rides: nothing"
+    )
+    other = (
+        "Server script: thing minecraft:horse "
+        f"{stand} in minecraft:overworld at 2000, 70, -112: not held; riders: SeamOther; rides: nothing"
+    )
+    ridden = (
+        "Server script: thing minecraft:horse "
+        f"{mount} in minecraft:overworld at 2012, 70, -31: not held; riders: {name}; rides: nothing"
+    )
+    if _line_vehicle_ids(standin, name) or _line_vehicle_ids(idle, name) or _line_vehicle_ids(other, name):
+        raise RuntimeError("a stand-in or another rider counts as this player's horse")
+    if _line_vehicle_ids(ridden, name) != {mount}:
+        raise RuntimeError("a horse with this rider was not counted")
 
 
 _invariants()
