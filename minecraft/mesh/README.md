@@ -420,10 +420,10 @@ second, so a ramp to 3,000 can meet the line. Now (`minecraft/cpp/CK-MC-LOAD.md`
 - **Told to wait:** the bot stays away for the time the words name and joins again then, never sooner. It uses
   up no retry and is not closed. It is given no ticket, as a player's client is given none: the place is CK's.
 - **Told the world is full:** the bot stops and is counted as told full, apart from the bots that failed. `bots
-  --full-retry SECONDS` has such bots join again that much later instead. Which of the two a mesh should run is
-  its owner's choice: with bots that stop, the players in play are the ceiling's own number and stay there; with
-  bots that come back, the run also measures how the world refills as players leave, and puts a join every so
-  many seconds for each waiting bot on a CK that is at its ceiling.
+  --full-retry SECONDS` has such bots join again that much later instead. The mesh's owner chose on 2026-12-06
+  that bots stop, which is the default: the players in play are then the ceiling's own number and stay there.
+  With bots that come back, a run would also measure how the world refills as players leave, and would put a
+  join every so many seconds for each waiting bot on a CK that is at its ceiling; nobody has asked for that.
 - **What to read.** `look` and `watch --with-bots` have one line from the load clients: how many bots wait in
   the line now, how many got in after waiting and how long that took on average and at the longest, how many
   were told busy, how many were told full. `holdlog.py` has the servers' side of it under "Fleet sessions and
@@ -453,7 +453,10 @@ held at login, joins turned away with a place and how long they were told to wai
 full), the hubs' calls (a hub that could not start, the compute ceiling), stacks a full region left on their server's
 ground and the order of the world's writes (`feat10`); the seam (let-gos with and without the neighbour's own
 long tick, the head room's cuts, the warm-up); the servers by place. A group or a key an older jar does not
-write is said as missing and the rest is read: a mesh may hold two jars during a roll. `--seam-rounds <the mod's tools/seam-rounds.py>` adds the rings' rounds, `--fleet-watch
+write is said as missing and the rest is read: a mesh may hold two jars during a roll. Not printed yet: `feat12`, the
+group the mod's jar writes since 2026-12-07 for the gate of a record that cannot be saved (packets asked, stacks
+weighed, things stopped); and `mesh.py payload` has no flag for that jar's `cluster.refuseTooBigTakes`
+(on by default) or for its `signIn.*` switches, so a mesh runs those at their defaults. `--seam-rounds <the mod's tools/seam-rounds.py>` adds the rings' rounds, `--fleet-watch
 <script>` the fleet agent's own report, `--json` writes the rows. It judges the game servers and reports the
 default server apart, which the ladder's own verdict does not. Give it a window that is fixed before the hold
 starts (the ladder's): two servers missed lines minutes outside the second mesh's.
