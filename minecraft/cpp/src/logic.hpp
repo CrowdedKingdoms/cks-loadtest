@@ -129,7 +129,12 @@ int rejoinDelayTicks(int attempt, double unit);
 // kept by player. So a bot does what a player who does as told does: it stays away for the time the words name and
 // joins again then, never sooner.
 
-enum class Told : uint8_t { Other = 0, Line = 1, Busy = 2, Full = 3 };
+// TooMuchWaiting is said in play, not at a join: the server that holds a player's connection while it moves them to
+// the next server keeps what their game sends meanwhile, up to a bound, and a game that sends more is disconnected
+// with "Your game sent more than this server holds for a player it is moving to the next server. Join again to
+// carry on." (cks-minecraft-mod PR 136). The bot's own traffic went over that bound. A player reads it and joins
+// again; so does the bot, after a moment, as after any lost connection, and it is counted as told.
+enum class Told : uint8_t { Other = 0, Line = 1, Busy = 2, Full = 3, TooMuchWaiting = 4 };
 
 struct ToldAway {
   Told what = Told::Other;
@@ -162,7 +167,7 @@ std::string componentText(const uint8_t* body, size_t len);
 // game's client shows them; what the player then does is theirs. A bot does nothing more than before, and counts
 // what it was told: an action the server stopped for this is not one that failed.
 
-enum class ToldPlay : uint8_t { Other = 0, TooBig = 1, TooMuch = 2, TakeRefused = 3, Unsaved = 4, SavedAgain = 5 };
+enum class ToldPlay : uint8_t { Other = 0, TooBig = 1, TooMuch = 2, TakeRefused = 3, Unsaved = 4, SavedAgain = 5, StopUnknown = 6 };
 
 // Reads the words that server tells a player in play (its cluster/UnsavedRecord, as of its dev of 2026-12-07):
 // TooBig "You carry too much to save: N KB, and the limit is M KB. ..." (chat, as the state begins and every five
@@ -170,7 +175,10 @@ enum class ToldPlay : uint8_t { Other = 0, TooBig = 1, TooMuch = 2, TakeRefused 
 // big, or a swap that would make it so was not made); TakeRefused "You carry too much to pick that up. ..." (a
 // thing was left lying; the player is saved and stopped in nothing else); Unsaved "Your things could not be saved
 // just now, so nothing moved. ..." (something was stopped because a save was not taken for another reason);
-// SavedAgain "Your things are saved again.". Anything else is Other.
+// SavedAgain "Your things are saved again.". StopUnknown: words that say something was stopped (", so nothing
+// moved.") and are none of these: a stop this client has not been taught, counted so that it is seen and given
+// its own name (the mod's line for an arrival not yet claimed, PR 135, is one until that PR merges). Anything
+// else is Other.
 ToldPlay readToldInPlay(const std::string& text);
 
 // The server says why it stopped something at most every two seconds: an action that settles refused counts as
@@ -262,6 +270,9 @@ struct FleetStats {
   uint64_t fullTold = 0;
   uint64_t fullStopped = 0;
   uint64_t fullWaiting = 0;
+  // Times a bot in play was told its game sent more than a server holds for a player it is moving to the next
+  // server, and was disconnected. Each is also a rejoin.
+  uint64_t toldTooMuchWaiting = 0;
   // A record that is not saved: times a bot was told its record is too big to save; that something was stopped
   // because it carries too much; that a thing was left lying because the record would be too big with it; that
   // something was stopped because a save was not taken for another reason; that its things are saved again; and
@@ -271,6 +282,8 @@ struct FleetStats {
   uint64_t toldTakeRefused = 0;
   uint64_t toldUnsaved = 0;
   uint64_t toldSavedAgain = 0;
+  // Times a bot was told something was stopped in words this client does not know.
+  uint64_t toldStopUnknown = 0;
   uint64_t actRefusedTold = 0;
   uint64_t stuckNow = 0;
   uint64_t stuckTotal = 0;

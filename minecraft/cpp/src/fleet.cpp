@@ -673,11 +673,13 @@ FleetStats Fleet::stats() {
   s.fullTold = c.fullTold.load(std::memory_order_relaxed);
   s.fullStopped = c.fullStopped.load(std::memory_order_relaxed);
   s.fullWaiting = static_cast<uint64_t>(std::max<int64_t>(0, c.fullWaiting.load(std::memory_order_relaxed)));
+  s.toldTooMuchWaiting = c.toldTooMuchWaiting.load(std::memory_order_relaxed);
   s.toldTooBig = c.toldTooBig.load(std::memory_order_relaxed);
   s.toldTooMuch = c.toldTooMuch.load(std::memory_order_relaxed);
   s.toldTakeRefused = c.toldTakeRefused.load(std::memory_order_relaxed);
   s.toldUnsaved = c.toldUnsaved.load(std::memory_order_relaxed);
   s.toldSavedAgain = c.toldSavedAgain.load(std::memory_order_relaxed);
+  s.toldStopUnknown = c.toldStopUnknown.load(std::memory_order_relaxed);
   s.actRefusedTold = c.actRefusedTold.load(std::memory_order_relaxed);
   s.stuckNow = static_cast<uint64_t>(std::max<int64_t>(0, c.stuckNow.load(std::memory_order_relaxed)));
   s.stuckTotal = c.stuckTotal.load(std::memory_order_relaxed);

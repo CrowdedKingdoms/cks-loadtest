@@ -1211,6 +1211,13 @@ static void testToldInPlayWords() {
   check(readToldInPlay("You carry too much to pick that up. Get off, or throw things down first.") == ToldPlay::TakeRefused, "told in play: a thing left lying, riding");
   check(readToldInPlay("Your things could not be saved just now, so nothing moved. Try again in a moment.") == ToldPlay::Unsaved, "told in play: not saved just now");
   check(readToldInPlay("Your things are saved again.") == ToldPlay::SavedAgain, "told in play: saved again");
+  // A stop in words the client was not taught is counted as one it does not know, not passed over. The mod's line
+  // for an arrival not yet claimed (cks-minecraft-mod PR 135, not merged on 2026-12-07) is such a line today:
+  // when that PR merges and the line is final, give it its own name here (and in `stats`), and this check changes.
+  check(readToldInPlay("You are still crossing to this server, so nothing moved. Try again in a moment.") == ToldPlay::StopUnknown,
+        "told in play: a stop the client does not know by name (the mod's PR 135): teach it when that line is final");
+  check(readToldInPlay("Something new happened, so nothing moved. Try again in a moment.") == ToldPlay::StopUnknown, "told in play: any stop not known");
+  check(readToldInPlay("<Load2> I stood still, so nothing moved. Sorry.") == ToldPlay::Other, "told in play: a player's chat is not the server's stop");
   for (const char* other : {"", "Load2 joined the game", "multiplayer.player.joined", "This opens your ender chest only while you carry too much to save. Use an ender chest block.",
                             "<Load2> You carry too much. Throw things down first.", "The shared world is full right now."}) {
     check(readToldInPlay(other) == ToldPlay::Other, std::string("told in play: none of them: ") + other);

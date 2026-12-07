@@ -253,7 +253,7 @@ export function looksLikeWorldSpawn(pos) {
  */
 export async function writeSeamPose(name, index, opts = {}) {
   const origin = process.env.CROWDY_API_ORIGIN || DEFAULT_ORIGIN;
-  // This mints a player and writes their record: never on production (tier-guard.mjs). Before the token is read.
+  // This mints a player and writes their record: never on production (refuseProduction, above). Before the token is read.
   refuseProduction(origin);
   const appId = process.env.CROWDY_APP_ID || DEFAULT_APP_ID;
   const serverId = opts.server || process.env.CROWDY_MC_SERVER || DEFAULT_SERVER;

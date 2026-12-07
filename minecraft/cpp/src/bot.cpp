@@ -304,6 +304,13 @@ void Bot::turnedAway(const std::string& state, const std::string& said) {
     return;
   }
   if (told.what == Told::Busy) counters().busyTold.fetch_add(1, std::memory_order_relaxed);
+  if (told.what == Told::TooMuchWaiting) {
+    // The bot's own traffic went over what the server holds for a player it is moving to the next server. A
+    // player reads the words and joins again: so does the bot, after a moment, as after any lost connection.
+    // Counted as told, apart from the connections that were lost with nothing said.
+    counters().toldTooMuchWaiting.fetch_add(1, std::memory_order_relaxed);
+    say(spec_.name + " told its game sent more than a server holds for a player it is moving on: joins again");
+  }
   lost(why);
 }
 
@@ -342,6 +349,16 @@ void Bot::toldInPlay(const std::string& said) {
       c.toldSavedAgain.fetch_add(1, std::memory_order_relaxed);
       say(spec_.name + " told its things are saved again");
       break;
+    case ToldPlay::StopUnknown: {
+      std::string words = said.substr(0, 80);
+      for (char& ch : words) {
+        if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+      }
+      c.toldStopUnknown.fetch_add(1, std::memory_order_relaxed);
+      toldStopTick_ = ticks_;
+      say(spec_.name + " told something was stopped, in words this client does not know: " + words);
+      break;
+    }
     case ToldPlay::Other:
       break;
   }
