@@ -63,7 +63,7 @@ Read "The rules" first. A run starts when its owner says so and says what it may
 | --- | --- |
 | The jar | The mod's server jar as its CI built it (the `jar` job's artifact), its sha256 checked. One jar on every server. The second mesh ran `integration/mesh-load-r5` at 1ddaed1; the mod's `dev` holds all of it since 2026-12-03 |
 | The stage files | `tools/mesh-stages` and `tools/seam-rounds.py` of the jar's own branch (`stages_fetch <branch>`) |
-| The secrets file | `CROWDY_API_ORIGIN`, `CROWDY_APP_ID`, `CROWDY_ORG_TOKEN` (scopes `players:mint`, `players:manage`, `fleet:session`), `CROWDY_ID_PEPPER`, `CROWDY_CLUSTER_SECRET`. Mode 600, outside git |
+| The secrets file | `CROWDY_API_ORIGIN` (dev's: a payload is refused for any other), `CROWDY_APP_ID`, `CROWDY_ORG_TOKEN` (scopes `players:mint`, `players:manage`, `fleet:session`), `CROWDY_ID_PEPPER`, `CROWDY_CLUSTER_SECRET`. Each line `KEY=value` with no `export`, as the mod reads it. Mode 600, outside git |
 | The organization | Managed players and fleet sessions enabled, sign-ins a minute well over the join's 480, room for the new players |
 | A versions command | Prints the tier's versions and service start times, and one line `api-instance <name> <status> ...` for every API instance the tier has |
 | Names nobody has played with | A returning player starts where its record says, not where it joins. `payload --bots N` whitelists `<prefix>1` to `<prefix>N`: join a range no run has used |
@@ -72,6 +72,14 @@ Read "The rules" first. A run starts when its owner says so and says what it may
 
 **Read the tier first, and change nothing.**
 
+- **The secrets file is dev's: `mesh.py secrets-tier --secrets-env $SECRETS`** (`tier_check` in the recipe, which
+  `vms_up` and `up_mesh` run first, so a wrong file is found before a machine is made). The payload writes dev's
+  rules into every server (online-mode off, load accounts), and which tier's API the servers talk to is decided
+  by the file's `CROWDY_API_ORIGIN` alone. So `secrets-tier` and `payload` both refuse a file whose origin is
+  test's or production's whatever is passed, one with no origin, one with a line that is not `KEY=value` (named
+  by its number, never shown), and one whose origin they cannot place. It is the one value read from the file.
+  The tiers' addresses are a table in `mesh.py` (`TIER_HOSTS`) with where each was read, checked at every payload
+  against the addresses the jar's own config names. "Another tier", below.
 - The tier is on. Its versions, with every API instance.
 - `execCallAsPolicy(appId) { requiresPass }` is false. With it on, every hub call a server makes for a player is
   refused.
@@ -79,6 +87,11 @@ Read "The rules" first. A run starts when its owner says so and says what it may
 - `execInstances(appId, heldBack: true)` is empty. A hub that cannot start answers every call Unavailable: on
   2026-12-02 the `names` hub refused 46,431 calls of a run that had not looked.
 - The app's stored rows (`voxelUpdateCount`), which every server reads back as its ground.
+- With `payload --edit-complete-through` or `--edit-server-reads`: every API instance that takes players is at
+  v2.97.0 (the mark) or v2.101.0 (a server's own reads) or later. `payload --versions-cmd` reads that and refuses
+  an older tier ("The next mesh: both stored-edit switches", below).
+- The organization's compute ceiling, where it has one, leaves room for the run's players. At the ceiling a
+  joining player is told the world is full, and the meter counts it (`hubs[... full=]`, which `holdlog.py` prints).
 - The provider lists no machine of yours, and nobody else loads the organization.
 
 **The run, as it went** (minutes from the word; `source mesh-2026-12-02/env.sh` with `SIZE=9`, then `SIZE=100`):
@@ -103,6 +116,106 @@ finish                                     # 150: bots stopped at once, servers 
 vms_down                                   # 155: every machine and both state files; then read the provider's own list
 read_hold hold 18:35:23 19:20:23           # afterwards, from the copied logs: holdlog.py and the seam by direction
 ```
+
+**The next mesh: both stored-edit switches.** The mod has two switches for how a server reads the app's stored
+edits. Both are off in the mod unless a server's config sets them, and the next mesh sets both:
+`blocks.editCompleteThrough` (a read asks from the mark CK answers with; cks-minecraft-mod PR 100) and
+`blocks.editServerReads` (a server reads as itself, with the org token that opens its fleet session, so it reads
+with no player on it and no neighbour reads for it; PR 128). No mesh has run with either. The recipe is the second
+mesh's with one variable set:
+
+```
+export PAYLOAD_EXTRA="--edit-complete-through --edit-server-reads --versions-cmd $VERS"
+```
+
+- **At the payload.** A jar without a switch is refused. `--edit-server-reads` without a fleet session is refused:
+  the mod says the switch does nothing then and reads with players' tokens. With `--versions-cmd` a tier whose
+  API is older than a switch needs is refused (the instances that take players, from the command's `api-instance
+  <name> <status> ... v<version>` lines). Without the command, or with one that names no version, the payload's
+  last lines say `NOT CHECKED` for each switch. `run.json` keeps what was read (`tier`).
+- **After every start: `mesh.py switches --run $RUN`** (`up_mesh` runs it). It reads what each server's log says
+  since its start. Wanted: every server says it reads from CK's mark and as itself; every game server read its
+  own ground as it started (a cell of 12 chunks is four to nine areas; the default server's ground has no bound
+  and it reads none then); CK refused no read. It names each server on which a switch does nothing and exits 1:
+  a jar or a config without the switch, no fleet session, an API that does not answer the mark, a read CK
+  refused the server (`ORG_TOKEN_NOT_ALLOWED`: an API before v2.101.0; `FORBIDDEN`: a token without
+  `fleet:session`, or an archived app; `SCOPE_MISSING`: an app outside the token's list). The jar's first start,
+  on eleven machines, is where to find that out.
+- **During the run** `watch` has a line for the rows left alone after an edit, with the most a server may
+  remember beside what the fullest one remembers; a line for the gate of a record that is not saved (`feat12`);
+  and a line for any group of the feature meter this version of the tooling does not know.
+
+What to read afterwards, to decide the two defaults. All of it is in `holdlog.py`'s part "Block cache and stored
+edits":
+
+| | What the report says | A reason to leave the switch off |
+| --- | --- | --- |
+| The mark | `rows behind the mark (editBehindMark, must read 0)` | Anything but 0: CK stored a row later than its mark allowed. Tell the platform the same day |
+| | Servers that say they read from it; reads that asked from the mark (`editMarked`); checks by the server's own rule (`editOwnRule`) | Fewer than all the servers, or no read from the mark: the run did not measure it. No check at all (a hold under half an hour): the mark was used and never checked, which decides nothing |
+| | Rows read, against the second mesh's (about a million rows read in its 45-minute hold) | No fewer rows for the same load: the mark buys nothing here |
+| | `missed`, `late`, un-echoed edits | Edits only a whole read brought (`editMissed`) above 0 |
+| A server's own reads | Servers that say they read as themselves, and that read their own ground as they started | Fewer than all: not measured |
+| | `CK refused a server's read in the window` | Any: the tier or the token does not take it, and that server ran the old way for half an hour |
+| | Reads made for another server (`editReadsFor`, and `read for another server` in the reads' own lines). The second mesh made 521 of them, 1,211,745 rows, in the first two minutes of its join | Anything but 0 with no refusal: a neighbour still read for a server that reads its own |
+| | `reads failed`; edits waiting for their chunks at the window's end; five-minute lines of waiting edits | Failed reads in number where the second mesh had few: one org token now asks for every server. Waiting edits that do not go down: a server has its ground before its first player and puts it in as chunks load |
+| Both | The pace lines, against the second mesh's 97 of 100 servers that kept both | Fewer servers keep both lines at the same load |
+
+Two more lines of that part are of no switch and are read all the same. `rows a read left alone after an edit
+(feat11)` gives, for own edits and for heard ones, the most one server remembered against the 65,536 it may: a
+server at 65,536 drops its oldest and is listed as trouble. A count above 0 of rows left alone is no fault: it is
+a row CK stored late, seen on a tier for the first time, and worth telling the platform. `edits CK held none of`
+counts the edits sent again.
+
+**The next mesh's jar: a player whose record is not saved gives nothing and takes nothing.** The mod's `dev`
+holds this since 2026-12-07 (cks-minecraft-mod PR 122, `d7dbf23e`), so the next mesh's jar has it whether or not
+the run is about it. What that jar does with no flag, and what a flag changes:
+
+| The mod's switch | The jar's own default | On a mesh |
+| --- | --- | --- |
+| `cluster.refuseTooBigTakes` | On (the mod's owner, 2026-12-05): a pick-up, or a stack out of a chest, that would make a player's record too big to save is refused, and the player stays saved | Left on. `payload --no-refuse-too-big-takes` turns it off for a comparison run, which nobody has asked for |
+| `signIn.early` | On (2026-12-06): a player in play whose sign-in is 23 hours old is signed in again before the old session ends | Left on. A mesh ends long before 23 hours, so it measures neither way |
+| `signIn.lineMessage` | On (2026-12-04): a joining player the sign-in line holds is turned away with their place and when to join again | Left on: the load client waits as those words say |
+| `signIn.queueTicket` | Off (not decided): a sign-in told to wait goes again without the line's ticket | Left off. `payload --config-json '{"signIn": {"queueTicket": true}}'` sets it, when the mod's owner asks |
+| `blocks.editCompleteThrough`, `blocks.editServerReads` | Off | Both on, as above |
+
+So the recipe is unchanged: `PAYLOAD_EXTRA="--edit-complete-through --edit-server-reads --versions-cmd $VERS"`.
+`mesh.py switches` after the first start says what every server runs of all six, from its log and from the
+config it wrote back.
+
+What to read for the rule. A mesh's bots carry their kit and what they pick up from each other, about 2 KB of the
+1,024 KB a record may hold, so no bot reaches a record that is too big and none is refused a take. The rule can
+still stop them: a bot that gave something (set a block, poured, laid dust, dropped) and whose save CK does not
+take within five seconds gives nothing more until a save is taken.
+
+| | What the report says (`holdlog.py`, "Players whose record was not saved") | What it means |
+| --- | --- | --- |
+| The gate | `things stopped (unsavedStops)`, `items that came back`, `swaps not made`, `records encoded` | All four read 0 on a mesh whose records CK takes. Stopped above 0: players were stopped, and the next line names them. Encoded above 0: some player carries more than 65 KB in stacks that hold more than their kind, which no bot does |
+| The players | `players the servers' own lines name as unsaved`: record too big; a give that waited too long for a save; no save for want of a session | Too big: nobody, on a mesh of bots. A give that waited: CK was slow to take saves, and those players were stopped meanwhile. No session: not on fleet sessions |
+| The cost | `packets ... asked` with the time each took and the time a tick on the server where it was most; `pick-ups asked about` | What the rule costs every player's packets whether or not anyone is stopped. In the mod's own runs a packet's asking took 17 to 23 millionths of a second and a pick-up's 15 to 25. Read it against the tick: the packets' asking is in the time the packets take (`packetUs`, a part of `busy` and not of the tick's own time), the pick-ups' asking is inside the tick |
+| The bots | `look` and `watch --with-bots` have one line of what the bots were told (the load clients' `told_too_big`, `told_too_much`, `told_unsaved`, `told_take_refused`, `told_saved_again`, `act_refused_told`) | What the bots themselves read on their screens. `act_refused_told` are the actions the rule stopped, among the refused; the rest of the refused failed for another reason |
+| Not counted | A pick-up left lying because the record would be too big has no key in the meter; nor has a player who used up their share of the server's thread for the asking (five thousandths of a second a second); nor has a thrown stack that is put back because its save was not taken, which the bots are told about in the same words | The bots' own counts are the only count of the first and the last |
+
+What is known open on the mod's `dev` and could show in a mesh's numbers or its world. Each is the mod's own
+account (`docs/items-across-a-line.md`, "Known open"); none is reached by a bot as the bots are, and each needs a
+player who carries more than a record may hold:
+
+- A player just handed on to the next server, in the moment before CK has answered the claim: what their game
+  sends as they cross is handled before anything asks whether their record fits. Two of one on a crossing. The
+  mod's fix is in work.
+- A stack on the cursor or in a crafting grid, or a lectern's book taken, right after a box was set down: two
+  of one. It needs a chest over a hopper or a lectern.
+- A mob aboard a player's boat that throws or drops what it holds. It needs the mob in the boat.
+- A record of text that compresses to almost nothing is under the limit at many megabytes, and each capture of
+  it writes all of it on the server's thread: a tick of tens of milliseconds, once a second at the most. No
+  copy; a cost. A limit on the size before compression waits for the mod's owner.
+- A player who carries hundreds of KB and whose inventory changes costs their server a tick of 50 to 70 ms
+  every six seconds or so: their record is compressed on the server's thread at each save. Older than the rule
+  (2026-10-25), found by the mod's profile of 2026-12-07; the mod's docs are being corrected to say so.
+
+If a mesh is ever to measure the rule itself, a handful of bots have to be made heavy on purpose: nothing in the
+load client does that, and the mod's script step `papers <name> <count> <KB each> random`, written to the step
+file of the server that holds the bot, does (on a local pair of 2026-12-07 a bot given 800 KB was refused the
+pick-up of a paper of 150 KB and stayed saved). That is a suggestion, not a part of the recipe.
 
 **What it loads.** 30 players a server, each in the cell it joined and 48 blocks over its lines (`--reach 48
 --inset 8 --rise 3`). A fifth of the bots each role. Blocks, mobs and items act 12 times a bot a minute; fluids
@@ -271,10 +384,11 @@ left to flow) and `--activity-points <role>=x,y,z;x,y,z` (as often as needed; or
 lever or button within six blocks of another role's point and of no `redstone` point is not the redstone role's either:
 no dust is laid beside it and it is not thrown, so a stage that only has guard points (a `clock`, a `pistonline` ring)
 keeps running under the redstone role while the lever stages take the dust. A load client that does not know them answers `err
-unknown`; `bots` prints that with the generator's name and exits 1. A bot a server turns away at its first login is
-closed for good (the load client does not try it again): a few seconds after the last wave (`--check-seconds`)
-`bots` names the ones of this call that are closed already, with the reason, so that they can be added again
-(`--first`, `--count`) rather than found missing later. On a local mesh `up` waits for each server's first meter
+unknown`; `bots` prints that with the generator's name and exits 1. A bot whose first connect is refused or
+closed is tried again up to ten times (`connect_retries`) and then closed for good: a few seconds after the last
+wave (`--check-seconds`) `bots` names the ones of this call that are closed already, with the reason, so that
+they can be added again (`--first`, `--count`) rather than found missing later. A bot told the shared world is
+full is named apart, as told and not as failed ("Bots the sign-in line holds, and a full world"). On a local mesh `up` waits for each server's first meter
 line before it returns, because the game says "Done" a moment before the mod takes logins. `botctl` sends any one line the same way
 (`botctl --run $RUN activity off`), and `botctl --sum stats` adds up every `key=number` it is answered with, the
 activities' `act_<role>_sent`, `_ok`, `_refused` and `act_skipped_no_item` among them (a key ending `_max` keeps the
@@ -329,6 +443,128 @@ starts again forgets what it watches: `stage --stage <name> --watch-only` tells 
 (cks-minecraft-mod PR 61): a fluid's sources and what its flow makes or destroys are stored, the flowing blocks
 are not. Refused on a jar without the switch, and `run.json` says how the run stored fluids.
 
+**Stored edits read from CK's mark: `payload --edit-complete-through`.** `blocks.editCompleteThrough` in every
+server's config (cks-minecraft-mod PR 100, off in the mod unless said): a read of stored edits asks from the mark
+the Application API answers with (`completeThrough`, v2.97.0 and later), and each area is still read by the
+server's own rule every half hour as a check. Refused on a jar without the switch; `run.json` says it under
+`blocks`. The mod's owner asked that the next mesh sets it (2026-12-03); no mesh has run with it yet. On live CK,
+`--versions-cmd <command>` has the tier's API read first: an instance that takes players and is older than
+v2.97.0 refuses the payload, because on it every server is refused the field once and reads by its own rule.
+
+**A server reads stored edits as itself: `payload --edit-server-reads`.** `blocks.editServerReads` in every
+server's config (cks-minecraft-mod PR 128, off in the mod unless said): a server reads the app's stored edits
+with the org token that opens its fleet session. It reads with no player on it, it reads its own ground as it
+starts where the cluster's map bounds that ground (every game server of a mesh), and no neighbour reads for it.
+Refused on a jar without the switch, and refused without a fleet session (`--session-mode home` or `everywhere`,
+or `--cluster-json '{"fleetSession": false}'`), where the mod says the switch does nothing. The Application API
+takes an org token for this read since v2.101.0: `--versions-cmd` refuses an older tier, and without it the
+payload says `NOT CHECKED`. The token needs `fleet:session` and the app in its list, which nothing here checks
+before the servers start. No mesh has run with it yet.
+
+**Takes that would make a record too big: `payload --no-refuse-too-big-takes`.** The jar refuses such a take
+by default since 2026-12-07 (`cluster.refuseTooBigTakes`, on; the decision of the mod's owner), and a payload
+that says nothing leaves it so. The flag turns it OFF on every server, for a run that compares the two: a take
+is then made, its player is told they carry too much and gives nothing until they have thrown enough down, as
+until 2026-12-06. Refused on a jar without the switch. `run.json` keeps it (`config`), the payload's last line
+says in capitals that takes are made, and the report says the run was a comparison.
+
+**Any other key of the server's config: `payload --config-json`.** One JSON object of the config's sections, or
+a file with one, laid over the config last: `--config-json '{"signIn": {"queueTicket": true}}'`. This is how
+the `signIn.*` switches are set; they have no flags of their own, since no recipe sets them. Each key is checked
+against the jar's own config classes (`ServerConfig` and the class of each section, read from the jar): a key the
+jar does not have is refused, because a server ignores it and the run would say one thing and measure another;
+so is a value of another kind than the key's (text where on or off belongs), because a server that cannot read
+its config starts on the mod's defaults, and the mod's default environment is production. Refused too: a key
+another flag sets and checks (`blocks.*` of the three flags above, `cluster.fleetSession`, `cluster.locatorBar`,
+`loadAccounts`), and the tier's keys (`environment`, `environments`, `testOfflineMode`; "Another tier" below).
+`run.json` keeps every key by its path (`config`: `{"signIn.queueTicket": true}`) and the payload's last line
+names them. `--cluster-json` is as it was, with no such check: use it for the switches a run turns off to see
+what they cost, and `--config-json` for a key whose spelling matters.
+
+**What the servers say of the switches: `mesh.py switches --run $RUN`.** After an `up`, one line for each switch,
+and the exit is 1 where a server does not run what the payload asked. It reads two things, on a local mesh from
+each server's folder and otherwise over Tailscale SSH, and changes nothing:
+
+- **Each server's log from its last start**, for the two stored-edit switches: how many servers say each is on,
+  how many read their own ground as they started, how many CK refused. A server on which a switch that the
+  payload asked for does nothing is named (`NOT AS ASKED`), and so is one that says a switch is on that the
+  payload did not ask for.
+- **The config each server wrote back as it started**, for `cluster.refuseTooBigTakes`, `signIn.early`,
+  `signIn.lineMessage`, `signIn.queueTicket` and any key `--config-json` laid over. The mod writes its config
+  again at every start with every key its jar knows, so the file says what that jar read, and a key that is not
+  there is one the jar does not have. One line a switch: asked or not, and how many servers run it which way.
+  Named as not as asked: a server that runs a key another way, or has no such key; servers that do not agree on
+  a switch nobody asked for (two payloads, or two jars); a server whose log says another thing than its config
+  (the mod says in its log when `signIn.early` is off and when `signIn.queueTicket` is on; of the other two it
+  says nothing, and the line says so); a JVM flag of the payload that sets the switch another way
+  (`--flag=-Dcrowdedkingdoms.server.refuseTooBigTakes=false` wins over the file); and a server that runs another
+  `environment` than the payload wrote, which is one that could not read its config. The config holds no secret
+  (the mod keeps its tokens in the environment file); only the keys named here are kept.
+- **The API each server's log names** (`Crowded Kingdoms server: app ... at <origin>, identities from ...`, which
+  the mod writes as it takes part in the shared world). One line: which hosts, on how many servers, and the
+  host the payload was built for (`run.json`'s `origin`). Named as not as asked: a server whose log names
+  another host, another tier's among them; one that names none, which has not taken part; on a payload for the
+  in-memory CK, a server whose identities come from anywhere else.
+
+`--json` adds what each server said.
+
+**Another tier.** This tooling builds a mesh for dev, and no mesh has run anywhere else. The payload writes
+`"environment": "dev"` into every server's config and nothing else of the tier: which tier's API the servers
+talk to is decided by the secrets file, whose `CROWDY_API_ORIGIN` and `CROWDY_APP_ID` the mod takes before the
+environment's own. The mod's `environment` then decides the rules: on `dev` a server with online-mode off takes
+part in the shared world and load accounts are honoured; on `test` only with `testOfflineMode`; on production
+never, since every player there is verified by Minecraft. A secrets file of another tier with this payload would
+run dev's rules against that tier. So, since 2026-12-07, a payload is built only from a secrets file whose
+origin is dev's:
+
+- **What is read.** `CROWDY_API_ORIGIN`, the address, and nothing else of the file: it is read a line at a time
+  as the mod reads it, only that line's value is kept, and of the three keys a server cannot start without only
+  whether they have a value. The file itself is copied to the servers' `crowdy.env`, mode 600, as before. An
+  error names a line by its number and never shows it. The refusal names the origin's host and nothing else.
+- **What dev's origin is.** `TIER_HOSTS` in `mesh.py`: the hosts the mod itself uses for `dev`, `test` and
+  `prod` when its environment file names none (`config/ServerConfig.java`, `defaultEnvironments`, read at
+  `d7dbf23e` on 2026-12-07), which the platform's own table of its tiers has too, and production's bare name.
+  Each payload reads the same addresses out of the jar it ships and is refused when the jar and the table
+  differ, so a table gone stale is found at the payload.
+- **What is refused.** Test's and production's origin, whatever is passed. An address of the platform's domain
+  that the table does not have, and any other host, whatever is passed. No origin. An origin that is not a plain
+  `https://host` address. A line that is not `KEY=value`; an origin line the mod would not read (`export`
+  before the key); two origin lines that differ.
+- **The one override: `payload --allow-loopback-origin`.** For a CK run on this machine, which is on no tier:
+  it takes `localhost` or a loopback address, on a local plan only, and no other address. The in-memory CK
+  (`--fake`) has no secrets file and no tier, and is as it was.
+- **Where it is asked.** `mesh.py secrets-tier --secrets-env FILE` before a machine is made (the recipe's
+  `vms_up`) and before the servers start (`up_mesh`); `payload` itself, before it writes anything; and after a
+  start `switches` reads the API each server's log names. `run.json` keeps the host and the tier (`origin`).
+
+A mesh as this builds it (offline-mode servers, bots that are load accounts) cannot run on production by the
+mod's own rules, and on test it would need `environment` `test` and `testOfflineMode`, which `--config-json`
+refuses on purpose. A mesh on test would be a change to this guard, made on purpose, with the tier named.
+`managed_players.py` is held to the same rule since 2026-12-07 ("Players a run made"): it counts and deletes on
+dev only, by `place_origin`, before any call and again at every request.
+
+**Bots the sign-in line holds, and a full world.** A CrowdyCraft server signs a player in to CK while they log
+in. Since Application API v2.99.0 a sign-in CK cannot take yet stands in a line, and the server turns the joining
+player away with their place and when to join again; at the app's compute ceiling it tells them the shared world
+is full. The game's own client shows those words and does nothing more: the player joins again by hand. Until
+2026-12-06 the load client read neither. A bot told to wait joined again 2, 4, 8, 16 and 30 s later, six joins
+where a player makes two, each one more sign-in for a CK that had just said it was busy, and after ten it was
+closed and counted with the failed. On dev's retest of 2026-11-26 new players were told to wait from 38 joins a
+second, so a ramp to 3,000 can meet the line. Now (`minecraft/cpp/CK-MC-LOAD.md`, "Turned away with words"):
+
+- **Told to wait:** the bot stays away for the time the words name and joins again then, never sooner. It uses
+  up no retry and is not closed. It is given no ticket, as a player's client is given none: the place is CK's.
+- **Told the world is full:** the bot stops and is counted as told full, apart from the bots that failed. `bots
+  --full-retry SECONDS` has such bots join again that much later instead. The mesh's owner chose on 2026-12-06
+  that bots stop, which is the default: the players in play are then the ceiling's own number and stay there.
+  With bots that come back, a run would also measure how the world refills as players leave, and would put a
+  join every so many seconds for each waiting bot on a CK that is at its ceiling; nobody has asked for that.
+- **What to read.** `look` and `watch --with-bots` have one line from the load clients: how many bots wait in
+  the line now, how many got in after waiting and how long that took on average and at the longest, how many
+  were told busy, how many were told full. `holdlog.py` has the servers' side of it under "Fleet sessions and
+  sign-ins": joins held at login, joins turned away with a place (and how many players were turned away more
+  than twice, which bots that wait as told are not), joins told the world is full.
+
 **A look.** `mesh.py look --run $RUN --versions-cmd <command>` prints in a dozen lines what a join or a hold needs
 looked at: how many play; how evenly they stand (least, middle, most, and every server more than half again over
 or under the average); what each role did since the last look, with a role that did nothing while others acted
@@ -345,9 +581,21 @@ is put down to (what the meter line names, the ticks of 100 ms or more in its te
 of each, the block cache's hand-overs of a millisecond or more, seam waits and writes too short to be one tick,
 the players when there were 80 or more, and what the mean tick was made of); the default server apart; the long
 ticks counted and summed by cause, a server; fluids stored as sources (`feat9`); the block cache and stored
-edits; players left standing on a closed connection, tokens that ran out, lookups that failed; fleet sessions and
-sign-ins; the seam (let-gos with and without the neighbour's own long tick, the head room's cuts, the warm-up);
-the servers by place. `--seam-rounds <the mod's tools/seam-rounds.py>` adds the rings' rounds, `--fleet-watch
+edits (the reads, CK's mark, a server's own reads and any CK refused, the rows a read left alone after an edit
+with the most a server may remember, `feat11`, and edits sent again); players left standing on a closed
+connection, tokens that ran out, lookups that failed; fleet sessions and sign-ins, with CK's sign-in line (joins
+held at login, joins turned away with a place and how long they were told to wait, joins told the world is
+full), the hubs' calls (a hub that could not start, the compute ceiling), stacks a full region left on their server's
+ground and the order of the world's writes (`feat10`); the seam (let-gos with and without the neighbour's own
+long tick, the head room's cuts, the warm-up); the servers by place. A group or a key an older jar does not
+write is said as missing and the rest is read: a mesh may hold two jars during a roll. Since 2026-12-07 it also
+prints "Players whose record was not saved": the gate's group of the meter (`feat12`, the mod's PR 122: things
+stopped, items that came back, swaps not made, records encoded, and what asking cost), the players the servers'
+own lines name as unsaved, and whether the payload turned the takes' switch off. And "The feature meter's
+groups": which groups the servers wrote, on how many servers, and **any group this version of the tooling has no
+line for, as a plain list of its keys and sums under its own name** (`watch` has the same line). The tooling
+knows `feat` to `feat12`. A group beside these is one the mod added since: read the mod's
+`docs/mesh-feature-meter.md`, give it a line, and add it to `KNOWN_GROUPS` in `mesh.py`. `--seam-rounds <the mod's tools/seam-rounds.py>` adds the rings' rounds, `--fleet-watch
 <script>` the fleet agent's own report, `--json` writes the rows. It judges the game servers and reports the
 default server apart, which the ladder's own verdict does not. Give it a window that is fixed before the hold
 starts (the ladder's): two servers missed lines minutes outside the second mesh's.
@@ -548,7 +796,10 @@ kinds have lines of their own in the summary:
   placed on a realtime server again), `refreshes`, `carryMsP50` and `carryMsP99`, `tableFull`, `notPresent`,
   `recarried`, `tokenRefreshes`, `hubCalls`, `apiCalls` (this server's calls to CK's API for sessions and sign-ins:
   a crossing adds none) and `gqlCalls` (what its features asked as players). The line gives each count added up
-  over the servers, and each percentile as the median over servers and the worst server.
+  over the servers, and each percentile as the median over servers and the worst server. From the mod's jar of
+  2026-12-06 the group ends with `sendsDeferred`, `sendsFailed` and `messagesDropped`, what the session's socket
+  did not take: `watch` adds them up as it does any count, and the hold's report (`holdlog.py`) gives them a line
+  of their own with the servers that failed a send. `sendsFailed` and `messagesDropped` should read 0.
 - **`feat[...]`, `feat2[...]`, `feat3[...]`, what the game's features did across lines, in that one ten-second
   line:** block changes and the block mirror's edits and bytes, the redstone seam's waits, fluids, pistons, mobs,
   items and falling blocks over a line, hub mailbox calls, and what the server holds. The key says what it is: one
@@ -674,8 +925,28 @@ time before the first joins, then:
 
 ```
 python3 minecraft/mesh/managed_players.py count  --secrets-env <file> --org <organization id> --since <ISO time> [--until <ISO time>]
-python3 minecraft/mesh/managed_players.py delete --secrets-env <file> --org <organization id> --since <ISO time> --until <ISO time> --yes
+python3 minecraft/mesh/managed_players.py delete --secrets-env <file> --org <organization id> --since <ISO time> --until <ISO time> --tier dev --yes
 ```
+
+**It counts and deletes on dev only.** A deletion on the wrong tier destroys accounts, so the tool places the
+secrets file's API origin on a tier before it asks anything, by the rule a payload is held to (`mesh.py`'s
+`read_secrets` and `place_origin`; "Another tier" above): dev's origin is taken; test's and production's are
+refused whatever is passed, and so are a host that cannot be placed, a file with no origin and a file with a line
+that is not `KEY=value`. `--allow-loopback-origin` takes a CK on this machine, which is on no tier. The rule is
+asked again where each request is made, so a runner that calls `delete_bulk` with an origin of its own is held to
+it too, and a redirect is not followed: the org token goes to the origin that was placed and nowhere else.
+
+- **What a count says first:** `on dev (ck.dev.crowdedkingdoms.com), organization <id>: N of the organization's
+  M managed players were made from ... to ...`.
+- **What a delete needs:** `--tier`, which must be the tier that line named, and `--yes`. With either missing it
+  deletes nothing and says which to pass. A `--tier` that is not the file's tier is refused before anything is
+  read. Before its first call it says `deleting N managed player(s) of organization <id> on dev (<host>)`.
+- **The token.** The tool reads the origin and the org token from the file and keeps no other value. The token is
+  the bearer of its requests. It is not printed, logged, put in an error or written to a file, and the tool
+  writes no file.
+- **A runner of your own** that imports the tool, as the deletion of 2026-12-06 did (`secrets(path)`, then
+  `delete_bulk(origin, token, org, ids, ...)`), runs as it did on dev's origin. On any other origin `delete_bulk`
+  raises before a call is made. Its first line to `say` is the one above: do not swallow it.
 
 It lists the organization's players with the org token (`players:manage`), keeps those made in the range and
 deletes them through `deleteManagedPlayers(input: { orgId, externalIds })`, 100 a call (`--batch`), one call after
@@ -695,8 +966,19 @@ nothing else: an organization can hold other tests' players (dev's held 100 of a
 worker comes to each within a round (two and a half minutes on dev at 4,600 rows waiting); the app's manager then
 asks every hub of the app, and the players' own hubs go. An account's erasure stays open while any app of the
 organization holds stored state of a node type it no longer deploys (CK's rule): on dev none of the
-organization's erasures had closed since 2026-11-26 for that reason, behind an app that is not the mesh's.
-Read what waits before deleting by the thousand, and say what you found.
+organization's erasures closed from 2026-11-26 to 2026-12-04 for that reason, behind an app that is not the
+mesh's, until CK removed that state. Read what waits before deleting by the thousand, and say what you found.
+
+**A deletion by the thousand, measured** (dev, 2026-12-06, 12,082 players in fourteen batches, about 10,000 hubs
+in the app at the start). Delete in batches and begin the next only when every erasure of the one before is done:
+a batch of 1,000 closed in 339 to 435 s, an erasure in 81 to 826 s (the middle one 328 s). For such a batch the
+app's hubs were asked within 51 to 83 s and done by 83 to 179 s; in that pass the two hub hosts stood at 3 to 4.4
+of 8 cores for about two and a half minutes. The API answered a small read in 0.20 to 0.52 s throughout, and
+servers of the mesh ran live pairs on the tier meanwhile. **Start a batch in a minute's first seconds and keep it
+shorter than the minute** (1,000 at 50 a second is 19 s): once, a call in flight when the erasures were first
+asked of the apps was refused for 32 players ("the account row is not deleted"), and that app's part of the batch
+then went one account at a time for eleven minutes before the rest was taken at once. Nothing was lost; it closed
+by itself.
 
 ## Rows a run stored
 
@@ -889,5 +1171,9 @@ runs it on the mod's in-memory CK: `up`, `bots --start`, `watch`, `stage`, `scen
 on it (`CK_MC_LOAD` names the load client's binary). `plan --local-port` and `CK_MC_CONTROL_PORT` keep two local
 meshes on one machine apart: look at what is listening before you start one. `down` waits for each local server to
 be gone (`--wait`, 60 s) and keeps the pid file of one that is not, so that `up` does not start a second server
-beside it; `--kill` ends it. Build the jar in a worktree of your own, and never run `gradlew --stop` on a shared
+beside it; `--kill` ends it. A payload's switches can be checked this way with no machine: `payload --fake
+--edit-complete-through --edit-server-reads`, `up`, `switches`; and so can `--no-refuse-too-big-takes` and
+`--config-json`, which `switches` reads back from the configs the servers wrote. The in-memory CK keeps an edit log only when
+asked (`payload --flag=-Dcrowdedkingdoms.server.fakeEditLog=true`); with it a server started over rows reads
+them as itself with nobody online. Build the jar in a worktree of your own, and never run `gradlew --stop` on a shared
 machine: it stops every Gradle daemon there, and other people's servers run inside them.

@@ -68,6 +68,8 @@ struct Shared {
   uint32_t pointsGen = 0;
   // `connect-retries`: how many times a bot that has never been in the world connects again.
   int connectRetries = kRejoinMaxAttempts;
+  // `full-retry`: a bot told the shared world is full joins again after this many seconds. 0: it stops.
+  int fullRetrySeconds = 0;
   // `hazards`: a walking bot keeps off lava, fire, long drops and the rest.
   bool hazardsOn = true;
   // `rise`: with hazards on, how many blocks up a walking bot goes in one step. 0: any height.
@@ -101,6 +103,27 @@ struct Counters {
   std::atomic<uint64_t> crossings{0};
   // First connects made again, one per `connect retry N after:` line.
   std::atomic<uint64_t> connectRetries{0};
+  // CK's sign-in line: times a bot was told to wait, bots waiting now, bots that got in after waiting, and
+  // for those the seconds from first being told to being in the world, added up and the longest.
+  std::atomic<uint64_t> lineTold{0};
+  std::atomic<int64_t> lineWaiting{0};
+  std::atomic<uint64_t> lineIn{0};
+  std::atomic<uint64_t> lineWaitedSeconds{0};
+  std::atomic<uint64_t> lineWaitedSecondsMax{0};
+  // Times a bot was told the shared world is busy, and that it is full; bots that stopped because it is full,
+  // and bots waiting to try a full world again.
+  std::atomic<uint64_t> busyTold{0};
+  std::atomic<uint64_t> fullTold{0};
+  std::atomic<uint64_t> fullStopped{0};
+  std::atomic<int64_t> fullWaiting{0};
+  // What a server told bots in play about a record that is not saved (ToldPlay), by kind, and the actions that
+  // settled refused after the bot was told that something was stopped.
+  std::atomic<uint64_t> toldTooBig{0};
+  std::atomic<uint64_t> toldTooMuch{0};
+  std::atomic<uint64_t> toldTakeRefused{0};
+  std::atomic<uint64_t> toldUnsaved{0};
+  std::atomic<uint64_t> toldSavedAgain{0};
+  std::atomic<uint64_t> actRefusedTold{0};
   // Bots held in one place now, and how many times a bot came to be.
   std::atomic<int64_t> stuckNow{0};
   std::atomic<uint64_t> stuckTotal{0};
@@ -199,6 +222,15 @@ class Bot {
   // Rejoins used since the last 120 s of play, and the tick the next one starts (-1: none waiting).
   int rejoinAttempts_ = 0;
   int rejoinAtTick_ = -1;
+  // Told to wait in CK's sign-in line and away until rejoinAtTick_; the tick it was first told (-1: not in
+  // the line) and how often since. Told the world is full and away until rejoinAtTick_ (`full-retry`).
+  bool lineWaiting_ = false;
+  int lineSinceTick_ = -1;
+  int lineTold_ = 0;
+  bool fullWaiting_ = false;
+  // The tick the server last said it stopped something because the record is not saved (ToldPlay::TooMuch,
+  // Unsaved). Far in the past: never.
+  int toldStopTick_ = -1000000;
   int rejoins_ = 0;
   bool sentAbilities_ = false;
   int ticks_ = 0;
@@ -424,6 +456,16 @@ class Bot {
   void fail(const std::string& why);
   // The connection is gone. Schedules a rejoin when the bot has been placed and has attempts left.
   void lost(const std::string& why);
+  // A disconnect with what the server said (`said`: the text as it came). A place in the sign-in line and a
+  // full world are not a lost connection: the bot waits as it was told, or stops and is counted as told.
+  void turnedAway(const std::string& state, const std::string& said);
+  void waitInLine(const ToldAway& told);
+  void toldFull();
+  // The bot is no longer away for the line or for a full world: its connect is due, or it has ended.
+  void endAway();
+  // Words the server sent in play, in chat or above the hotbar (`said`: the text component's words). What it says
+  // of a record that is not saved is counted and written to the bot's line; the bot does nothing else for it.
+  void toldInPlay(const std::string& said);
   void parseWaypoints();
   void parseWanderBox();
 

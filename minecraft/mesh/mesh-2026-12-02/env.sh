@@ -48,10 +48,16 @@ con() { python3 $M say --run $RUN "$@" 2>&1 | tail -1; }
 rows() { $ROWS_CMD | tail -1; }
 sessions() { $SESSIONS_CMD | tail -1; }
 
+# ----- the tier: which tier the secrets file's API origin is on (added 2026-12-07). This tooling builds a mesh for dev: its payload
+# writes dev's rules into every server (online-mode off, load accounts). A secrets file of another tier, one with no origin and one
+# whose origin cannot be placed are refused, with what to check. It is asked before a machine is made (vms_up), again before the
+# servers start (up_mesh), and `payload` asks it itself: a wrong file costs nothing. It reads the origin and nothing else of the file.
+tier_check() { python3 $M secrets-tier --secrets-env "$SECRETS"; }
+
 # ----- machines: one state file for the game machines and one for the generators -----
 OVHVARS="LOADGEN_SECRETS_ENV=$OVH_ENV LOADGEN_SSH_PUBKEY=$SSH_PUBKEY LOADGEN_REGION=$REGION"
 # vms_up GAME GENS: so many c3-8 and b3-16 in all (9 and 2 first, then 100 and 13: the tool makes what the state files lack)
-vms_up() { mkdir -p $STATE
+vms_up() { tier_check || return 1; mkdir -p $STATE
   env $OVHVARS LOADGEN_PREFIX=$GAME_PREFIX LOADGEN_STATE=$STATE/game.json node $FLEET up $1 c3-8 2>&1 | tee -a $OUT/fleet-up-game.log | grep -v '^[ {}"\[]'
   env $OVHVARS LOADGEN_PREFIX=$GEN_PREFIX LOADGEN_STATE=$STATE/loadgen.json node $FLEET up $2 b3-16 2>&1 | tee -a $OUT/fleet-up-gen.log | grep -v '^[ {}"\[]'
   python3 $B/names.py $STATE/game.json $STATE/loadgen.json; }
@@ -74,13 +80,21 @@ plan_mesh() { local n=3; [ "$SIZE" = 100 ] && n=10
   python3 $M plan --run $RUN --name mesh$SIZE --cols $n --rows $n --cell 12 --origin-chunk-x -37 --origin-chunk-z 157 --hosts $RUN/hosts.txt \
     $([ "$SIZE" = 100 ] && [ -e $OUT/run9/mesh.json ] && echo --keep-machines-of $OUT/run9/mesh.json) && python3 $M layout --run $RUN | head -3
   mkdir -p $RUN/stages; }
-# the payload: fleet sessions, fluids stored as sources, players on the ground with the kit, the build box
+# the payload: fleet sessions, fluids stored as sources, players on the ground with the kit, the build box.
+# PAYLOAD_EXTRA: more flags for `payload`. The second mesh ran with none. Added 2026-12-06 for the next mesh, which sets
+# both stored-edit switches: PAYLOAD_EXTRA="--edit-complete-through --edit-server-reads --versions-cmd $VERS" (../README.md,
+# "The next mesh: both stored-edit switches"). The last four lines are shown: a switch the tier was not read for says NOT CHECKED there.
+PAYLOAD_EXTRA=${PAYLOAD_EXTRA:-}
 payload_mesh() { python3 $M payload --run $RUN --mod-jar $JAR --fabric-api $DIST/fabric-api.jar --fabric-launch $DIST/fabric-server-launch.jar --bots $BOTS_MAX --bot-prefix Rung \
     --secrets-env $SECRETS --country-database $COUNTRY_DB --xmx 3G --view-distance 6 --simulation-distance 4 --difficulty normal \
     --session-mode fleet --fluid-sources-only --ground --kit $KIT --load-accounts-json '{"kitRefillSeconds": 30, "buildBox": {"above": 16, "below": 8, "insideGrid": true}}' \
-    --label "full mesh, $SIZE servers" 2>&1 | tail -2 | cut -c1-400; }
+    $PAYLOAD_EXTRA --label "full mesh, $SIZE servers" 2>&1 | tail -4 | cut -c1-600; }
 install_clients() { python3 $M gen-install --run $RUN 2>&1 | tail -3; }
-up_mesh() { python3 $M up --run $RUN --workers 24 2>&1 | tail -1; sleep 20; alive | tail -1; python3 $B/startlook.py; echo "fleet sessions open: $(sessions)"; }
+# `switches` (added 2026-12-06): what each server's log says of the stored-edit switches the payload asked for; it names a server on which
+# one does nothing and exits 1. With no switch asked it says so in two lines.
+up_mesh() { tier_check || return 1
+            python3 $M up --run $RUN --workers 24 2>&1 | tail -1; sleep 20; alive | tail -1; python3 $B/startlook.py; python3 $M switches --run $RUN 2>&1 | tail -8 | cut -c1-400
+            echo "fleet sessions open: $(sessions)"; }
 # The world's rules, once, on new worlds: midnight for good, mobs spawning, no fire spread. A game rule set on one server
 # of a cluster is every server's: do not set one on the default server alone (2026-12-02: mob spawning went off on all 101).
 rules() { con "gamerule advance_time false"; con "time set 18000"; con "gamerule spawn_mobs true"; con "gamerule fire_spread_radius_around_player 0"
