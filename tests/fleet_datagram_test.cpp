@@ -47,7 +47,8 @@ void testRefusedSendIsDropped() {
     fake.start();
     const FleetSessionInfo info = fake.apiOpenSession(FakeRealtime::ORG_TOKEN);
     std::string error;
-    const int fd = fake.connect(info, error);
+    const Connector connect = fake.connector();
+    const int fd = connect(info, error);
     check(fd >= 0 && error.empty(), "refused: the session connects");
     if (fd >= 0) close(fd);
     const uint64_t dropped = fake.counters().datagramsOutDropped.load();
@@ -67,8 +68,9 @@ void testFullSocketKeepsOrder() {
     const FleetSessionInfo stalled = fake.apiOpenSession(FakeRealtime::ORG_TOKEN);
     const FleetSessionInfo moving = fake.apiOpenSession(FakeRealtime::ORG_TOKEN);
     std::string error;
-    const int stalledFd = fake.connect(stalled, error);
-    const int movingFd = fake.connect(moving, error);
+    const Connector connect = fake.connector();
+    const int stalledFd = connect(stalled, error);
+    const int movingFd = connect(moving, error);
     check(stalledFd >= 0 && movingFd >= 0, "order: both sessions connect");
     if (stalledFd < 0 || movingFd < 0) {
         fake.stop();
