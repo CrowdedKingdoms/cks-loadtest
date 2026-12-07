@@ -8,7 +8,7 @@ chunk 125) has such a pair in every row; the pair to use is the one whose chunks
 
     scenario.py --run <mesh run> --tests <mod>/tools/cluster-tests --scenario blocks --west s0204 --east s0205
     scenario.py ... --scenario handoff --west west --east east --client-script <mod>/tools/vanilla-client.sh
-    scenario.py --pair pair.json --tests <mod>/tools/cluster-tests --scenario handoff --west test-mc-p5-4 --east test-mc-p5-5 --names Tester1=A,Tester2=B --no-home --client-script ...
+    scenario.py --pair pair.json --tests <mod>/tools/cluster-tests --scenario handoff --west west-1 --east east-1 --names Tester1=A,Tester2=B --no-home --client-script ...
     scenario.py --run <mesh run> --tests <tests> --scenario crossing-two --west s0000 --east s0001 --crossing --names Tester1=A,Tester2=B --no-home --client-script ...
     scenario.py --run <mesh run> --tests <tests> --scenario crossing-four --west s0000 --east s0001 --south s0101 --north s0100 --crossing --names Tester2=B --no-home
 
@@ -61,7 +61,6 @@ import concurrent.futures
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import time
@@ -591,32 +590,6 @@ def logged_in(user):
     return re.compile(rf"(?:^|[\s:]){re.escape(user)}\[[^\]]*\] logged in with entity id")
 
 
-def isolate_pair_steps(reach, server):
-    """Drop a previous run's steps. The server remembers how many lines it has already read, so the
-    file is blanked back to that count after abort: an old ?arrived cannot be read again, and the
-    lines appended for this run are the only new ones."""
-    try:
-        log_at = int(ssh(server, f"stat -c %s {REMOTE_LOG}").strip() or "0")
-    except (RuntimeError, subprocess.TimeoutExpired, ValueError):
-        log_at = 0
-    try:
-        ssh(server, f"printf '%s\n' abort >> {REMOTE_STEPS}")
-    except (RuntimeError, subprocess.TimeoutExpired):
-        return
-    if follow(reach, server, log_at, "Server script: aborted", 15) is None:
-        return
-    blank_py = (
-        "from pathlib import Path\n"
-        f"p = Path({REMOTE_STEPS!r})\n"
-        "n = len(p.read_text(errors='replace').splitlines()) if p.exists() else 0\n"
-        "p.write_text('\\n' * n)\n"
-    )
-    try:
-        ssh(server, "python3 -c " + shlex.quote(blank_py))
-    except (RuntimeError, subprocess.TimeoutExpired):
-        return
-
-
 def note_client_user(line, default):
     words = line.split()
     if len(words) >= 3 and words[0] == "note" and words[1] == "client":
@@ -884,7 +857,7 @@ def main(argv=None):
                 return 2
 
     started = time.time()
-    if not args.no_isolate and not args.pair:
+    if not args.no_isolate:
         problem = isolate_steps(reach, list(sides.values()))
         if problem:
             print(json.dumps({"scenario": args.scenario, "result": "not run", "why": problem}))
@@ -954,11 +927,6 @@ def main(argv=None):
                 break
 
     if args.pair or args.crossing:
-        if args.pair:
-            # A pair keeps one step file for every scenario. Blank it back to the line the server has
-            # already read, or the previous run's ?arrived is still in the file.
-            for server in sides.values():
-                isolate_pair_steps(reach, server)
         offset = {side: reach.log_size(server) for side, server in sides.items()}
         flush_steps()
         waiting = set()

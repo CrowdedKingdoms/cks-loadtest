@@ -2615,6 +2615,7 @@ def test_pair_crossing_plays():
 
     Tester1=A,Tester2=B still inserts client B on the port the host accepts. The note client port stays
     25599. ?ghosted is still played, and a coordinate in the old nudge band is not moved.
+    A clear that cannot reach the pair stops the run. --no-isolate leaves an earlier run's steps in place.
     """
     seen = _seen_pair()
     check("?ghosted Tester1 Tester2" in seen["west"], "the pair scenario still checks ?ghosted")
@@ -2627,8 +2628,9 @@ def test_pair_crossing_plays():
         tmp = Path(tmp)
         west, east = tmp / "west", tmp / "east"
         log_path, steps_path = "/opt/mc-pair-self-test/logs/latest.log", "/opt/mc-pair-self-test/steps.txt"
+        remote_dir = "/opt/mc-pair-self-test"
         (tmp / "pair.json").write_text(json.dumps({
-            "dir": "/opt/mc-pair-self-test", "log": log_path, "steps": steps_path,
+            "dir": remote_dir, "log": log_path, "steps": steps_path,
             "servers": [
                 {"id": "west-1", "ssh": "west-1", "host": "127.0.0.1", "port": 25565},
                 {"id": "east-1", "ssh": "east-1", "host": "127.0.0.1", "port": 25565},
@@ -2640,6 +2642,9 @@ def test_pair_crossing_plays():
         def local_ssh(server, command, timeout=60, input=None, binary=False):
             folder = folders[server["id"]]
             command = command.replace(log_path, str(folder / "server.log")).replace(steps_path, str(folder / "steps.txt"))
+            # isolate_steps blanks with `cd <dir>` and the step file's own name, so the full steps path
+            # is not in that command. Map the pair directory after the full paths, or the clear fails closed.
+            command = command.replace(remote_dir, str(folder))
             if command.startswith("stat "):
                 path = Path(command.split()[-1])
                 size = path.stat().st_size if path.exists() else 0
@@ -2681,6 +2686,86 @@ def test_pair_crossing_plays():
                 os.environ.pop("CK_TEST_LOG", None)
             else:
                 os.environ["CK_TEST_LOG"] = previous
+            for server in servers:
+                server.close()
+
+    # An SSH error while clearing is a failed clear: the run stops, and the scenario is not played.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        (tmp / "pair.json").write_text(json.dumps({
+            "dir": "/opt/mc-pair-self-test", "log": "/opt/mc-pair-self-test/logs/latest.log",
+            "steps": "/opt/mc-pair-self-test/steps.txt",
+            "servers": [
+                {"id": "west-1", "ssh": "west-1", "host": "127.0.0.1", "port": 25565},
+                {"id": "east-1", "ssh": "east-1", "host": "127.0.0.1", "port": 25565},
+            ],
+        }))
+        plain = {"west": ["console say west", "note done"], "east": ["console say east", "note done"]}
+
+        def broken_ssh(server, command, timeout=60, input=None, binary=False):
+            raise RuntimeError("connection closed")
+
+        kept_ssh = scenario.ssh
+        scenario.ssh = broken_ssh
+        try:
+            code, record = play_main([
+                "--pair", str(tmp / "pair.json"), "--tests", str(write_steps(tmp, plain, "plain")), "--scenario", "plain",
+                "--west", "west-1", "--east", "east-1", "--no-home", "--timeout", "15", "--out", str(tmp / "out"),
+            ])
+            equal((code, record["result"]), (2, "not run"), f"a failed clear stops the pair: {record}")
+            check("connection closed" in record["why"], "and the clear's error is the reason")
+        finally:
+            scenario.ssh = kept_ssh
+
+    # --no-isolate turns the pair clear off, so a step an earlier run left is this run's miss.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        west, east = tmp / "west", tmp / "east"
+        log_path, steps_path = "/opt/mc-pair-self-test/logs/latest.log", "/opt/mc-pair-self-test/steps.txt"
+        remote_dir = "/opt/mc-pair-self-test"
+        (tmp / "pair.json").write_text(json.dumps({
+            "dir": remote_dir, "log": log_path, "steps": steps_path,
+            "servers": [
+                {"id": "west-1", "ssh": "west-1", "host": "127.0.0.1", "port": 25565},
+                {"id": "east-1", "ssh": "east-1", "host": "127.0.0.1", "port": 25565},
+            ],
+        }))
+        for folder in (west, east):
+            folder.mkdir()
+            (folder / "steps.txt").write_text("?never an old wait\n")
+            (folder / "server.log").touch()
+        folders = {"west-1": west, "east-1": east}
+        servers = [ScriptServer(folder, from_top=True, delay=0.6) for folder in (west, east)]
+
+        def local_ssh(server, command, timeout=60, input=None, binary=False):
+            folder = folders[server["id"]]
+            command = command.replace(log_path, str(folder / "server.log")).replace(steps_path, str(folder / "steps.txt"))
+            command = command.replace(remote_dir, str(folder))
+            if command.startswith("stat "):
+                path = Path(command.split()[-1])
+                size = path.stat().st_size if path.exists() else 0
+                text = f"{size}\n"
+                return text.encode() if binary else text
+            result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=timeout,
+                                    input=input.encode() if isinstance(input, str) else input)
+            if result.returncode != 0:
+                said = (result.stderr.strip()[-300:] or result.stdout.strip()[-300:]).decode(errors="replace")
+                raise RuntimeError(f"{server['id']}: {said}")
+            return result.stdout if binary else result.stdout.decode(errors="replace")
+
+        kept_ssh = scenario.ssh
+        scenario.ssh = local_ssh
+        try:
+            code, record = play_main([
+                "--pair", str(tmp / "pair.json"), "--tests", str(write_steps(tmp, plain, "left")), "--scenario", "left",
+                "--west", "west-1", "--east", "east-1", "--no-home", "--no-isolate", "--timeout", "20",
+                "--out", str(tmp / "out"),
+            ])
+            equal((code, record["result"], record["isolated"]), (1, "fail", False), f"without isolation the old wait fires: {record}")
+            check(any("?never an old wait" in miss for miss in record["misses"]), "and the miss is the old wait")
+            check("?never an old wait" in (west / "steps.txt").read_text(), "the pair's step file was not cleared")
+        finally:
+            scenario.ssh = kept_ssh
             for server in servers:
                 server.close()
 

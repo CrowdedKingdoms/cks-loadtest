@@ -35,22 +35,6 @@ std::string isoUtc(int64_t epochMillis) {
     return buf;
 }
 
-enum class DatagramSend { Sent, Keep, Drop };
-
-bool socketCouldNotTakeIt(int err) {
-    return err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS;
-}
-
-DatagramSend writeDatagram(int fd, const uint8_t* d, size_t len) {
-    for (;;) {
-        const ssize_t n = send(fd, d, len, 0);
-        if (n == static_cast<ssize_t>(len)) return DatagramSend::Sent;
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && socketCouldNotTakeIt(errno)) return DatagramSend::Keep;
-        return DatagramSend::Drop;
-    }
-}
-
 uint64_t fnv1a(const uint8_t* d, size_t len) {
     uint64_t h = 1469598103934665603ULL;
     for (size_t i = 0; i < len; ++i) h = (h ^ d[i]) * 1099511628211ULL;
@@ -211,7 +195,6 @@ std::map<std::string, uint64_t> FakeRealtime::snapshot() const {
         {"framesAloneOversize", counters_.framesAloneOversize.load()},
         {"datagramsOut", counters_.datagramsOut.load()},
         {"datagramsOutDropped", counters_.datagramsOutDropped.load()},
-        {"datagramsOutDeferred", counters_.datagramsOutDeferred.load()},
         {"largestDatagramOut", counters_.largestDatagramOut.load()},
         {"capabilities", counters_.capabilities.load()},
         {"boundAcksSent", counters_.boundAcksSent.load()},
@@ -567,19 +550,6 @@ void FakeRealtime::injectText(int ordinal, bool insideDelivery) {
     flushAll();
 }
 
-void FakeRealtime::sendProbe(int ordinal, uint32_t mark) {
-    std::lock_guard<std::mutex> lock(mu_);
-    Session* s = byOrdinal(ordinal);
-    if (!s) return;
-    uint8_t bytes[1000];
-    std::memset(bytes, 0xA5, sizeof(bytes));
-    bytes[0] = static_cast<uint8_t>(mark);
-    bytes[1] = static_cast<uint8_t>(mark >> 8);
-    bytes[2] = static_cast<uint8_t>(mark >> 16);
-    bytes[3] = static_cast<uint8_t>(mark >> 24);
-    sendRaw(*s, bytes, sizeof(bytes));
-}
-
 void FakeRealtime::setForeign(int player) {
     std::lock_guard<std::mutex> lock(mu_);
     // The player may not have signed in yet: make it, so the flag is there when it does.
@@ -616,10 +586,7 @@ int FakeRealtime::connect(const FleetSessionInfo& info, std::string& error) {
     for (int fd : pair) {
         int size = 4 * 1024 * 1024;
         (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
-        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
     }
-    // Anything still queued was for the socket this session is leaving.
-    s.unsent.clear();
     if (s.fd >= 0) {
         epoll_ctl(epollFd_, EPOLL_CTL_DEL, s.fd, nullptr);
         byFd_.erase(s.fd);
@@ -647,7 +614,6 @@ void FakeRealtime::run() {
     while (running_.load(std::memory_order_acquire)) {
         const int n = epoll_wait(epollFd_, events, MAX_EVENTS, 1);
         std::lock_guard<std::mutex> lock(mu_);
-        drainUnsent();
         for (int i = 0; i < n; ++i) {
             const int fd = events[i].data.fd;
             for (int k = 0; k < 256; ++k) {
@@ -669,7 +635,6 @@ void FakeRealtime::run() {
         }
         deliverHeld(now);
         flushAll();
-        drainUnsent();
     }
 }
 
@@ -1307,69 +1272,20 @@ void FakeRealtime::flushAll() {
     dirty_.clear();
 }
 
-void FakeRealtime::noteDatagramOut(size_t len) {
-    ++counters_.datagramsOut;
-    uint64_t prev = counters_.largestDatagramOut.load();
-    while (len > prev && !counters_.largestDatagramOut.compare_exchange_weak(prev, len)) {
-    }
-}
-
-constexpr size_t MAX_UNSENT_PER_SESSION = 4096;
-
-void FakeRealtime::keepUnsent(Session& s, const uint8_t* d, size_t len, bool backpressure) {
-    if (s.unsent.size() >= MAX_UNSENT_PER_SESSION) {
-        ++counters_.datagramsOutDropped;
-        return;
-    }
-    s.unsent.emplace_back(d, d + len);
-    if (backpressure) ++counters_.datagramsOutDeferred;
-}
-
-void FakeRealtime::drainSession(Session& s) {
-    while (!s.unsent.empty()) {
-        if (s.fd < 0) {
-            counters_.datagramsOutDropped += s.unsent.size();
-            s.unsent.clear();
-            return;
-        }
-        const std::vector<uint8_t>& bytes = s.unsent.front();
-        const DatagramSend result = writeDatagram(s.fd, bytes.data(), bytes.size());
-        if (result == DatagramSend::Keep) return;
-        const size_t n = bytes.size();
-        s.unsent.pop_front();
-        if (result == DatagramSend::Sent) noteDatagramOut(n);
-        else ++counters_.datagramsOutDropped;
-    }
-}
-
-void FakeRealtime::drainUnsent() {
-    for (auto& entry : sessions_) drainSession(entry.second);
-}
-
 void FakeRealtime::sendRaw(Session& s, const uint8_t* d, size_t len) {
     if (s.fd < 0) return;
     if (opt_.dropToClient > 0 && roll() < opt_.dropToClient) {
         ++counters_.datagramsOutDropped;
         return;
     }
-    // Order stays inside this session. A datagram already waiting goes first, and
-    // a session whose socket is full does not stop the others. EAGAIN, EWOULDBLOCK
-    // and ENOBUFS keep the datagram. Any other errno drops it.
-    if (!s.unsent.empty()) {
-        keepUnsent(s, d, len, false);
-        drainSession(s);
-        return;
+    if (send(s.fd, d, len, 0) == static_cast<ssize_t>(len)) {
+        ++counters_.datagramsOut;
+        uint64_t prev = counters_.largestDatagramOut.load();
+        while (len > prev && !counters_.largestDatagramOut.compare_exchange_weak(prev, len)) {
+        }
+    } else {
+        ++counters_.datagramsOutDropped; // the session's queue is full, as a lost datagram
     }
-    const DatagramSend result = writeDatagram(s.fd, d, len);
-    if (result == DatagramSend::Sent) {
-        noteDatagramOut(len);
-        return;
-    }
-    if (result == DatagramSend::Keep) {
-        keepUnsent(s, d, len, true);
-        return;
-    }
-    ++counters_.datagramsOutDropped;
 }
 
 } // namespace lt::fleet

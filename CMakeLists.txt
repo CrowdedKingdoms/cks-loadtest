@@ -94,7 +94,7 @@ add_test(NAME control_http_test COMMAND control_http_test)
 # The fleet load client's tests. The last four run the binary itself: its
 # built-in checks, a dry run of the load and of the rule checks (no network),
 # and a live run refused for want of the org token.
-foreach(fleet_test fleet_wire_test fleet_world_test fleet_api_test fleet_run_test fleet_datagram_test)
+foreach(fleet_test fleet_wire_test fleet_world_test fleet_api_test fleet_run_test)
   add_executable(${fleet_test} tests/${fleet_test}.cpp)
   target_link_libraries(${fleet_test} PRIVATE fleet_load_core)
   add_test(NAME ${fleet_test} COMMAND ${fleet_test})
