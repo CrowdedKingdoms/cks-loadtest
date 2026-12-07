@@ -244,7 +244,7 @@ struct FleetStats {
     Counter releaseExpected{0};       // crossings that left a session which carried the player
     Counter releaseReceived{0};       // of those, FLEET_RELEASED reason 1 arrived and was paired
     Counter releaseBeforeResult{0};   // it arrived before the new session's result
-    Counter releaseMissing{0};        // it had not arrived 5 s after the new session's result
+    Counter releaseMissing{0};        // still unpaired when the drain cap expired
     Counter releaseUnpaired{0};       // the expectation ended with no result to pair with
     Counter releaseNamedNewerToken{0}; // it named the token id of a carry the player left behind unanswered
     Hist releaseDelay;                // after the new session's result

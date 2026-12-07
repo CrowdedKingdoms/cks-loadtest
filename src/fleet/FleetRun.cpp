@@ -617,6 +617,11 @@ int FleetRun::run() {
             housekeeping(); // a token that falls due now is still refreshed
             sleepMs(20);
         }
+        if (nowNs() - drainFrom >= static_cast<int64_t>(cfg_.drainS) * SEC) {
+            // Still out when the cap expired: missing. A release that arrived
+            // during the wait already paired, so it is not in this count.
+            for (auto& w : workers_) w->noteMissingReleases();
+        }
     }
 
     // 5. The players leave the game: FLEET_RELEASE for each one carried.

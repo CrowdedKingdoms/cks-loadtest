@@ -245,6 +245,12 @@ void FleetWorker::releaseAll() {
     post(std::move(m));
 }
 
+void FleetWorker::noteMissingReleases() {
+    Mail m;
+    m.kind = Mail::Kind::NoteMissingReleases;
+    post(std::move(m));
+}
+
 FleetWorker::Session* FleetWorker::local(int session) {
     if (session < 0 || session >= static_cast<int>(localOf_.size())) return nullptr;
     const int i = localOf_[static_cast<size_t>(session)];
@@ -259,6 +265,10 @@ void FleetWorker::drainMail(int64_t now) {
         incoming.swap(mail_);
     }
     for (auto& m : incoming) {
+        if (m.kind == Mail::Kind::NoteMissingReleases) {
+            countMissingReleases(now);
+            continue;
+        }
         if (m.kind == Mail::Kind::ReleaseAll) {
             // The run is over. From here the sessions only listen: a carry still
             // on its way must not land in the room a release has just made.
@@ -320,6 +330,7 @@ void FleetWorker::drainMail(int64_t now) {
                 onCrossingDone(*s, m.playerId, m.crossingSeq, m.resultNs);
                 break;
             case Mail::Kind::ReleaseAll:
+            case Mail::Kind::NoteMissingReleases:
                 break;
         }
     }
@@ -559,6 +570,32 @@ void FleetWorker::tickCarry(Session& s, Player& p, int64_t now) {
     startCarry(s, p, p.retryCause, now);
 }
 
+void FleetWorker::countMissingReleases(int64_t now) {
+    FleetStats& st = world_.stats;
+    for (auto& s : sessions_) {
+        for (auto it = s.departed.begin(); it != s.departed.end();) {
+            Departed& d = it->second;
+            if (d.late || !d.resultNs || d.releasedNs) {
+                ++it;
+                continue;
+            }
+            // The drain cap expired and FLEET_RELEASED reason 1 never arrived.
+            // The player is carried by the next session, and this one stopped
+            // sending for it when it left. Count it and drop the slot, so a
+            // datagram after the cap cannot pair as well.
+            inc(st.releaseMissing);
+            st.events.add("released_never_arrived",
+                          {{"t_s", world_.phaseSeconds(now)},
+                           {"session", s.index},
+                           {"player", d.player},
+                           {"waited_ms", msBetween(now, d.resultNs)},
+                           {"left_a_token_carry_unanswered", d.altId != 0}});
+            auto dead = it++;
+            eraseDeparted(s, dead);
+        }
+    }
+}
+
 void FleetWorker::sweep(int64_t now) {
     const FleetConfig& cfg = world_.cfg;
     FleetStats& st = world_.stats;
@@ -594,22 +631,9 @@ void FleetWorker::sweep(int64_t now) {
                     continue;
                 }
             } else if (d.resultNs && !d.releasedNs) {
-                if (now - d.resultNs > static_cast<int64_t>(cfg.releaseWaitMs) * MS) {
-                    // The next session's carry landed and no FLEET_RELEASED reason 1
-                    // came here within the wait. Nothing else is done about it: the
-                    // player is carried by the next session, and this one stopped
-                    // sending for it when it left. It is counted and described.
-                    inc(st.releaseMissing);
-                    st.events.add("released_never_arrived",
-                                  {{"t_s", world_.phaseSeconds(now)},
-                                   {"session", s.index},
-                                   {"player", d.player},
-                                   {"waited_ms", msBetween(now, d.resultNs)},
-                                   {"left_a_token_carry_unanswered", d.altId != 0}});
-                    if (d.altId) s.departedAlias.erase(d.altId);
-                    it = s.departed.erase(it);
-                    continue;
-                }
+                // FLEET_RELEASED reason 1 is still due. A late one pairs when it
+                // arrives, past five seconds included. One that never arrives stays
+                // in this gauge until the drain cap counts it missing.
                 ++awaiting;
             } else if (now - d.departNs > UNPAIRED_ENTRY_NS) {
                 inc(st.releaseUnpaired);

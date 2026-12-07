@@ -156,6 +156,9 @@ public:
     void admitPlayer(int player, const Walker& start);
     /// The players leave the game: FLEET_RELEASE for each carried player.
     void releaseAll();
+    /// The drain cap expired. A departed player whose new session has a result,
+    /// and whose FLEET_RELEASED reason 1 has not arrived, is counted missing.
+    void noteMissingReleases();
 
     // Gauges, refreshed every 100 ms by the worker.
     int players() const { return gPlayers_.load(std::memory_order_relaxed); }
@@ -324,7 +327,9 @@ private:
     };
 
     struct Mail {
-        enum class Kind : uint8_t { OpenSession, SessionMoved, Arrive, CrossingDone, ReleaseAll };
+        enum class Kind : uint8_t {
+            OpenSession, SessionMoved, Arrive, CrossingDone, ReleaseAll, NoteMissingReleases
+        };
         Kind kind = Kind::OpenSession;
         int session = -1;
         FleetSessionInfo info;
@@ -346,6 +351,7 @@ private:
     void tickSession(Session& s, int64_t now);
     void tickCarry(Session& s, Player& p, int64_t now);
     void sweep(int64_t now);
+    void countMissingReleases(int64_t now);
     void drainSocket(Session& s);
 
     bool sendOn(Session& s, const uint8_t* buf, size_t len, SendKind kind, int64_t id, int64_t now,
