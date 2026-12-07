@@ -2286,6 +2286,129 @@ def test_scenario_units():
     equal((now, held, waiting), ({"west": steps["west"][:2], "east": []}, {"west": steps["west"][2:], "east": steps["east"]}, {"Tester1"}), "held from the first note client on, on both sides")
     equal(scenario.hold_from_client({"west": ["note client 25600 Sd2 vanilla"], "east": ["a"]}, "Tester1")[2], {"Sd2"}, "the client's player, when the note names one")
     equal(scenario.hold_from_client({"west": ["a"], "east": ["b"]}, "Tester1")[1], {"west": [], "east": []}, "nothing is held without a client")
+    seen = {
+        "west": ["?on Tester1", "?on Tester2", "?arrived Tester2"],
+        "east": ["?on Tester2", "tp Tester2 2200 -30"],
+    }
+    equal(scenario.start_side(seen, "Tester2"), "east", "a walker who is arrived on only west starts on east")
+    back = {
+        "west": ["?on Tester2", "tp Tester2 1800 -30"],
+        "east": ["?on Tester1", "?on Tester2", "?arrived Tester2"],
+    }
+    equal(scenario.start_side(back, "Tester2"), "west", "a walker who is arrived on only east starts on west")
+    equal(scenario.start_side({"west": ["?on Tester1"], "east": ["note done"]}, "Tester1"), "west", "a player who is on only one side starts there")
+    equal(scenario.seat_line(["tp Tester2 2100 -30"], "Tester2", "east", False), "relocate Tester2 2100 80 -30", "a walker logs in at the far stand on their side")
+    equal(scenario.seat_line(["tp Tester2 2012 -30"], "Tester2", "east", False), "relocate Tester2 2100 80 -30", "a stand inside the platform is not the login spot")
+    equal(scenario.seat_line(["tp Tester2 1990 -30"], "Tester2", "east", False), "relocate Tester2 2100 80 -30", "a teleport onto the other side is not where they start")
+    equal(scenario.seat_line(["tp Tester1 1992 -30", "tp Tester1 0 0"], "Tester1", "west", True), "relocate Tester1 1990 80 -30", "the cleanup teleport to 0 0 is not the login spot")
+    equal(scenario.seat_line(["?on Tester1"], "Tester1", "west", True), "relocate Tester1 1990 80 -30", "a west viewer stands near the line")
+    equal(scenario.seat_line(["?on Tester1"], "Tester1", "east", True), "relocate Tester1 2016 80 -30", "an east viewer stands where the far west stand is an avatar")
+    # --pair holds both sides from the note until that client has logged in, including a side that never names them.
+    west_rest = ["seenmark", "note client 25599", "?sees SeamWest SeamEast avatar"]
+    check(not scenario.pair_step_blocked("waitlimit 90", west_rest, ["SeamWest"], set(), None, set(), "SeamWest"), "setup before the note still goes out")
+    check(not scenario.pair_step_blocked("note client 25599", ["?on SeamWest"], ["SeamWest"], set(), None, set(), "SeamWest"), "the note itself starts the client")
+    check(scenario.pair_step_blocked("?sees SeamWest SeamEast avatar", [], ["SeamWest"], set(), "SeamWest", {"SeamWest"}, "SeamWest"), "steps after the note wait for the login")
+    check(scenario.pair_step_blocked("client SeamEast 25565", ["tp SeamEast 2200 -30"], ["SeamWest"], set(), "SeamWest", {"SeamWest"}, "SeamWest"), "the other side waits even though it never names the viewer")
+    check(not scenario.pair_step_blocked("tp SeamEast 2200 -30", [], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest"), "once that client has logged in the other side is free")
+    check(scenario.pair_step_blocked("note await line", ["tp SeamEast 2012 -30"], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest"), "the line teleport stays unsent until the viewer marks the far phase")
+    check(not scenario.pair_step_blocked("note await line", ["tp SeamEast 2012 -30"], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest", {"line"}), "once that phase is logged the await is free")
+    check(not scenario.pair_step_blocked("tp SeamEast 2100 -30", ["wait 20", "note await line"], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest"), "the far stand is sent before the await")
+    check(scenario.pair_step_blocked("note await line", [], ["SeamWest"], set(), "SeamWest", {"SeamWest"}, "SeamWest", {"line"}), "a login that is still open holds the await too")
+    equal(scenario.await_phase("note await line"), "line", "the phase an await names")
+    equal(scenario.await_phase("note phase line"), None, "a phase note is the viewer's mark, not an await")
+
+
+def _seen_pair():
+    """seen's two sides, plus coordinates a nudge would have moved, as the files name them."""
+    return {
+        "west": [
+            "waitlimit 90", "seenmark", "note client 25599", "?on Tester1",
+            "?sees Tester1 Tester2 avatar", "?!sees Tester1 Tester2 mirror",
+            "seenmark", "note phase line", "?sees 1", "?sees Tester1 Tester2 mirror",
+            "?!sees Tester1 Tester2 avatar", "?sameid Tester1 Tester2", "?ghosted Tester1 Tester2",
+            "seenmark", "note phase cross", "?on Tester2", "?arrived Tester2",
+            "?sees Tester1 Tester2 real", "?!sees Tester1 Tester2 mirror",
+            "?adopted Tester1 Tester2", "?!doubled 1", "?!putback Tester1 1", "?!snapped Tester1 1",
+            "console fill 2008 70 -30 2011 80 -30 minecraft:air",
+            "console setblock 2009 80 -30 minecraft:stone",
+            "?state 2010 64 -30 minecraft:stone",
+            "note done",
+        ],
+        "east": [
+            "waitlimit 90", "?on Tester2", "tp Tester2 2100 -30", "wait 20", "note await line",
+            "tp Tester2 2012 -30", "wait 20", "note await cross", "tp Tester2 1990 -30",
+            "?gone Tester2", "note done",
+        ],
+    }
+
+
+def _return_pair():
+    """seen-return swaps the sides: west walks, east watches, and its note client says 25600."""
+    return {
+        "west": [
+            "waitlimit 90", "?on Tester2", "tp Tester2 1900 -30", "wait 20", "note await line",
+            "tp Tester2 1988 -30", "wait 20", "note await cross", "tp Tester2 2012 -30",
+            "?gone Tester2",
+            "console setblock 2009 80 -30 minecraft:stone",
+            "note done",
+        ],
+        "east": [
+            "waitlimit 90", "seenmark", "note client 25600", "?on Tester1",
+            "?sees Tester1 Tester2 avatar", "seenmark", "note phase line",
+            "?ghosted Tester1 Tester2", "seenmark", "note phase cross",
+            "?on Tester2", "?arrived Tester2", "note done",
+        ],
+    }
+
+
+def _prepare(steps, names, ports=None):
+    """What a pair run does to the step files: --names first, then the headless walker."""
+    prepared = scenario.apply_names(steps, names)
+    scenario.insert_headless_walkers(prepared, ports or {"west": 25565, "east": 25565}, scenario.lead_player(names))
+    return prepared
+
+
+def test_headless_walker_insertion():
+    """A walker with no window is started by `client <rewritten name> <port>` before ?on.
+
+    Removing that insertion fails this test. Tester1=A,Tester2=B used to insert nobody,
+    because the old scan only matched Tester or Seam. The viewer's note client port stays,
+    and a coordinate in the old nudge band stays.
+    """
+    ports = {"west": 25565, "east": 25565}
+    seen = _prepare(_seen_pair(), "Tester1=SeamWest1126,Tester2=SeamEast1126", ports)
+    equal(seen["east"][:2], ["relocate SeamEast1126 2100 80 -30", "client SeamEast1126 25565"],
+          "seen's walker is the rewritten east name, on the port that host accepts, ahead of ?on")
+    check(seen["east"].index("client SeamEast1126 25565") < seen["east"].index("?on SeamEast1126"),
+          "the headless client is played before ?on")
+    check(not any(line.startswith("client ") for line in seen["west"]),
+          "the viewer, who has note client, does not also get a headless client")
+    check("note client 25599" in seen["west"] and "note client 25565" not in seen["west"],
+          "note client 25599 is not rewritten to the listen port")
+    check("console setblock 2009 80 -30 minecraft:stone" in seen["west"]
+          and "console fill 2008 70 -30 2011 80 -30 minecraft:air" in seen["west"]
+          and "?state 2010 64 -30 minecraft:stone" in seen["west"]
+          and "tp SeamEast1126 2012 -30" in seen["east"],
+          "coordinates in the old nudge band are not moved")
+    # The case that used to insert nobody: neither name matches Tester or Seam.
+    plain = _prepare(_seen_pair(), "Tester1=A,Tester2=B", ports)
+    equal(plain["east"][1], "client B 25565", "Tester2=B still starts a headless client for B")
+    check(plain["east"].index("client B 25565") < plain["east"].index("?on B"), "B's client is ahead of ?on B")
+    check(not any(line.startswith("client ") for line in plain["west"]), "A, the viewer, gets no headless client")
+    check("note client 25599" in plain["west"], "A's note client port is still 25599")
+    walker = _prepare(_seen_pair(), "Tester1=ViewerA,Tester2=WalkerB", ports)
+    equal(walker["east"][1], "client WalkerB 25565", "WalkerB, which matches neither Tester nor Seam, is still started")
+    back = _prepare(_return_pair(), "Tester1=SeamEast1126,Tester2=SeamWest1126", ports)
+    equal(back["west"][:2], ["relocate SeamWest1126 1900 80 -30", "client SeamWest1126 25565"],
+          "seen-return's walker is the rewritten west name")
+    check(not any(line.startswith("client ") for line in back["east"]), "the east viewer gets no second client")
+    check("note client 25600" in back["east"] and "note client 25565" not in back["east"],
+          "note client 25600 is not rewritten")
+    check("console setblock 2009 80 -30 minecraft:stone" in back["west"], "seen-return does not nudge 2009")
+    source = Path(scenario.__file__).read_text()
+    check(source.index("steps = apply_names(steps, args.names)") < source.index('insert_headless_walkers(steps, {side:'),
+          "the runner rewrites --names before it chooses who gets a headless client")
+    check("nudge_cross_x" not in source, "the coordinate nudge stays removed")
 
 
 def test_isolate():
@@ -2456,6 +2579,316 @@ def test_scenario_runs():
             equal((code, record["result"]), (2, "refused"), "a scenario with a client and no --client-script is refused, as before")
         finally:
             for server in servers:
+                server.close()
+
+
+def write_steps(tmp, steps, name):
+    """Scenario files named the way scenario.py reads them: <name>.<side>."""
+    tests = Path(tmp) / "tests"
+    tests.mkdir(exist_ok=True)
+    for side, lines in steps.items():
+        (tests / f"{name}.{side}").write_text("\n".join(lines) + "\n")
+    return tests
+
+
+def play_main(argv):
+    """scenario.main, and the one JSON line it prints. stderr is kept for the failure."""
+    with quiet() as (out, err):
+        code = scenario.main(argv)
+    text = out.getvalue().strip().splitlines()
+    if not text:
+        raise AssertionError(f"scenario.py printed nothing (exit {code}): {err.getvalue()[-800:]}")
+    return code, json.loads(text[-1])
+
+
+def login_client(path):
+    """A stand-in for the game client: it writes the login line the runner holds for, and opens no window."""
+    path.write_text("#!/bin/sh\nsleep 1.5\n"
+                    "echo \"[12:00:02] [Server thread/INFO]: $1[/127.0.0.1:5] logged in with entity id 7 at (0.0, 70.0, 0.0)\" >> \"$CK_TEST_LOG\"\n"
+                    "sleep 30\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_pair_crossing_plays():
+    """The 1-pair scenario, through --pair, with the server logs faked. Not a live Minecraft crossing.
+
+    Tester1=A,Tester2=B still inserts client B on the port the host accepts. The note client port stays
+    25599. ?ghosted is still played, and a coordinate in the old nudge band is not moved.
+    A clear that cannot reach the pair stops the run. --no-isolate leaves an earlier run's steps in place.
+    """
+    seen = _seen_pair()
+    check("?ghosted Tester1 Tester2" in seen["west"], "the pair scenario still checks ?ghosted")
+    check("note await line" in seen["east"] and "wait 20" in seen["east"] and "note await cross" in seen["east"],
+          "the pair scenario still waits at the line and at the cross")
+    check("console setblock 2009 80 -30 minecraft:stone" in seen["west"], "the pair scenario still names 2009")
+    equal(exits(scenario.main, ["--run", "unused", "--tests", "unused", "--scenario", "t", "--west", "a", "--east", "b",
+                                "--south", "c", "--north", "d"]), 2, "four servers without --crossing are refused")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        west, east = tmp / "west", tmp / "east"
+        log_path, steps_path = "/opt/mc-pair-self-test/logs/latest.log", "/opt/mc-pair-self-test/steps.txt"
+        remote_dir = "/opt/mc-pair-self-test"
+        (tmp / "pair.json").write_text(json.dumps({
+            "dir": remote_dir, "log": log_path, "steps": steps_path,
+            "servers": [
+                {"id": "west-1", "ssh": "west-1", "host": "127.0.0.1", "port": 25565},
+                {"id": "east-1", "ssh": "east-1", "host": "127.0.0.1", "port": 25565},
+            ],
+        }))
+        folders = {"west-1": west, "east-1": east}
+        servers = [ScriptServer(west, delay=0.05), ScriptServer(east, delay=0.05)]
+
+        def local_ssh(server, command, timeout=60, input=None, binary=False):
+            folder = folders[server["id"]]
+            command = command.replace(log_path, str(folder / "server.log")).replace(steps_path, str(folder / "steps.txt"))
+            # isolate_steps blanks with `cd <dir>` and the step file's own name, so the full steps path
+            # is not in that command. Map the pair directory after the full paths, or the clear fails closed.
+            command = command.replace(remote_dir, str(folder))
+            if command.startswith("stat "):
+                path = Path(command.split()[-1])
+                size = path.stat().st_size if path.exists() else 0
+                text = f"{size}\n"
+                return text.encode() if binary else text
+            result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=timeout,
+                                    input=input.encode() if isinstance(input, str) else input)
+            if result.returncode != 0:
+                said = (result.stderr.strip()[-300:] or result.stdout.strip()[-300:]).decode(errors="replace")
+                raise RuntimeError(f"{server['id']}: {said}")
+            return result.stdout if binary else result.stdout.decode(errors="replace")
+
+        kept = scenario.PAIR, scenario.REMOTE_DIR, scenario.REMOTE_LOG, scenario.REMOTE_STEPS, scenario.ssh
+        previous = os.environ.get("CK_TEST_LOG")
+        os.environ["CK_TEST_LOG"] = str(west / "server.log")
+        scenario.ssh = local_ssh
+        try:
+            code, record = play_main([
+                "--pair", str(tmp / "pair.json"), "--tests", str(write_steps(tmp, seen, "seen")), "--scenario", "seen",
+                "--west", "west-1", "--east", "east-1", "--names", "Tester1=A,Tester2=B", "--no-home",
+                "--client-script", str(login_client(tmp / "client.sh")), "--timeout", "60", "--out", str(tmp / "out"),
+            ])
+            equal((code, record["result"], record["layout"]), (0, "pass", "1-pair"), f"1-pair crossing: {record}")
+            equal(sorted(record["phases"]), ["cross", "line"], "the pair opened the line phase and the cross phase")
+            played_w, played_e = servers[0].played, servers[1].played
+            check(played_e.index("relocate B 2100 80 -30") < played_e.index("client B 25565") < played_e.index("?on B"),
+                  "B, who matches neither Tester nor Seam, was inserted on the host port ahead of ?on")
+            check(not any(line.startswith("client ") for line in played_w), "A, the viewer, gets no headless client")
+            check("note client 25599" in played_w and not any(line.startswith("note client 25565") for line in played_w),
+                  "note client 25599 was not rewritten to the listen port")
+            check("?ghosted A B" in played_w, "the pair played ?ghosted")
+            check("console setblock 2009 80 -30 minecraft:stone" in played_w and "tp B 2012 -30" in played_e and "tp B 1990 -30" in played_e,
+                  "coordinates in the old nudge band were played as written")
+            check("note await line" not in played_e and "note await cross" not in played_e,
+                  "the awaits stay with the runner; the server is not sent them")
+        finally:
+            scenario.PAIR, scenario.REMOTE_DIR, scenario.REMOTE_LOG, scenario.REMOTE_STEPS, scenario.ssh = kept
+            if previous is None:
+                os.environ.pop("CK_TEST_LOG", None)
+            else:
+                os.environ["CK_TEST_LOG"] = previous
+            for server in servers:
+                server.close()
+
+    # An SSH error while clearing is a failed clear: the run stops, and the scenario is not played.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        (tmp / "pair.json").write_text(json.dumps({
+            "dir": "/opt/mc-pair-self-test", "log": "/opt/mc-pair-self-test/logs/latest.log",
+            "steps": "/opt/mc-pair-self-test/steps.txt",
+            "servers": [
+                {"id": "west-1", "ssh": "west-1", "host": "127.0.0.1", "port": 25565},
+                {"id": "east-1", "ssh": "east-1", "host": "127.0.0.1", "port": 25565},
+            ],
+        }))
+        plain = {"west": ["console say west", "note done"], "east": ["console say east", "note done"]}
+
+        def broken_ssh(server, command, timeout=60, input=None, binary=False):
+            raise RuntimeError("connection closed")
+
+        kept_ssh = scenario.ssh
+        scenario.ssh = broken_ssh
+        try:
+            code, record = play_main([
+                "--pair", str(tmp / "pair.json"), "--tests", str(write_steps(tmp, plain, "plain")), "--scenario", "plain",
+                "--west", "west-1", "--east", "east-1", "--no-home", "--timeout", "15", "--out", str(tmp / "out"),
+            ])
+            equal((code, record["result"]), (2, "not run"), f"a failed clear stops the pair: {record}")
+            check("connection closed" in record["why"], "and the clear's error is the reason")
+        finally:
+            scenario.ssh = kept_ssh
+
+    # --no-isolate turns the pair clear off, so a step an earlier run left is this run's miss.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        west, east = tmp / "west", tmp / "east"
+        log_path, steps_path = "/opt/mc-pair-self-test/logs/latest.log", "/opt/mc-pair-self-test/steps.txt"
+        remote_dir = "/opt/mc-pair-self-test"
+        (tmp / "pair.json").write_text(json.dumps({
+            "dir": remote_dir, "log": log_path, "steps": steps_path,
+            "servers": [
+                {"id": "west-1", "ssh": "west-1", "host": "127.0.0.1", "port": 25565},
+                {"id": "east-1", "ssh": "east-1", "host": "127.0.0.1", "port": 25565},
+            ],
+        }))
+        for folder in (west, east):
+            folder.mkdir()
+            (folder / "steps.txt").write_text("?never an old wait\n")
+            (folder / "server.log").touch()
+        folders = {"west-1": west, "east-1": east}
+        servers = [ScriptServer(folder, from_top=True, delay=0.6) for folder in (west, east)]
+
+        def local_ssh(server, command, timeout=60, input=None, binary=False):
+            folder = folders[server["id"]]
+            command = command.replace(log_path, str(folder / "server.log")).replace(steps_path, str(folder / "steps.txt"))
+            command = command.replace(remote_dir, str(folder))
+            if command.startswith("stat "):
+                path = Path(command.split()[-1])
+                size = path.stat().st_size if path.exists() else 0
+                text = f"{size}\n"
+                return text.encode() if binary else text
+            result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=timeout,
+                                    input=input.encode() if isinstance(input, str) else input)
+            if result.returncode != 0:
+                said = (result.stderr.strip()[-300:] or result.stdout.strip()[-300:]).decode(errors="replace")
+                raise RuntimeError(f"{server['id']}: {said}")
+            return result.stdout if binary else result.stdout.decode(errors="replace")
+
+        kept_ssh = scenario.ssh
+        scenario.ssh = local_ssh
+        try:
+            code, record = play_main([
+                "--pair", str(tmp / "pair.json"), "--tests", str(write_steps(tmp, plain, "left")), "--scenario", "left",
+                "--west", "west-1", "--east", "east-1", "--no-home", "--no-isolate", "--timeout", "20",
+                "--out", str(tmp / "out"),
+            ])
+            equal((code, record["result"], record["isolated"]), (1, "fail", False), f"without isolation the old wait fires: {record}")
+            check(any("?never an old wait" in miss for miss in record["misses"]), "and the miss is the old wait")
+            check("?never an old wait" in (west / "steps.txt").read_text(), "the pair's step file was not cleared")
+        finally:
+            scenario.ssh = kept_ssh
+            for server in servers:
+                server.close()
+
+
+def test_two_server_crossing():
+    """A two-server mesh --run --crossing. The same checks as the pair, and not the --pair path.
+
+    Fake logs only: this does not start Minecraft.
+    """
+    raw = scenario.two_server_crossing_steps()
+    check("?ghosted Tester1 Tester2" in raw["west"], "the two-server scenario checks ?ghosted")
+    check("note await line" in raw["east"] and "wait 20" in raw["east"], "the two-server scenario still waits")
+    check("note client 25599" in raw["west"], "the viewer's note client port is the side token")
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp)
+        by_id = {server["id"]: server for server in grid["servers"]}
+        west_port, east_port = by_id["s0000"]["port"], by_id["s0001"]["port"]
+        prepared = scenario.apply_names({side: list(lines) for side, lines in raw.items()}, "Tester1=ViewerA,Tester2=WalkerB")
+        scenario.insert_headless_walkers(prepared, {"west": west_port, "east": east_port}, "ViewerA")
+        equal(prepared["east"][:2], [f"relocate WalkerB 2100 80 -30", f"client WalkerB {east_port}"],
+              "the two-server walker is inserted on the east host's port, ahead of its steps")
+        check(prepared["east"].index(f"client WalkerB {east_port}") < prepared["east"].index("?on WalkerB"),
+              "that client is ahead of ?on")
+        check(not any(line.startswith("client ") for line in prepared["west"]), "the viewer is not given a headless client")
+        check("note client 25599" in prepared["west"], "the note client port is not rewritten")
+        check("?ghosted ViewerA WalkerB" in prepared["west"], "renaming does not drop ?ghosted")
+        check("console setblock 2009 80 -30 minecraft:stone" in prepared["west"], "2009 is not nudged")
+        servers = [ScriptServer(run / "local" / "s0000", delay=0.05), ScriptServer(run / "local" / "s0001", delay=0.05)]
+        previous = os.environ.get("CK_TEST_LOG")
+        os.environ["CK_TEST_LOG"] = str(run / "local" / "s0000" / "server.log")
+        try:
+            code, record = play_main([
+                "--run", str(run), "--tests", str(write_steps(tmp, raw, "crossing-two")), "--scenario", "crossing-two",
+                "--west", "s0000", "--east", "s0001", "--crossing", "--names", "Tester1=ViewerA,Tester2=WalkerB",
+                "--no-home", "--client-script", str(login_client(Path(tmp) / "client.sh")), "--timeout", "40",
+            ])
+            equal((code, record["result"], record["layout"]), (0, "pass", "2-server"), f"2-server crossing: {record}")
+            equal(record["servers"], {"west": "s0000", "east": "s0001"}, "the two servers are the mesh pair, not a --pair json")
+            equal(sorted(record["phases"]), ["cross", "line"], "the two-server run opened both phases")
+            played_w, played_e = servers[0].played, servers[1].played
+            check(played_e.index(f"relocate WalkerB 2100 80 -30") < played_e.index(f"client WalkerB {east_port}") < played_e.index("?on WalkerB"),
+                  "the runner inserted WalkerB on the east port")
+            check(not any(line.startswith("client ") for line in played_w), "ViewerA was not started headless")
+            check("note client 25599" in played_w and not any(line.startswith("note client ") and "25599" not in line for line in played_w),
+                  "note client 25599 was left as written")
+            check("?ghosted ViewerA WalkerB" in played_w, "the two-server run played ?ghosted")
+            check("console setblock 2009 80 -30 minecraft:stone" in played_w and "tp WalkerB 2012 -30" in played_e,
+                  "the two-server run did not nudge the old band")
+            check("note await line" not in played_e, "the line await was held, not deleted")
+        finally:
+            if previous is None:
+                os.environ.pop("CK_TEST_LOG", None)
+            else:
+                os.environ["CK_TEST_LOG"] = previous
+            for server in servers:
+                server.close()
+
+
+def test_four_server_loop():
+    """One headless walker loops west, east, south, north and back to west. Fake logs only.
+
+    On a 2x2 those are s0000, s0001, s0101 and s0100. north is the southwest cell s0100: the walker
+    crosses it on the way back to the start. No live four-server cluster is involved.
+    """
+    raw = scenario.four_server_loop_steps()
+    equal(scenario.FOUR_SERVER_LOOP, (("west", "s0000"), ("east", "s0001"), ("south", "s0101"), ("north", "s0100")),
+          "west s0000, east s0001, south s0101, north s0100 (the southwest cell)")
+    equal(scenario.loop_crossings(raw), ["east", "south", "north", "west"],
+          "the route crosses every server and the last mark is the return to west")
+    for side, lines in raw.items():
+        check(any(line.startswith("?ghosted ") for line in lines), f"{side} keeps a ?ghosted check")
+    check("wait 20" in raw["west"] and "note await leave-west" in raw["west"] and "note await leave-north" in raw["west"],
+          "the start still waits, including for the return")
+    check("note await leave-west" in raw["east"] and "note await leave-east" in raw["south"] and "note await leave-south" in raw["north"],
+          "each next server waits until the one before it has closed its phase")
+    check(not any(line.startswith("note client") for lines in raw.values() for line in lines),
+          "the loop's walker has no window of their own")
+    equal(scenario.start_side(raw, "Tester2"), "west", "the walker starts on west, the first server of the loop")
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp, cols=2, rows=2)
+        by_id = {server["id"]: server for server in grid["servers"]}
+        ports = {side: by_id[server]["port"] for side, server in scenario.FOUR_SERVER_LOOP}
+        prepared = scenario.apply_names({side: list(lines) for side, lines in raw.items()}, "Tester2=WalkerB")
+        scenario.insert_headless_walkers(prepared, ports, scenario.lead_player("Tester2=WalkerB"))
+        equal(prepared["west"][:2], [f"relocate WalkerB 1900 80 -30", f"client WalkerB {ports['west']}"],
+              "the loop inserts one headless walker on west, on that host's port")
+        check(prepared["west"].index(f"client WalkerB {ports['west']}") < prepared["west"].index("?on WalkerB"),
+              "the client step is ahead of ?on")
+        check(not any(line.startswith("client ") for side, lines in prepared.items() if side != "west" for line in lines),
+              "the other three servers do not get a client")
+        check(not any(line.startswith("note client") for lines in prepared.values() for line in lines),
+              "insertion does not add a window")
+        equal(scenario.loop_crossings(prepared), ["east", "south", "north", "west"],
+              "insertion does not drop a crossing")
+        ids = [server for _, server in scenario.FOUR_SERVER_LOOP]
+        servers = {server: ScriptServer(run / "local" / server, delay=0.05) for server in ids}
+        try:
+            code, record = play_main([
+                "--run", str(run), "--tests", str(write_steps(tmp, raw, "crossing-four")), "--scenario", "crossing-four",
+                "--west", "s0000", "--east", "s0001", "--south", "s0101", "--north", "s0100", "--crossing",
+                "--names", "Tester2=WalkerB", "--no-home", "--timeout", "40",
+            ])
+            equal((code, record["result"], record["layout"]), (0, "pass", "4-server-loop"), f"4-server loop: {record}")
+            equal(record["servers"], {"west": "s0000", "east": "s0001", "south": "s0101", "north": "s0100"},
+                  "the four cells are the ones the loop names")
+            equal(sorted(record["phases"]), ["home", "leave-east", "leave-north", "leave-south", "leave-west"],
+                  "every side closed its phase, and west closed the return")
+            played = {side: servers[server].played for side, server in scenario.FOUR_SERVER_LOOP}
+            equal(scenario.loop_crossings(played), ["east", "south", "north", "west"],
+                  "the played steps crossed every server and returned west")
+            check(played["west"].index(f"client WalkerB {ports['west']}") < played["west"].index("?on WalkerB"),
+                  "the runner inserted the walker")
+            check(played["west"].index("?gone WalkerB") < played["west"].index("?arrived WalkerB") < played["west"].index("note cross west"),
+                  "west sees the walker leave and then come back")
+            check(not any(line.startswith("note client") for lines in played.values() for line in lines),
+                  "the loop opened no window")
+            check(sum(1 for lines in played.values() for line in lines if line.startswith("client ")) == 1,
+                  "one headless client, on the start")
+            for side, lines in played.items():
+                check(any(line.startswith("?ghosted ") for line in lines), f"{side} played ?ghosted")
+                check(not any(line.startswith("note await ") for line in lines), f"{side} was not sent an await")
+        finally:
+            for server in servers.values():
                 server.close()
 
 
@@ -3022,7 +3455,8 @@ SECTIONS = {
     "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_switches, test_config_switches, test_hosts, test_bots, test_look, test_boxes, test_watch, test_watch_places,
              test_down, test_remote_stop, test_stage],
     "holdlog": [test_holdlog],
-    "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
+    "scenario": [test_scenario_units, test_headless_walker_insertion, test_isolate, test_remote_commands, test_scenario_runs,
+                 test_pair_crossing_plays, test_two_server_crossing, test_four_server_loop],
     "managed_players": [test_managed_players],
     "ladder": [test_ladder_rows, test_ladder_places, test_ladder_lock, test_ladder_walk],
 }
