@@ -307,6 +307,46 @@ void Bot::turnedAway(const std::string& state, const std::string& said) {
   lost(why);
 }
 
+void Bot::toldInPlay(const std::string& said) {
+  ToldPlay what = readToldInPlay(said);
+  if (what == ToldPlay::Other) return;
+  Counters& c = counters();
+  switch (what) {
+    case ToldPlay::TooBig: {
+      // "You carry too much to save: 1,184 KB, and the limit is 1,024 KB. ...": the two sizes go into the line.
+      static const std::string kHead = "You carry too much to save: ";
+      size_t end = said.find(". ", kHead.size());
+      std::string sizes = said.compare(0, kHead.size(), kHead) == 0 ? said.substr(kHead.size(), end == std::string::npos ? 60 : std::min<size_t>(60, end - kHead.size())) : "";
+      for (char& ch : sizes) {
+        if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+      }
+      c.toldTooBig.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " told it carries too much to save" + (sizes.empty() ? "" : ": " + sizes));
+      break;
+    }
+    case ToldPlay::TooMuch:
+      c.toldTooMuch.fetch_add(1, std::memory_order_relaxed);
+      toldStopTick_ = ticks_;
+      say(spec_.name + " told it carries too much, so nothing moved");
+      break;
+    case ToldPlay::TakeRefused:
+      c.toldTakeRefused.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " told it carries too much to pick that up");
+      break;
+    case ToldPlay::Unsaved:
+      c.toldUnsaved.fetch_add(1, std::memory_order_relaxed);
+      toldStopTick_ = ticks_;
+      say(spec_.name + " told its things could not be saved just now, so nothing moved");
+      break;
+    case ToldPlay::SavedAgain:
+      c.toldSavedAgain.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " told its things are saved again");
+      break;
+    case ToldPlay::Other:
+      break;
+  }
+}
+
 void Bot::waitInLine(const ToldAway& told) {
   // The game's client shows the words and does nothing; the player joins again when they say. So does the
   // bot: away for the time it was told, with no connection, and not one try sooner. It is not a failed
@@ -983,6 +1023,12 @@ void Bot::handlePlay(int packetId, const uint8_t* body, size_t len) {
   }
   if (packetId == pid(CbPlay::DISCONNECT)) {
     turnedAway("play", componentText(body, len));
+    return;
+  }
+  if (packetId == pid(CbPlay::SYSTEM_CHAT)) {
+    // A text component, then whether it goes above the hotbar. What the server says of a record that is not saved
+    // is short: a longer text is somebody's chat and is not read.
+    if (len <= 2048) toldInPlay(componentText(body, len));
   }
 }
 

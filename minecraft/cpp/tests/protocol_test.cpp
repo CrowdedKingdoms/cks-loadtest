@@ -551,6 +551,12 @@ static void testStatsFormat() {
   s.fullTold = 87;
   s.fullStopped = 88;
   s.fullWaiting = 89;
+  s.toldTooBig = 91;
+  s.toldTooMuch = 92;
+  s.toldTakeRefused = 93;
+  s.toldUnsaved = 94;
+  s.toldSavedAgain = 95;
+  s.actRefusedTold = 96;
   s.stuckNow = 52;
   s.stuckTotal = 53;
   s.hazAvoided = {0, 61, 62, 63, 64, 65, 66, 67, 68, 70};
@@ -565,7 +571,9 @@ static void testStatsFormat() {
                      "act_items_sent=15 act_items_ok=25 act_items_refused=35 "
                      "act_skipped_no_item=41 act_skipped_no_target=42 act_items_picked=43 act_escapes=44 "
                      "connect_retries=51 line_told=81 line_waiting=82 line_in=83 line_waited_s=84 line_waited_s_max=85 "
-                     "busy_told=86 full_told=87 full_stopped=88 full_waiting=89 stuck_now=52 stuck_total=53 "
+                     "busy_told=86 full_told=87 full_stopped=88 full_waiting=89 "
+                     "told_too_big=91 told_too_much=92 told_take_refused=93 told_unsaved=94 told_saved_again=95 act_refused_told=96 "
+                     "stuck_now=52 stuck_total=53 "
                      "haz_avoided_lava=61 haz_avoided_fire=62 haz_avoided_magma=63 haz_avoided_cactus=64 haz_avoided_berry=65 "
                      "haz_avoided_powder_snow=66 haz_avoided_drop=67 haz_avoided_water=68 haz_avoided_rise=70 haz_retreats=69";
   check(got == want, "formatStats: " + got);
@@ -584,7 +592,7 @@ static void testStatsFormat() {
     check(value == "0", "formatStats: a value that is not a number: " + value);
     fields++;
   }
-  check(fields == 13 + 15 + 4 + 3 + 9 + 10, "formatStats: " + std::to_string(fields) + " fields");
+  check(fields == 13 + 15 + 4 + 3 + 9 + 6 + 10, "formatStats: " + std::to_string(fields) + " fields");
   for (int role = 0; role < kRoles; role++) {
     check(std::string(roleName(static_cast<Role>(role))) == kRoleNames[role], "role names");
   }
@@ -2107,6 +2115,7 @@ int main(int argc, char** argv) {
     testAltitudeRamp();
     testRejoinBackoff();
     testToldAwayWords();
+    testToldInPlayWords();
     testGrid();
     testRespawnPacket();
     testStatusCadence();
@@ -2129,6 +2138,7 @@ int main(int argc, char** argv) {
     testRedstoneRole();
     testMobsRole();
     testItemsRole();
+    testToldInPlay();
     std::cout << "protocol_test: activity ok\n";
   }
   if (wanted("hazards")) {

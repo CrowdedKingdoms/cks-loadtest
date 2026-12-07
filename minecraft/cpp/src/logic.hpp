@@ -154,6 +154,29 @@ int spanSeconds(const std::string& text);
 // literal is one string; of a compound, every string in it, in order, a space between. Empty when it is not one.
 std::string componentText(const uint8_t* body, size_t len);
 
+// ----- told in play: a record that is not saved -----
+//
+// A CrowdyCraft server lets a player whose record CK does not have as it is now give nothing to the world and
+// take nothing from it (cks-minecraft-mod PR 122), and by default refuses a take that would make the record too
+// big to save. It tells the player in words, in chat or above the hotbar (both are the system chat packet). The
+// game's client shows them; what the player then does is theirs. A bot does nothing more than before, and counts
+// what it was told: an action the server stopped for this is not one that failed.
+
+enum class ToldPlay : uint8_t { Other = 0, TooBig = 1, TooMuch = 2, TakeRefused = 3, Unsaved = 4, SavedAgain = 5 };
+
+// Reads the words that server tells a player in play (its cluster/UnsavedRecord, as of its dev of 2026-12-07):
+// TooBig "You carry too much to save: N KB, and the limit is M KB. ..." (chat, as the state begins and every five
+// minutes); TooMuch "You carry too much. ..." (above the hotbar: something was stopped because the record is too
+// big, or a swap that would make it so was not made); TakeRefused "You carry too much to pick that up. ..." (a
+// thing was left lying; the player is saved and stopped in nothing else); Unsaved "Your things could not be saved
+// just now, so nothing moved. ..." (something was stopped because a save was not taken for another reason);
+// SavedAgain "Your things are saved again.". Anything else is Other.
+ToldPlay readToldInPlay(const std::string& text);
+
+// The server says why it stopped something at most every two seconds: an action that settles refused counts as
+// one the bot was told about when the words came no longer than this before it began.
+inline constexpr int kToldStopTicks = 40;
+
 // A player told to join again "within 50 minutes" to keep their place comes back inside the 50.
 inline constexpr int kLineAwayMaxSeconds = 45 * 60;
 // The wait when the line's words name no time (they always do today).
@@ -239,6 +262,16 @@ struct FleetStats {
   uint64_t fullTold = 0;
   uint64_t fullStopped = 0;
   uint64_t fullWaiting = 0;
+  // A record that is not saved: times a bot was told its record is too big to save; that something was stopped
+  // because it carries too much; that a thing was left lying because the record would be too big with it; that
+  // something was stopped because a save was not taken for another reason; that its things are saved again; and
+  // the actions that settled refused after the bot was told one of the two stops.
+  uint64_t toldTooBig = 0;
+  uint64_t toldTooMuch = 0;
+  uint64_t toldTakeRefused = 0;
+  uint64_t toldUnsaved = 0;
+  uint64_t toldSavedAgain = 0;
+  uint64_t actRefusedTold = 0;
   uint64_t stuckNow = 0;
   uint64_t stuckTotal = 0;
   // By kind: none (never counted), lava, fire, magma, cactus, berry, powder_snow, drop, water, rise.
