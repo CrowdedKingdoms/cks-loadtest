@@ -87,21 +87,32 @@ def ssh(server, command, timeout=60, input=None, binary=False):
 
 
 class Reach:
-    """A mesh's servers' logs and step files: files under the run folder for a local mesh, Tailscale SSH otherwise."""
+    """A mesh's servers' logs and step files: files under the run folder for a local mesh, Tailscale SSH otherwise.
 
-    def __init__(self, run, mesh):
+    `log` and `steps` are the remote files. Left unset, they are `/opt/mc-mesh/server.log` and
+    `/opt/mc-mesh/steps.txt`, read from `REMOTE_DIR` when the command runs. A caller that names them (the hotbar
+    regression, for the pair's own files) does not change that default for anyone else.
+    """
+
+    def __init__(self, run, mesh, log=None, steps=None):
         self.run = Path(run)
         self.local = bool(mesh.get("local"))
+        self.log = log
+        self.steps = steps
 
     def folder(self, server):
         return self.run / "local" / server["id"]
 
     def remote_log(self):
-        """The server log a remote mesh reads, or the path a seam --pair named."""
+        """The server log a remote mesh reads, a path this reach was given, or the path a seam --pair named."""
+        if self.log:
+            return self.log
         return REMOTE_LOG if PAIR else f"{REMOTE_DIR}/server.log"
 
     def remote_steps(self):
-        """The step file a remote mesh appends, or the path a seam --pair named."""
+        """The step file a remote mesh appends, a path this reach was given, or the path a seam --pair named."""
+        if self.steps:
+            return self.steps
         return REMOTE_STEPS if PAIR else f"{REMOTE_DIR}/steps.txt"
 
     def log_size(self, server):
