@@ -15,8 +15,10 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -135,7 +137,9 @@ class Bots:
 
     def __init__(self, old=False, play=100, drop_after=None, turn_away=()):
         self.lines, self.old, self.play, self.asked, self.drop_after = [], old, play, 0, drop_after
-        self.turn_away, self.closed = set(turn_away), ["Load1:stopped"]
+        self.turn_away, self.told_full, self.closed = set(turn_away), set(), ["Load1:stopped"]
+        # More keys for `stats`, as a load client of 2026-12-06 has them (the sign-in line, the world full).
+        self.extra = ""
         self.lock = threading.Lock()
         outer = self
 
@@ -165,13 +169,15 @@ class Bots:
                 play = self.play if self.drop_after is None or n <= self.drop_after else self.play - 5
                 return (f"ok total={self.play} connecting={self.play - play} login=0 config=0 play={play} placed={play} closed=0 transfers=0 rejoins={0 if play == self.play else 5} "
                         f"deaths=0 respawns=0 crossings={n * 50} tick_ms_max={3 + n % 2} act_blocks_sent={n * 12} act_blocks_ok={n * 10} act_blocks_refused={n * 2} "
-                        f"act_skipped_no_item={n}")
+                        f"act_skipped_no_item={n}{self.extra}")
             if self.old and line.split()[0].startswith("activity"):
                 return "err unknown"
             if line == "list closed":
                 return "ok " + ",".join(self.closed) if self.closed else "ok"
             if line.startswith("add ") and line.split()[1] in self.turn_away:
                 self.closed.append(line.split()[1] + ":connection closed")
+            if line.startswith("add ") and line.split()[1] in self.told_full:
+                self.closed.append(line.split()[1] + ":told the shared world is full")
             return "ok"
 
     def close(self):
@@ -254,19 +260,90 @@ def local_mesh(tmp, cols=2, rows=1, logs=None, origin_x=113, origin_z=-66):
         folder.mkdir(parents=True)
         (folder / "steps.txt").write_text("")
         (folder / "server.log").write_text((logs or {}).get(server["id"], meter()) + "\n")
+        (folder / "config").mkdir()
+        (folder / "config" / "crowdedkingdoms-server.json").write_text(json.dumps(server_config()))
     (run / "settings.json").write_text(json.dumps({"fake": True, "botPrefix": "Load", "bots": 100, "flyAtY": 210, "ground": False}))
     return run, grid
 
 
-def fake_jar(path, fleet_config=False, fake_fleet=False, load_fields=("names", "flyAtY"), locator=False, sources=False, mark=False):
+def server_config(environment="dev", **changed):
+    """The config a server of the mod's dev of 2026-12-07 writes back as it starts: every key its jar knows, the
+    environments among them (which a payload's file does not have). `changed`: a path with __ for the dot, to a
+    value, or to None for a key that jar does not have (signIn__early=False, cluster__refuseTooBigTakes=None)."""
+    config = {"version": 2, "environment": environment, "environments": {"dev": {"origin": "https://example.invalid", "appId": "1"}},
+              "cluster": {"file": "", "serverId": "", "fleetSession": True, "refuseTooBigTakes": True}, "blocks": {"editCompleteThrough": False, "editServerReads": False},
+              "signIn": {"lineMessage": True, "queueTicket": False, "early": True}}
+    for path, value in changed.items():
+        section, key = path.split("__")
+        if value is None:
+            config[section].pop(key, None)
+        else:
+            config[section][key] = value
+    return config
+
+
+def class_file(name, fields, strings=()):
+    """A compiled class's bytes with those fields ({name: descriptor}) and no code: what mesh.class_fields reads. A
+    static field named NOT_A_KEY is added, which is no key of the config. `strings` are string constants of its
+    code, as a default written into a method is."""
+    pool = []
+
+    def utf(text):
+        pool.append(b"\x01" + struct.pack(">H", len(text.encode())) + text.encode())
+        return len(pool)
+
+    def klass(text):
+        pool.append(b"\x07" + struct.pack(">H", utf(text)))
+        return len(pool)
+
+    this, parent = klass(name), klass("java/lang/Object")
+    for text in strings:
+        pool.append(b"\x08" + struct.pack(">H", utf(text)))
+    entries = [(0x0001, utf(field), utf(descriptor)) for field, descriptor in fields.items()] + [(0x0019, utf("NOT_A_KEY"), utf("Ljava/lang/String;"))]
+    return (b"\xca\xfe\xba\xbe" + struct.pack(">HHH", 0, 69, len(pool) + 1) + b"".join(pool) + struct.pack(">HHHH", 0x0031, this, parent, 0)
+            + struct.pack(">H", len(entries)) + b"".join(struct.pack(">HHHH", access, field, descriptor, 0) for access, field, descriptor in entries) + struct.pack(">HH", 0, 0))
+
+
+# The Application API's origin on each tier, as the mod's ServerConfig names them for its environments.
+TIER_ORIGINS = ("https://ck.dev.crowdedkingdoms.com", "https://ck.test.crowdedkingdoms.com", "https://ck.prod.crowdedkingdoms.com")
+
+
+def real_jar(path, takes=True, sign_in=("lineMessage", "queueTicket", "early"), origins=TIER_ORIGINS):
+    """A zip whose ServerConfig classes are real class files, with the fields the mod's dev of 2026-12-07 has
+    (`takes`: cluster.refuseTooBigTakes among them; `sign_in`: the signIn keys) and the origins it names for its
+    environments as string constants. Nothing in it runs."""
+    base = "com/crowdedkingdoms/minecraft/server/"
+    inner = "L" + base + "config/ServerConfig$%s;"
+    cluster = {"file": "Ljava/lang/String;", "serverId": "Ljava/lang/String;", "relay": "Z", "redstone": "Z", "blockMirror": "Z", "presenceBlocks": "I", "spawnWhereJoined": "Z",
+               "sessionAtHome": "Z", "locatorBar": "Ljava/lang/String;", "fleetSession": "Z", "showLines": "Z"}
+    if takes:
+        cluster["refuseTooBigTakes"] = "Z"
+    with zipfile.ZipFile(path, "w") as jar:
+        jar.writestr(base + "config/ServerConfig.class", class_file(base + "config/ServerConfig", {
+            "version": "I", "environment": "Ljava/lang/String;", "environments": "Ljava/util/Map;", "testOfflineMode": "Z", "viewDistanceBlocks": "I",
+            "cluster": inner % "Cluster", "blocks": inner % "Blocks", "signIn": inner % "SignIn", "loadAccounts": inner % "LoadAccounts", "geoip": inner % "GeoIp"},
+            ("dev", "test", "prod", "100038969531392", "") + tuple(origins)))
+        jar.writestr(base + "config/ServerConfig$Cluster.class", class_file(base + "config/ServerConfig$Cluster", cluster))
+        jar.writestr(base + "config/ServerConfig$Blocks.class", class_file(base + "config/ServerConfig$Blocks", {
+            "fluidSourcesOnly": "Z", "fluidOrderSeconds": "I", "editCompleteThrough": "Z", "editServerReads": "Z"}))
+        jar.writestr(base + "config/ServerConfig$SignIn.class", class_file(base + "config/ServerConfig$SignIn", {key: "Z" for key in sign_in}))
+        jar.writestr(base + "config/ServerConfig$LoadAccounts.class", class_file(base + "config/ServerConfig$LoadAccounts", {
+            "names": "Ljava/lang/String;", "flyAtY": "I", "ground": "Z", "invulnerable": "Z", "kit": "Ljava/util/Map;"}))
+        jar.writestr(base + "config/ServerConfig$GeoIp.class", class_file(base + "config/ServerConfig$GeoIp", {"serverCountry": "Ljava/lang/String;", "countryDatabase": "Ljava/lang/String;"}))
+        jar.writestr(base + "ck/FakeTransport.class", b"\xca\xfe sessions openFleetSession")
+    return path
+
+
+def fake_jar(path, fleet_config=False, fake_fleet=False, load_fields=("names", "flyAtY"), locator=False, sources=False, mark=False, reads=False):
     """A zip with the class names and words jar_support looks for; nothing in it runs."""
     base = "com/crowdedkingdoms/minecraft/server/"
     with zipfile.ZipFile(path, "w") as jar:
         jar.writestr(base + "config/ServerConfig$Cluster.class", b"\xca\xfe sessionAtHome " + (b"fleetSession " if fleet_config else b"") + (b"locatorBar" if locator else b""))
         jar.writestr(base + "config/ServerConfig$LoadAccounts.class", b"\xca\xfe " + " ".join(load_fields).encode())
         jar.writestr(base + "ck/FakeTransport.class", b"\xca\xfe sessions " + (b"openFleetSession" if fake_fleet else b""))
-        if sources or mark:
-            jar.writestr(base + "config/ServerConfig$Blocks.class", b"\xca\xfe" + (b" fluidSourcesOnly" if sources else b"") + (b" editCompleteThrough" if mark else b""))
+        if sources or mark or reads:
+            jar.writestr(base + "config/ServerConfig$Blocks.class", b"\xca\xfe" + (b" fluidSourcesOnly" if sources else b"") + (b" editCompleteThrough" if mark else b"")
+                         + (b" editServerReads" if reads else b""))
     return path
 
 
@@ -540,6 +617,627 @@ def test_payload():
         equal(config()["blocks"], {"fluidSourcesOnly": True, "editCompleteThrough": True}, "and both are written")
         equal(exits(mesh.main, base + ["--mod-jar", str(marked)]), None, "neither asked")
         check("blocks" not in config(), "and with neither asked the config has no blocks at all, as before")
+        # A server's own reads of stored edits: the same shape, and one thing more. The mod's switch does nothing
+        # without a fleet session, so a payload without one is refused.
+        check("no blocks.editServerReads" in str(exits(mesh.main, base + ["--mod-jar", str(marked), "--edit-server-reads"])), "server reads on a jar without the switch are refused")
+        reading = fake_jar(tmp / "reads.jar", fleet_config=True, fake_fleet=True, locator=True, sources=True, mark=True, reads=True)
+        refused = str(exits(mesh.main, base + ["--mod-jar", str(reading), "--edit-server-reads", "--session-mode", "home"]))
+        check("does nothing without a fleet session" in refused and "--session-mode home" in refused and "Ask for --session-mode fleet" in refused,
+              f"server reads without a fleet session are refused, and the mode is named: {refused}")
+        check("does nothing without a fleet session" in str(exits(mesh.main, base + ["--mod-jar", str(reading), "--edit-server-reads", "--cluster-json", '{"fleetSession": false}'])),
+              "and with the fleet session switched off by --cluster-json too")
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(reading), "--edit-server-reads"])
+        equal((config()["blocks"], mesh.run_record(run)["blocks"], mesh.run_record(run)["tier"]), ({"editServerReads": True}, {"editServerReads": True}, {}),
+              "alone, the config and run.json say it alone; on the in-memory CK there is no tier to read")
+        check("stored edits read by the server rule, by each server as itself (its org token);" in out.getvalue() and err.getvalue() == "", f"and the payload's line says it: {out.getvalue()} {err.getvalue()}")
+        equal(exits(mesh.main, base + ["--mod-jar", str(reading), "--edit-complete-through", "--edit-server-reads"]), None, "the mark and server reads together: the next mesh's two")
+        equal(config()["blocks"], {"editCompleteThrough": True, "editServerReads": True}, "and both are written")
+        equal(exits(mesh.main, base + ["--mod-jar", str(reading), "--fluid-sources-only", "--edit-complete-through", "--edit-server-reads"]), None, "all three")
+        equal((config()["blocks"], config()["cluster"]["fleetSession"]), ({"fluidSourcesOnly": True, "editCompleteThrough": True, "editServerReads": True}, True),
+              "all three are written, beside the fleet session server reads need")
+        with quiet() as (out, _):
+            mesh.main(base + ["--mod-jar", str(reading)])
+        check("blocks" not in config() and "stored edits read by the server rule, with players' tokens;" in out.getvalue(), "none asked: no blocks, and the line says how edits are read")
+        # On live CK a switch can be written for a tier whose API does not take it yet. With a versions command the
+        # tier is read and an older API refuses the payload; without one that is said, loudly. The secrets file is a
+        # stand-in: no key of it is a real one.
+        (tmp / "secrets.env").write_text("CROWDY_API_ORIGIN=https://ck.dev.crowdedkingdoms.com\nCROWDY_ORG_TOKEN=stand-in\nCROWDY_ID_PEPPER=stand-in\nCROWDY_CLUSTER_SECRET=stand-in\n")
+        live = [word for word in base if word != "--fake"] + ["--secrets-env", str(tmp / "secrets.env"), "--mod-jar", str(reading)]
+
+        def tier(*lines):
+            script = tmp / "versions.sh"
+            script.write_text("#!/bin/sh\n" + "".join(f"echo '{line}'\n" for line in lines))
+            script.chmod(0o755)
+            return ["--versions-cmd", str(script)]
+
+        with quiet() as (out, err):
+            mesh.main(live + ["--edit-complete-through", "--edit-server-reads"])
+        check("NOT CHECKED: --edit-server-reads needs an Application API of v2.101.0 or later" in err.getvalue()
+              and "NOT CHECKED: --edit-complete-through needs an Application API of v2.97.0 or later" in err.getvalue() and "mesh.py switches" in err.getvalue(),
+              f"with no versions command each switch is said as not checked, and what to run after the first start: {err.getvalue()}")
+        equal(mesh.run_record(run)["tier"], {"editCompleteThrough": {"least": "v2.97.0", "checked": False}, "editServerReads": {"least": "v2.101.0", "checked": False}},
+              "and run.json says it was not checked")
+        check("the same token reads the app's stored edits" in out.getvalue(), "the org token's part is said")
+        old_api = tier("ck-api host-1 v2.100.0 since Sat 2026-12-05 19:00:26 UTC", "api-instance api-1 ReadyForClients v2.100.0 last written t", "api-instance api-3 Offline v2.94.0")
+        refused = str(exits(mesh.main, live + ["--edit-server-reads"] + old_api))
+        check("--edit-server-reads needs an Application API of v2.101.0 or later" in refused and "api-1 v2.100.0" in refused and "api-3" not in refused and "Leave --edit-server-reads out" in refused,
+              f"an API that takes players and is older than the switch needs refuses the payload; an instance that is offline is not counted: {refused}")
+        equal(exits(mesh.main, live + ["--edit-complete-through"] + old_api), None, "the mark needs v2.97.0, which that tier has")
+        equal(mesh.run_record(run)["tier"], {"editCompleteThrough": {"least": "v2.97.0", "checked": True, "instances": {"api-1": "v2.100.0"}}}, "and run.json names what was read")
+        check("--edit-complete-through needs an Application API of v2.97.0" in str(exits(mesh.main, live + ["--edit-complete-through"] + tier("api-instance api-1 ReadyForClients v2.96.1"))),
+              "the mark on a tier before v2.97.0 is refused the same way")
+        with quiet() as (_, err):
+            mesh.main(live + ["--edit-complete-through", "--edit-server-reads"] + tier("api-instance api-1 ReadyForClients v2.101.0", "api-instance api-2 ReadyForClients v2.101.0"))
+        equal((err.getvalue(), mesh.run_record(run)["tier"]["editServerReads"]), ("", {"least": "v2.101.0", "checked": True, "instances": {"api-1": "v2.101.0", "api-2": "v2.101.0"}}),
+              "a tier that takes both: nothing is said as unchecked, and run.json names the instances")
+        with quiet() as (_, err):
+            mesh.main(live + ["--edit-server-reads"] + tier("ck-api host-1 v2.101.0 since Sat 2026-12-05 19:00:26 UTC"))
+        check("NOT CHECKED: --edit-server-reads" in err.getvalue() and "printed no line" in err.getvalue(), "a versions command with no `api-instance` line: not checked, and said")
+        check("stand-in" not in json.dumps(mesh.run_record(run)) and "CROWDY" not in json.dumps(mesh.run_record(run)), "and still no secret in run.json")
+
+
+def test_switches():
+    """What the servers' logs say of the two stored-edit switches, against what the payload asked: `switches`."""
+    equal(mesh.api_versions("ck-api one v1 since x\napi-instance api-1 ReadyForClients v2.101.0 last written t\napi-instance api-3 Offline v2.94.0\napi-instance api-4 Starting\n"),
+          {"api-1": ("ReadyForClients", (2, 101, 0)), "api-3": ("Offline", (2, 94, 0)), "api-4": ("Starting", None)}, "the API's instances with their versions, as a versions command prints them")
+    head = "[12:00:00] [main/INFO]: Loading Minecraft 26.3 with Fabric Loader 0.19.5"
+    mark = ("[12:00:02] [Server thread/INFO]: Crowded Kingdoms server: reads of stored edits ask from CK's mark of how far the read before was complete "
+            "(blocks.editCompleteThrough), and each area is read by the server's own rule every 1800 s as a check")
+    reads = ("[12:00:03] [Server thread/INFO]: Crowded Kingdoms server: reads stored block edits as itself, with its org token, where Crowded Kingdoms takes that, "
+             "and with a player's token where it does not (blocks.editServerReads)")
+    no_fleet = ("[12:00:03] [Server thread/INFO]: Crowded Kingdoms server: blocks.editServerReads is on and does nothing without a fleet session (cluster.fleetSession): "
+                "stored block edits are read with players' tokens")
+    started = "[12:00:04] [Server thread/INFO]: Stored block edits: this server reads its own ground as it starts, as itself: 9 areas"
+    refused = ("[12:00:05] [crowdedkingdoms-edits/INFO]: Stored block edits: Crowded Kingdoms does not let this server read them as itself here (ORG_TOKEN_NOT_ALLOWED; an "
+               "Application API from v2.101.0 takes an org token that holds fleet:session). It reads with its players' tokens, as before, and asks as itself again every 30 minutes")
+    again = "[12:31:00] [crowdedkingdoms-edits/INFO]: Stored block edits: Crowded Kingdoms lets this server read them as itself now; it reads with its org token"
+    unanswered = ("[12:00:06] [crowdedkingdoms-edits/INFO]: Crowded Kingdoms does not say how far a read of stored edits is complete here (completeThrough, an Application API "
+                  "before v2.97.0)")
+    text = "\n".join([head, no_fleet, meter(), head, mark, reads, started, refused, meter()])
+    equal(mesh.since_start(text).count("Loading Minecraft"), 1, "a log is read from its last start")
+    said = mesh.switch_said(mesh.since_start(text))
+    equal((said["mark"], said["reads"], said["readsNoFleet"], said["startRead"], said["startAreas"], said["readsRefused"], said["refusedCodes"], said["readsAgain"], said["markUnanswered"]),
+          (1, 1, 0, 1, 9, 1, {"ORG_TOKEN_NOT_ALLOWED": 1}, 0, 0), "the lines of the last start: the mark, the server's own reads, its ground read as it started, a refusal with CK's code")
+    equal(mesh.switch_said(text)["readsNoFleet"], 1, "and the whole log has the earlier start's line too")
+    good = mesh.switch_said("\n".join([head, mark, reads, started]))
+    default = mesh.switch_said("\n".join([head, mark, reads]))
+    both = {"editCompleteThrough": True, "editServerReads": True}
+    lines, problems = mesh.switch_findings(both, {"out": default, "s0000": good, "s0001": good})
+    equal(problems, [], "every server says both: nothing to tell")
+    check("blocks.editCompleteThrough asked: 3 of 3 servers say they read stored edits from CK's mark" in lines[0]
+          and "blocks.editServerReads asked: 3 of 3 servers say they read stored edits as themselves; 2 read their own ground as they started (18 areas" in lines[1]
+          and "CK refused the read on 0" in lines[1], f"and the two lines say how many: {lines}")
+    lines, problems = mesh.switch_findings(both, {"out": default, "s0000": said, "s0001": mesh.switch_said(head), "s0002": mesh.switch_said("\n".join([head, mark, no_fleet])),
+                                                  "s0003": mesh.switch_said("\n".join([head, mark, unanswered, reads, refused, again])), "s0004": None})
+    check(any(line.startswith("s0004: its log was not read") for line in problems), "a server whose log was not read is a problem")
+    check(any(line.startswith("s0000: CK refused its read as itself (ORG_TOKEN_NOT_ALLOWED 1") for line in problems), f"a server CK refuses reads the old way, and that is named: {problems}")
+    check(sum(1 for line in problems if line.startswith("s0001: says nothing of")) == 2, "a server that says nothing of a switch that was asked: once for each switch")
+    check(any(line.startswith("s0002: blocks.editServerReads is on and does nothing") for line in problems), "a server with the switch on and no fleet session")
+    check(any(line.startswith("s0003: CK does not answer the mark here") for line in problems) and not any(line.startswith("s0003: CK refused") for line in problems)
+          and any(line.startswith("s0003: CK refused its read as itself (ORG_TOKEN_NOT_ALLOWED 1) and has taken it again since") for line in lines),
+          f"an API that does not answer the mark is a problem; a refusal CK has taken back since is told and is none: {problems} {lines}")
+    lines, problems = mesh.switch_findings({}, {"s0000": good, "s0001": mesh.switch_said(head)})
+    check(len(problems) == 2 and all(line.startswith("s0000: says it reads") and "did not ask for" in line for line in problems), f"a switch on that the payload did not ask for is told too: {problems}")
+    equal(mesh.switch_findings({}, {"s0000": mesh.switch_said(head)})[1], [], "nothing asked and nothing said: no problem")
+    with tempfile.TemporaryDirectory() as tmp:
+        logs = {"out": "\n".join([head, mark, reads, meter(players=0)]), "s0000": "\n".join([head, no_fleet, head, mark, reads, started, meter()]),
+                "s0001": "\n".join([head, mark, reads, started, meter()])}
+        run, grid = local_mesh(tmp, logs=logs)
+        (run / "run.json").write_text(json.dumps({"blocks": both}))
+        with quiet() as (out, _):
+            mesh.main(["switches", "--run", str(run)])
+        check("switches: blocks.editServerReads asked: 3 of 3 servers" in out.getvalue() and "switches: every server says what the payload asked" in out.getvalue(),
+              f"a local mesh's logs, read from each server's last start: {out.getvalue()}")
+        (run / "local" / "s0001" / "server.log").write_text("\n".join([head, mark, reads, started, refused, meter()]) + "\n")
+        equal(exits(mesh.main, ["switches", "--run", str(run)]), 1, "a server on which a switch does nothing: the exit is 1")
+        with quiet() as (out, _):
+            try:
+                mesh.main(["switches", "--run", str(run), "--json"])
+            except SystemExit:
+                pass
+        check("switches: NOT AS ASKED: s0001: CK refused its read as itself (ORG_TOKEN_NOT_ALLOWED 1" in out.getvalue() and '"problems": ["s0001: CK refused' in out.getvalue(),
+              f"and it is named, on a line and in --json: {out.getvalue()}")
+        (run / "run.json").write_text(json.dumps({"blocks": {}}))
+        equal(exits(mesh.main, ["switches", "--run", str(run)]), 1, "a payload that asked for neither, on servers that say both: told, exit 1")
+    # `watch` shows the rows left alone after an edit on a line of their own, with the most a server may remember.
+    with tempfile.TemporaryDirectory() as tmp:
+        held = " feat11[editReplacedLeft=1 editReplacedKeptNow={} editHeardNoted=4 editHeardLeft=2 editHeardKeptNow={}]"
+        logs = {"out": meter(players=0), "s0000": meter(extra=held.format(210, 3)), "s0001": meter(extra=held.format(40, 0))}
+        run, _ = local_mesh(tmp, logs=logs)
+        with quiet() as (out, _):
+            mesh.main(["watch", "--run", str(run), "--all"])
+        check("-- rows a read left alone after an edit (feat11), in the meter lines since the reading before: after an own edit 2, after a heard one 4; heard edits noted 8; "
+              "remembered now: own 250 (most on one server 210 of 65,536, 0.3%, s0000), heard 3 (most on one server 3 of 65,536, 0.0%, s0000)" in out.getvalue(),
+              f"watch's line for feat11: {out.getvalue()}")
+        equal(mesh.held_line({"seamWaits": {"sum": 3, "worst": 3, "worstServer": "s0000", "servers": 1}}), "", "and none on a mesh whose jars have no feat11")
+
+
+def test_config_switches():
+    """The mod's other switches: `payload` lays them over the config, each key checked against the jar's own config
+    classes; `switches` reads them back from the config every server wrote as it started."""
+    fields = mesh.class_fields(class_file("a/B", {"early": "Z", "presenceBlocks": "I"}))
+    equal(fields, {"early": "Z", "presenceBlocks": "I"}, "a class's own fields with their kinds, the static one left out")
+    try:
+        mesh.class_fields(b"\xca\xfe not a class")
+        check(False, "bytes that are not a class were read as one")
+    except ValueError:
+        check(True, "bytes that are not a class raise")
+    with tempfile.TemporaryDirectory() as tmp:
+        run, _ = local_mesh(tmp)
+        tmp = Path(tmp)
+        (tmp / "api.jar").write_bytes(b"api")
+        (tmp / "launch.jar").write_bytes(b"launch")
+        new = real_jar(tmp / "new.jar")
+        before = real_jar(tmp / "before.jar", takes=False, sign_in=("lineMessage", "queueTicket"))
+        stand_in = fake_jar(tmp / "stand-in.jar", fleet_config=True, fake_fleet=True, locator=True)
+        got = mesh.config_fields(new)
+        check(got["cluster"]["refuseTooBigTakes"] == "Z" and got["signIn"] == {"lineMessage": "Z", "queueTicket": "Z", "early": "Z"} and got[""]["environment"] == "Ljava/lang/String;",
+              f"the keys a jar's config has, by section: {got}")
+        equal(mesh.config_fields(stand_in), None, "a stand-in jar, whose classes are not class files: nothing can be read")
+        base = ["payload", "--run", str(run), "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"), "--bots", "5", "--fake"]
+
+        def config():
+            return json.loads((run / "payload" / "config" / "crowdedkingdoms-server.json").read_text())
+
+        # Nothing asked: the config says nothing of them, and the jar's own defaults stand.
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(new)])
+        check("refuseTooBigTakes" not in config()["cluster"] and "signIn" not in config() and mesh.run_record(run)["config"] == {},
+              f"nothing asked: nothing written, and run.json says nothing was laid over: {config()}")
+        check("is refused where the jar has the rule (cluster.refuseTooBigTakes left to the jar's own default" in out.getvalue()
+              and "none, so signIn.* run as the jar has them" in out.getvalue() and err.getvalue() == "", f"and the payload's last line says so: {out.getvalue()}")
+        # The takes' switch, off for a comparison run.
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(new), "--no-refuse-too-big-takes"])
+        equal((config()["cluster"]["refuseTooBigTakes"], mesh.run_record(run)["config"], mesh.run_record(run)["cluster"]["refuseTooBigTakes"], mesh.run_record(run)["environment"]),
+              (False, {"cluster.refuseTooBigTakes": False}, False, "dev"), "--no-refuse-too-big-takes writes it off, in the config and in run.json, which names the environment written")
+        check("is MADE (cluster.refuseTooBigTakes off: a comparison run" in out.getvalue().splitlines()[-1] and err.getvalue() == "", f"and the payload's last line says it loudly: {out.getvalue()}")
+        refused = str(exits(mesh.main, base + ["--mod-jar", str(before), "--no-refuse-too-big-takes"]))
+        check("has no cluster.refuseTooBigTakes in its config: its servers would ignore it" in refused, f"on a jar without the switch it is refused: {refused}")
+        check("ask for one" in str(exits(mesh.main, base + ["--mod-jar", str(new), "--no-refuse-too-big-takes", "--config-json", '{"cluster": {"refuseTooBigTakes": true}}'])),
+              "the flag and --config-json saying two things are refused")
+        # --config-json: any key of the config, each checked.
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(new), "--config-json", '{"signIn": {"queueTicket": true, "early": false}, "cluster": {"showLines": true}}'])
+        equal((config()["signIn"], config()["cluster"]["showLines"], mesh.run_record(run)["config"]),
+              ({"queueTicket": True, "early": False}, True, {"signIn.queueTicket": True, "signIn.early": False, "cluster.showLines": True}),
+              "--config-json lays its keys over the config, and run.json keeps them by their path")
+        check("cluster.showLines=true, signIn.early=false, signIn.queueTicket=true" in out.getvalue().splitlines()[-1] and "mesh.py switches" in out.getvalue().splitlines()[-1],
+              f"and they are named in the payload's last line: {out.getvalue()}")
+        (tmp / "over.json").write_text(json.dumps({"signIn": {"lineMessage": False}}))
+        equal(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", str(tmp / "over.json")]), None, "from a file too")
+        equal(config()["signIn"], {"lineMessage": False}, "which is laid over the same way")
+        refused = str(exits(mesh.main, base + ["--mod-jar", str(before), "--config-json", '{"signIn": {"early": false}}']))
+        check("has no signIn.early in its config" in refused, f"a key the jar does not have is refused: {refused}")
+        check("has no signIn.erly" in str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", '{"signIn": {"erly": false}}'])), "so is a key spelt wrong")
+        check("has no cluster.NOT_A_KEY" in str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", '{"cluster": {"NOT_A_KEY": "x"}}'])), "and a static field, which is no key")
+        refused = str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", '{"signIn": {"queueTicket": "yes"}}']))
+        check('signIn.queueTicket is "yes"' in refused and "on or off (true or false)" in refused and "starts on the mod's defaults" in refused, f"a value of another kind is refused, and why: {refused}")
+        check("a number" in str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", '{"blocks": {"fluidOrderSeconds": true}}'])), "on or off where a number belongs is refused too")
+        for text, words in (('{"environment": "test"}', "environment is the tier's, and this tooling builds a mesh for dev only"), ('{"testOfflineMode": true}', "the tier's"),
+                            ('{"environments": {"dev": {"appId": "2"}}}', "the tier's"), ('{"blocks": {"editServerReads": true}}', "set by --edit-server-reads, which checks it"),
+                            ('{"cluster": {"fleetSession": false}}', "set by --session-mode"), ('{"loadAccounts": {"ground": true}}', "set by --load-accounts-json"),
+                            ('{"viewDistanceBlocks": 64}', "set by --ck-view"),
+                            ('{"signIn": {"early": null}}', "A key left out keeps the jar's own default")):
+            refused = str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", text]))
+            check(words in refused, f"--config-json {text} is refused ({words}): {refused}")
+        (tmp / "list.json").write_text('["signIn"]')
+        check("one JSON object of the server config's sections" in str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", str(tmp / "list.json")])), "what is not an object is refused")
+        # A jar whose config cannot be read: nothing is checked, and that is said last.
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(stand_in), "--no-refuse-too-big-takes"])
+        check(err.getvalue().startswith("payload: NOT CHECKED: this jar's config could not be read, so nothing says it has cluster.refuseTooBigTakes") and "mesh.py switches" in err.getvalue(),
+              f"a jar that cannot be read: written, and said as not checked: {err.getvalue()}")
+
+    # What every server wrote back, against what was asked.
+    head = "[12:00:00] [main/INFO]: Loading Minecraft 26.3 with Fabric Loader 0.19.5"
+    early_off = "[12:00:02] [Server thread/INFO]: Crowded Kingdoms server: a player whose sign-in is near its end has their session ended before they are signed in again, as until 2026-12-06 (signIn.early is off)"
+    ticket_on = "[12:00:02] [Server thread/INFO]: Crowded Kingdoms server: a sign-in told to wait in CK's sign-in line goes again with its ticket (signIn.queueTicket)"
+    said = mesh.config_said(json.dumps(server_config()))
+    equal((said["written"], said["environment"], said["cluster.refuseTooBigTakes"], said["signIn.early"], said["signIn.queueTicket"], "environments" in said),
+          (True, "dev", True, True, False, False), "a server's config as it wrote it, by path; the environments are not kept")
+    equal((mesh.config_said("{"), mesh.config_said(None), mesh.config_said(json.dumps({"environment": "dev", "cluster": {}}))["written"]), (None, None, False),
+          "what is not the file is none; a payload's own file, which no server has written back, says so")
+    default = {sid: said for sid in ("out", "s0000", "s0001")}
+    logs = {sid: head for sid in default}
+    lines, problems = mesh.config_findings({}, default, logs)
+    equal(problems, [], "nothing asked, and every server on the jar's defaults: nothing to tell")
+    check(lines[0] == "environment: 3 of 3 servers run `dev`, as the payload wrote"
+          and lines[1] == "cluster.refuseTooBigTakes not asked (the jar's own default): of 3 servers, on on 3; a server's log says nothing of it, so this is its config alone"
+          and lines[2] == "signIn.early not asked (the jar's own default): of 3 servers, on on 3" and "signIn.queueTicket not asked (the jar's own default): of 3 servers, off on 3" in lines[4],
+          f"a line for the environment and for each switch: {lines}")
+    off = mesh.config_said(json.dumps(server_config(cluster__refuseTooBigTakes=False)))
+    lines, problems = mesh.config_findings({"cluster.refuseTooBigTakes": False}, {"out": off, "s0000": off, "s0001": off}, logs)
+    check(problems == [] and lines[1].startswith("cluster.refuseTooBigTakes asked off: of 3 servers, off on 3"), f"asked off and off everywhere: {lines} {problems}")
+    older = mesh.config_said(json.dumps(server_config(cluster__refuseTooBigTakes=None)))
+    lines, problems = mesh.config_findings({"cluster.refuseTooBigTakes": False}, {"out": off, "s0000": said, "s0001": older, "s0002": None,
+                                                                                  "s0003": mesh.config_said(json.dumps({"environment": "dev", "cluster": {}}))}, logs)
+    check("off on 1; on on 1" in lines[1] or "on on 1; off on 1" in lines[1], f"the servers by what they run: {lines[1]}")
+    check("1 have no such key (a jar without the switch)" in lines[1], "and those whose jar has no such key")
+    check("s0000: runs cluster.refuseTooBigTakes on, and the payload asked off" in problems, f"a server that runs it another way than asked: {problems}")
+    check(any(line.startswith("s0001: has no cluster.refuseTooBigTakes in the config it wrote (a jar without the switch)") for line in problems), "a server whose jar ignores what was asked")
+    check("s0002: its config was not read" in problems and any(line.startswith("s0003: has not written its config back") for line in problems), "a config not read, and one no server has written back")
+    lines, problems = mesh.config_findings({}, {"out": said, "s0000": said, "s0001": off}, logs)
+    check(problems == ["the servers do not agree on cluster.refuseTooBigTakes, which the payload did not ask: off on s0001; on on out, s0000"], f"a mesh that runs two ways, though nobody asked: {problems}")
+    prod = mesh.config_said(json.dumps(server_config(environment="prod")))
+    lines, problems = mesh.config_findings({}, {"out": said, "s0000": prod}, logs)
+    check(lines[0] == "environment: 1 of 2 servers run `dev`, as the payload wrote" and any(line.startswith("s0000 (prod): runs another environment than the payload wrote: it could not read its config")
+                                                                                         for line in problems), f"a server that started on the mod's defaults is named: {problems}")
+    # The log beside the config, for the two switches a server speaks of.
+    signed = mesh.config_said(json.dumps(server_config(signIn__early=False, signIn__queueTicket=True)))
+    asked = {"signIn.early": False, "signIn.queueTicket": True}
+    equal(mesh.config_findings(asked, {"s0000": signed}, {"s0000": "\n".join([head, early_off, ticket_on])})[1], [], "the config and the log agree")
+    problems = mesh.config_findings(asked, {"s0000": signed}, {"s0000": head})[1]
+    equal(problems, ["s0000: its log says signIn.early is on and its config says off", "s0000: its log says signIn.queueTicket is off and its config says on"],
+          "a config that says one thing and a log that says another")
+    equal(mesh.config_findings({}, {"s0000": said}, {"s0000": "\n".join([head, early_off])})[1], ["s0000: its log says signIn.early is off and its config says on"], "the other way round")
+    # A JVM flag of the payload wins over the file.
+    equal(mesh.flag_overrides(["-Xmx2G", "-Dcrowdedkingdoms.server.refuseTooBigTakes=false", "-Dcrowdedkingdoms.server.signInQueueTicket=true", "-Dcrowdedkingdoms.server.fakeEditLog=true"]),
+          {"cluster.refuseTooBigTakes": False, "signIn.queueTicket": True}, "the switches a run's JVM flags set")
+    lines, problems = mesh.config_findings({}, {"s0000": said}, {"s0000": "\n".join([head, ticket_on])}, ["-Dcrowdedkingdoms.server.refuseTooBigTakes=false", "-Dcrowdedkingdoms.server.signInQueueTicket=true"])
+    check(problems == [] and "off on 1" in lines[1] and "-Dcrowdedkingdoms.server.refuseTooBigTakes=false in the payload's flags wins over the file" in lines[1], f"a flag wins, and is said: {lines}")
+    problems = mesh.config_findings({"cluster.refuseTooBigTakes": True}, {"s0000": said}, {"s0000": head}, ["-Dcrowdedkingdoms.server.refuseTooBigTakes=false"])[1]
+    equal(problems, ["s0000: runs cluster.refuseTooBigTakes off, and the payload asked on (a JVM flag of the payload wins over its file)"], "a flag against what was asked")
+    # A key --config-json laid over that is none of the four is read back too.
+    lines, problems = mesh.config_findings({"cluster.showLines": True}, {"s0000": mesh.config_said(json.dumps(server_config(cluster__showLines=True))), "s0001": said}, logs)
+    check(any(line.startswith("cluster.showLines asked on: of 2 servers, on on 1; 1 have no such key") for line in lines) and any(line.startswith("s0001: has no cluster.showLines") for line in problems),
+          f"any key that was asked: {lines} {problems}")
+
+    # `switches`, on a local mesh's own folders.
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp, logs={sid: "\n".join([head, meter()]) for sid in ("out", "s0000", "s0001")})
+        (run / "run.json").write_text(json.dumps({"blocks": {}, "config": {}}))
+        with quiet() as (out, _):
+            mesh.main(["switches", "--run", str(run)])
+        check("switches: cluster.refuseTooBigTakes not asked (the jar's own default): of 3 servers, on on 3" in out.getvalue()
+              and "switches: environment: 3 of 3 servers run `dev`" in out.getvalue() and "switches: every server says what the payload asked" in out.getvalue(),
+              f"a mesh on the jar's defaults: {out.getvalue()}")
+        (run / "run.json").write_text(json.dumps({"blocks": {}, "config": {"cluster.refuseTooBigTakes": False}}))
+        equal(exits(mesh.main, ["switches", "--run", str(run)]), 1, "asked off and on everywhere: the exit is 1")
+        for server in grid["servers"]:
+            (run / "local" / server["id"] / "config" / "crowdedkingdoms-server.json").write_text(json.dumps(server_config(cluster__refuseTooBigTakes=False)))
+        with quiet() as (out, _):
+            mesh.main(["switches", "--run", str(run), "--json"])
+        check("switches: cluster.refuseTooBigTakes asked off: of 3 servers, off on 3" in out.getvalue() and '"cluster.refuseTooBigTakes": false' in out.getvalue()
+              and "appId" not in out.getvalue() and "origin" not in out.getvalue(), f"asked off and off everywhere; --json keeps the keys that were read and nothing else of a config: {out.getvalue()}")
+        # A cluster key laid over with --cluster-json is asked too.
+        (run / "run.json").write_text(json.dumps({"blocks": {}, "config": {}, "cluster": {"refuseTooBigTakes": True}}))
+        equal(exits(mesh.main, ["switches", "--run", str(run)]), 1, "what --cluster-json asked is checked the same way")
+        (run / "local" / "s0001" / "config" / "crowdedkingdoms-server.json").unlink()
+        (run / "run.json").write_text(json.dumps({"blocks": {}, "config": {"cluster.refuseTooBigTakes": False}}))
+        with quiet() as (out, _):
+            try:
+                mesh.main(["switches", "--run", str(run)])
+            except SystemExit:
+                pass
+        check("switches: NOT AS ASKED: s0001: its config was not read" in out.getvalue(), f"a server with no config: {out.getvalue()}")
+
+
+# The gate of a record that cannot be saved, as the mod's jar of 2026-12-07 writes it (cks-minecraft-mod PR 122).
+FEAT12 = " feat12[unsavedGates={gates} unsavedGateUs={gateUs} unsavedMeasures={measures} unsavedMeasureUs={measureUs} unsavedStops={stops} unsavedCameBack={back} unsavedSwaps={swaps} unsavedWeighings={weighings} unsavedTakeAsks={asks} unsavedTakeAskUs={askUs}]"
+
+
+def feat12(gates=400, gateUs=8000, measures=0, measureUs=0, stops=0, back=0, swaps=0, weighings=12, asks=90, askUs=2250):
+    return FEAT12.format(gates=gates, gateUs=gateUs, measures=measures, measureUs=measureUs, stops=stops, back=back, swaps=swaps, weighings=weighings, asks=asks, askUs=askUs)
+
+
+def test_unsaved_record():
+    """The meter's group for a record that cannot be saved (feat12) in `watch` and in the hold's report, the players
+    the servers' lines name, and a group this version of the tooling does not know."""
+    quiet_line = mesh.unsaved_line(mesh.summarize([mesh.server_row({"id": "s0000"}, meter(extra=feat12()))])["feat"])
+    equal(quiet_line, "a record that cannot be saved (feat12), in the meter lines since the reading before: things stopped 0, items that came back out of containers 0, swaps not made 0, "
+                      "records encoded to learn whether they fit 0 (these four read 0 while every record is saved and no player carries much); packets that can take or give asked 400 at "
+                      "20 millionths of a second each, pick-ups asked about 90 at 25 millionths of a second each, stacks weighed 12", "watch's line for feat12 on a mesh where nothing is stopped")
+    equal(mesh.unsaved_line({"seamWaits": {"sum": 3, "worst": 3, "worstServer": "s0000", "servers": 1}}), "", "and none on a mesh whose jars have no feat12")
+    equal(sorted(mesh.KNOWN_GROUPS, key=lambda name: int(name[4:] or 1))[-1], "feat12", "the groups this version has a line for end at feat12")
+    with tempfile.TemporaryDirectory() as tmp:
+        new = " feat13[shinyThings=5 shinyUs=1200 shinyMaxUs={most} shinyNow={now}]"
+        logs = {"out": meter(players=0, extra=feat12(gates=0, gateUs=0, asks=0, askUs=0, weighings=0)),
+                "s0000": meter(extra=feat12(stops=7, back=3, swaps=2, measures=4, measureUs=140000) + new.format(most=900, now=2)),
+                "s0001": meter(extra=feat12() + new.format(most=400, now=1))}
+        run, _ = local_mesh(tmp, logs=logs)
+        with quiet() as (out, _):
+            mesh.main(["watch", "--run", str(run), "--all"])
+        check("-- a record that cannot be saved (feat12), in the meter lines since the reading before: things stopped 7 (most on s0000: 7), items that came back out of containers 3, "
+              "swaps not made 2, records encoded to learn whether they fit 4 at 35000 millionths of a second each" in out.getvalue(), f"watch, with players stopped: {out.getvalue()}")
+        check("-- feat13[...]: a group this version of the tooling does not know (read the mod's docs/mesh-feature-meter.md for it); its keys as the meter wrote them, added up over the "
+              "servers that write it: shinyThings=10 shinyUs=2400 shinyNow=3; shinyMaxUs median 900 worst 900 (s0000)" in out.getvalue(), f"watch shows a group it does not know, every key: {out.getvalue()}")
+        check("-- feat13[...] since the servers started" not in out.getvalue() and "-- featUnknown" not in out.getvalue(), "and shows it once, as what it is")
+        equal(sorted(mesh.summarize(mesh.read_servers(run, mesh.load(run)))["featUnknown"]), ["feat13"], "and a reading's summary keeps it under its own name, for --json and --out")
+    with tempfile.TemporaryDirectory() as tmp:
+        known = {"s0000": meter(extra=feat12()), "s0001": meter(extra=feat12()), "out": meter(players=0, extra=feat12())}
+        run, _ = local_mesh(tmp, logs=known)
+        with quiet() as (out, _):
+            mesh.main(["watch", "--run", str(run), "--all"])
+        check("does not know" not in out.getvalue() and "featUnknown" not in json.dumps(mesh.summarize(mesh.read_servers(run, mesh.load(run)))), "a mesh with the known groups alone: no such line")
+
+    # The hold's report.
+    too_big = "[12:00:03] [Server thread/WARN]: Crowded Kingdoms cluster: Load7's record is 1184 KB, over 1024 KB: nothing leaves them until it is saved"
+    gave = "[12:00:04] [Server thread/WARN]: Crowded Kingdoms cluster: a give of Load8's has waited too long for a save CK takes: nothing more leaves them until one is taken"
+    session = "[12:00:05] [Server thread/WARN]: Crowded Kingdoms cluster: no save of Load9's record could be made for 5 s (their session is being opened again): nothing leaves them until one is taken"
+    back = ("[12:00:04] [Server thread/WARN]: Crowded Kingdoms save order: Load8's record is not saved, and CK's copy still has what they put away since it was: 6 items came back to them; "
+            "2 items had been moved on and stay (they are in the record too until it is saved)")
+    taken = ("[12:00:06] [Server thread/WARN]: Crowded Kingdoms save order: Load7's record was not saved after they gave things to the world, and CK's copy still has them: "
+             "1 entities and 3 items taken back out of the world")
+    said = holdlog.unsaved_players("\n".join([too_big, too_big.replace("12:00:03", "11:00:00"), gave, session, back, taken]), "12:00:00", "12:00:59")
+    equal((dict(said["tooBig"]), said["tooBigKb"], said["limitKb"], dict(said["giveWaited"]), dict(said["noSession"]), dict(said["cameBack"]), dict(said["takenBack"])),
+          ({"Load7": 1}, 1184, 1024, {"Load8": 1}, {"Load9": 1}, {"Load8": 6}, {"Load7": 4}), "the players a server's own lines name as unsaved, in the window")
+
+    def window(logs, record=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, grid = local_mesh(tmp, logs=logs)
+            folder = Path(tmp) / "logs"
+            folder.mkdir()
+            for sid, text in logs.items():
+                (folder / f"{sid}.log").write_text(text + "\n")
+            rows, under, over, stopped = holdlog.read_window(grid, folder, "12:00:00", "12:00:59")
+            return rows, "\n".join(holdlog.report(grid, rows, under, over, stopped, "12:00:00", "12:00:59", None, record))
+
+    two = lambda **changed: "\n".join([meter(at="12:00:00", feat=late(), extra=feat12(**changed)), meter(at="12:00:10", feat=late(), extra=feat12())])  # noqa: E731
+    rows, text = window({"s0000": two(), "s0001": two(), "out": two(gates=0, gateUs=0)})
+    part = text[text.find("### Players whose record was not saved"):text.find("### Seam")]
+    check("- the gate (`feat12`, on 3 of 3 servers): **things stopped (`unsavedStops`) 0**; **items that came back to a player out of containers (`unsavedCameBack`) 0; swaps not made "
+          "because what would have come back would have made the record too big (`unsavedSwaps`) 0; records encoded on the server's thread to learn whether they still fit "
+          "(`unsavedMeasures`) 0**" in part, f"the report's line for the gate, on a mesh where nothing is stopped: {part}")
+    check("packets that can take or give asked whether their player is unsaved (`unsavedGates`) 2,000 at 20 millionths of a second each, 0.040 ms a tick of the server's thread where it was "
+          "most" in part and "pick-ups asked about before the game makes them (`unsavedTakeAsks`) 540 at 25 millionths of a second each; stacks encoded to learn their weight "
+          "(`unsavedWeighings`) 72" in part, f"and what the asking cost: {part}")
+    check("- What to look for: on a mesh whose players carry little and whose records CK takes, nothing is stopped" in part and "those four read 0" in part, "with one line of what to look for")
+    check("players the servers' own lines name as unsaved in the window: record too big 0 player(s)**; **a give that waited too long for a save CK takes 0 player(s); no save for want of a "
+          "session 0 player(s)**" in part, f"and nobody named: {part}")
+    check("a pick-up left lying because the record would be too big with it has no key" in part and "with no key for a player who used it up" in part, "what the meter does not count is said")
+    check("- the payload: `cluster.refuseTooBigTakes` as the jar has it" in part, "and what the payload asked of the takes")
+    check("- groups in the window's meter lines: `feat`, `feat2`, `feat3`, `feat4`, `feat5`, `feat6`, `feat7`, `feat12`, each on all 3 servers" in text
+          and "- unknown to this version of the tooling: none (it has a line for `feat` to `feat12`)" in text, f"the groups the servers wrote, and none unknown: {text[text.find('### The feature'):][:700]}")
+    check("groups this version of the tooling knows that no server wrote: `feat8`, `feat9`, `feat10`, `feat11`" in text, "and the known ones that were not written")
+    # Players stopped, a server on an older jar, a comparison run, and a group nobody has read.
+    busy = "\n".join([meter(at="12:00:00", feat=late(), extra=feat12(stops=7, back=6, swaps=2, measures=4, measureUs=140000) + " feat13[shinyThings=5 shinyMaxUs=900 shinyNow=2]"),
+                      too_big, gave, back, session, taken, meter(at="12:00:10", feat=late(), extra=feat12(stops=1) + " feat13[shinyThings=1 shinyMaxUs=300 shinyNow=4]")])
+    rows, text = window({"s0000": busy, "s0001": "\n".join([meter(at="12:00:00", feat=late()), meter(at="12:00:10", feat=late())]), "out": two(gates=0, gateUs=0)},
+                        {"config": {"cluster.refuseTooBigTakes": False}})
+    part = text[text.find("### Players whose record was not saved"):text.find("### Seam")]
+    check("(`feat12`, on 2 of 3 servers; not on s0001: a jar from before 2026-12-07): **things stopped (`unsavedStops`) 8**, most on s0000 (8); **items that came back to a player out of "
+          "containers (`unsavedCameBack`) 6; swaps not made because what would have come back would have made the record too big (`unsavedSwaps`) 2; records encoded on the server's thread "
+          "to learn whether they still fit (`unsavedMeasures`) 4 at 35000 millionths of a second each**" in part, f"players stopped, and a server whose jar has no such group: {part}")
+    check("record too big 1 player(s) (Load7)**, the largest 1,184 KB of 1,024 KB; **a give that waited too long for a save CK takes 1 player(s) (Load8); no save for want of a session "
+          "1 player(s) (Load9)**; items that came back to them out of containers 6 of 1 player(s); things taken back out of the world as a player left unsaved 4 of 1 player(s)" in part,
+          f"and the players the servers name: {part}")
+    check("- the payload: `cluster.refuseTooBigTakes` asked OFF (a comparison run)" in part, "a comparison run says so")
+    check("- **`feat13`: unknown to this version of the tooling** (it has no line for it; read the mod's docs/mesh-feature-meter.md), on 1 of 3 servers." in text
+          and "the most: shinyThings 6, shinyMaxUs 900, shinyNow 4" in text, f"a group nobody has read is shown, every key, by its kind: {text[text.find('### The feature'):][:900]}")
+    check("`feat12` on 2 of 3 (not on s0001)" in text and "`feat13` on 1 of 3 (not on out, s0001)" in text, "and which servers wrote which group")
+    rows, text = window({"s0000": "\n".join([meter(at="12:00:00", feat=late()), too_big, meter(at="12:00:10", feat=late())]), "out": meter(players=0, at="12:00:00", feat=late())})
+    part = text[text.find("### Players whose record was not saved"):text.find("### Seam")]
+    check("- No `feat12` group in the window: a jar from before 2026-12-07 (the mod's PR 122), or the meter off." in part and "record too big 1 player(s) (Load7)" in part,
+          f"a jar without the group still parses, the report says the group is missing, and the servers' lines are still read: {part}")
+
+
+def test_tier_guard():
+    """A payload is built only from a secrets file whose API origin is dev's: `payload` and `secrets-tier` refuse
+    another tier's, one with no origin and one that cannot be placed; the one override is for a CK on this machine;
+    the recipe asks before a machine is made; `switches` reads the origin each server's log names. No value of the
+    file but the origin's host is ever printed or kept."""
+    dev = "https://ck.dev.crowdedkingdoms.com"
+    # A stand-in secrets file: every value its own, none of them real, so that one that leaks is found by name.
+    values = {"CROWDY_APP_ID": "STANDIN-APP-41c7", "CROWDY_ORG_TOKEN": "STANDIN-TOKEN-9d2e", "CROWDY_ID_PEPPER": "STANDIN-PEPPER-63fa", "CROWDY_CLUSTER_SECRET": "STANDIN-SECRET-b80c"}
+    seen = []
+
+    def secrets(folder, origin=dev, name="secrets.env", before="", after=""):
+        path = Path(folder) / name
+        path.write_text(before + (f"CROWDY_API_ORIGIN={origin}\n" if origin is not None else "") + "".join(f"{key}={value}\n" for key, value in values.items()) + after)
+        path.chmod(0o600)
+        return path
+
+    def refused(function, *args):
+        """The words a refusal carried ("" when there was none), kept for the look at the end."""
+        try:
+            function(*args)
+        except mesh.Refused as e:
+            seen.append(str(e))
+            return str(e)
+        return ""
+
+    def run(*argv):
+        """(the exit's code or message, or None; what was printed), both kept for the look at the end."""
+        code = None
+        with quiet() as (out, err):
+            try:
+                mesh.main(list(argv))
+            except SystemExit as e:
+                code = e.code if e.code is not None else 0
+        seen.extend([str(code), out.getvalue(), err.getvalue()])
+        return code, out.getvalue() + err.getvalue()
+
+    # The table is the mod's own: dev, test and production, and production's other name.
+    equal(mesh.TIER_HOSTS, {"ck.dev.crowdedkingdoms.com": "dev", "ck.test.crowdedkingdoms.com": "test", "ck.prod.crowdedkingdoms.com": "prod", "ck.crowdedkingdoms.com": "prod"},
+          "the tiers' API hosts")
+    check(all(host == "ck.crowdedkingdoms.com" or host.endswith(".crowdedkingdoms.com") for host in mesh.TIER_HOSTS) and mesh.PAYLOAD_TIER == "dev",
+          "every one of them is of the platform's own domain, and the tier a payload is for is dev")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        # Reading the file: the origin's value and the names of the keys that have one, as the mod reads it.
+        equal(mesh.read_secrets(secrets(tmp)), {"origin": dev, "keys": {"CROWDY_ORG_TOKEN", "CROWDY_ID_PEPPER", "CROWDY_CLUSTER_SECRET"}}, "the origin, and which keys have a value; nothing else")
+        equal(mesh.read_secrets(secrets(tmp, origin=f'  "{dev}"  ', before="# a comment\n\n   \n"))["origin"], dev, "comments and blank lines skipped, the value trimmed and its double quotes unwrapped, as the mod does")
+        equal(mesh.read_secrets(secrets(tmp, after=f"CROWDY_API_ORIGIN={dev}\n"))["origin"], dev, "the same origin said twice is one origin")
+        equal(mesh.read_secrets(secrets(tmp, origin=None, after="CROWDY_API_ORIGIN=\nCROWDY_ID_PEPPER=\n")), {"origin": None, "keys": {"CROWDY_ORG_TOKEN", "CROWDY_ID_PEPPER", "CROWDY_CLUSTER_SECRET"}},
+              "an empty origin is none; a key said again with no value does not unsay the first for the check that it is there")
+        equal(mesh.read_secrets(secrets(tmp, origin=None))["origin"], None, "a file with no origin has none")
+        words = refused(mesh.read_secrets, secrets(tmp, after="STANDIN-MALFORMED-55 this line has no equals sign\n"))
+        check("line 6 is not KEY=value" in words and "STANDIN" not in words and "equals sign" not in words, f"a malformed line is named by its number and not shown: {words}")
+        words = refused(mesh.read_secrets, secrets(tmp, before="=STANDIN-MALFORMED-56\n"))
+        check("line 1 is not KEY=value" in words and "STANDIN" not in words, f"so is one that begins with the sign: {words}")
+        words = refused(mesh.read_secrets, secrets(tmp, origin=None, before="export CROWDY_API_ORIGIN=https://ck.prod.crowdedkingdoms.com\n"))
+        check("line 1 names CROWDY_API_ORIGIN in a way a server does not read" in words and "prod" not in words, f"an origin line the mod would not read is refused, by its number: {words}")
+        words = refused(mesh.read_secrets, secrets(tmp, after="CROWDY_API_ORIGIN=https://ck.prod.crowdedkingdoms.com\n"))
+        check("lines 1, 6 set CROWDY_API_ORIGIN to different addresses" in words, f"two origins that differ are refused: a server would take the last: {words}")
+        words = refused(mesh.read_secrets, tmp / "no-such-file.env")
+        check("the secrets file cannot be read" in words, f"a file that is not there: {words}")
+        (tmp / "bytes.env").write_bytes(b"CROWDY_API_ORIGIN=\xff\xfe\n")
+        check("line 1 sets CROWDY_API_ORIGIN to something that is not text" in refused(mesh.read_secrets, tmp / "bytes.env"), "an origin that is not text")
+
+        # Placing an origin: dev's is taken, written any of the ways an address is.
+        for origin in (dev, dev + "/", "https://CK.Dev.CrowdedKingdoms.com:443/graphql", "http://ck.dev.crowdedkingdoms.com."):
+            equal(mesh.place_origin(origin, "the file"), {"host": "ck.dev.crowdedkingdoms.com", "tier": "dev"}, f"dev's origin is dev's: {origin}")
+        # Another tier's is refused, whatever is passed.
+        for origin, host, tier in (("https://ck.test.crowdedkingdoms.com", "ck.test.crowdedkingdoms.com", "test"), ("https://ck.prod.crowdedkingdoms.com", "ck.prod.crowdedkingdoms.com", "prod"),
+                                   ("https://ck.crowdedkingdoms.com/graphql", "ck.crowdedkingdoms.com", "prod")):
+            for allow, local in ((False, False), (True, True), (True, False)):
+                words = refused(mesh.place_origin, origin, "the file", allow, local)
+                check(f"points the servers at {host}, which is the Application API of {tier}" in words and "No flag changes this" in words and "builds a mesh for dev only" in words,
+                      f"{tier}'s origin is refused (override {allow}, local plan {local}): {words}")
+        # No origin, and what is no address: refused, with what to check.
+        words = refused(mesh.place_origin, None, "the file")
+        check("the file has no CROWDY_API_ORIGIN" in words and "dev's is https://ck.dev.crowdedkingdoms.com" in words, f"no origin: {words}")
+        for origin in ("ck.dev.crowdedkingdoms.com", "ftp://ck.dev.crowdedkingdoms.com", "https://someone:STANDIN-PASSWORD-77@ck.dev.crowdedkingdoms.com", dev + "?tier=prod", "https://ck.dev.crowdedkingdoms.com\\@ck.prod.crowdedkingdoms.com",
+                       "https://", "not an address"):
+            words = refused(mesh.place_origin, origin, "the file", True, True)
+            check("is not an address of the form https://host" in words and "STANDIN" not in words and "someone" not in words, f"what is not a plain address is not placed, and is not shown: {origin}: {words}")
+        # An address of the platform that the table does not have, and any other host: refused whatever is passed.
+        for origin, kind in (("https://api.crowdedkingdoms.com", "an address of Crowded Kingdoms that this tooling cannot place on a tier"), ("https://crowdedkingdoms.com", "an address of Crowded Kingdoms"),
+                             ("https://ck.dev.crowdedkingdoms.com.example.net", "which this tooling cannot place on a tier"), ("https://10.0.0.7:3000", "which this tooling cannot place on a tier"),
+                             ("https://100.101.102.103", "which this tooling cannot place on a tier")):
+            words = refused(mesh.place_origin, origin, "the file", True, True)
+            check(kind in words and "No flag changes this" in words, f"{origin} is refused whatever is passed: {words}")
+        # A CK on this machine: on no tier, and taken only when asked for by name, for a local plan.
+        for origin in ("http://127.0.0.1:3000", "http://localhost:3000/graphql", "http://[::1]:3000"):
+            check("this machine's own address" in refused(mesh.place_origin, origin, "the file") and "payload --allow-loopback-origin" in seen[-1], f"a loopback origin is refused by default: {seen[-1]}")
+            check("is for a local plan" in refused(mesh.place_origin, origin, "the file", True, False), "and with the flag on a plan with machines")
+            placed = mesh.place_origin(origin, "the file", True, True)
+            check(placed["tier"] is None and placed["loopback"] is True, f"with the flag, on a local plan, it is taken as no tier's: {placed}")
+        # The jar's own statement of the same addresses.
+        jar = real_jar(tmp / "new.jar")
+        equal(mesh.jar_hosts(jar), {"ck.dev.crowdedkingdoms.com", "ck.test.crowdedkingdoms.com", "ck.prod.crowdedkingdoms.com"}, "the hosts a jar's config names for its environments")
+        equal(mesh.jar_hosts(fake_jar(tmp / "stand-in.jar", fleet_config=True, fake_fleet=True)), set(), "a jar that cannot be read names none")
+        equal(mesh.place_origin(dev, "the file", jar=mesh.jar_hosts(jar))["tier"], "dev", "a jar that names the table's addresses agrees with it")
+        moved = real_jar(tmp / "moved.jar", origins=("https://api.dev.example.net", "https://ck.test.crowdedkingdoms.com", "https://ck.prod.crowdedkingdoms.com"))
+        words = refused(mesh.place_origin, dev, "the file", False, False, mesh.jar_hosts(moved))
+        check("api.dev.example.net" in words and "One of the two is out of date" in words and "does not have api.dev.example.net" in words, f"a jar whose own address for an environment the table lacks: refused, the table is stale: {words}")
+
+        # `secrets-tier`, the check before a machine is made: it needs no run folder.
+        code, said = run("secrets-tier", "--secrets-env", str(secrets(tmp)))
+        check(code is None and "is dev's (ck.dev.crowdedkingdoms.com): a payload for dev may be built from it" in said, f"dev's file passes: {code} {said}")
+        for origin, words in (("https://ck.test.crowdedkingdoms.com", "the Application API of test"), ("https://ck.prod.crowdedkingdoms.com", "the Application API of prod"),
+                              (None, "has no CROWDY_API_ORIGIN"), ("http://127.0.0.1:3000", "a mesh on machines cannot use it"), ("https://example.net", "cannot place on a tier")):
+            code, said = run("secrets-tier", "--secrets-env", str(secrets(tmp, origin=origin)))
+            check(str(code).startswith("secrets-tier: REFUSED: ") and words in str(code), f"secrets-tier refuses {origin}: {code}")
+        code, said = run("secrets-tier", "--secrets-env", str(secrets(tmp, after="STANDIN-MALFORMED-55 no equals sign\n")))
+        check("line 6 is not KEY=value" in str(code) and "STANDIN" not in str(code), f"and a malformed line, by its number: {code}")
+
+        # `payload` on live CK.
+        local, _ = local_mesh(tmp)
+        (tmp / "api.jar").write_bytes(b"api")
+        (tmp / "launch.jar").write_bytes(b"launch")
+        base = ["payload", "--run", str(local), "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"), "--bots", "5", "--mod-jar", str(jar)]
+        code, said = run(*base, "--secrets-env", str(secrets(tmp)))
+        check(code is None and "payload: the servers talk to the Application API at ck.dev.crowdedkingdoms.com, dev's, the tier this payload is for" in said, f"dev's file: the payload is built, and says where the servers talk to: {code} {said}")
+        record = mesh.run_record(local)
+        equal((record["origin"], record["environment"], record["fake"]), ({"host": "ck.dev.crowdedkingdoms.com", "tier": "dev"}, "dev", False), "run.json names the host and the tier")
+        env = local / "payload" / "crowdy.env"
+        equal((env.read_bytes(), env.stat().st_mode & 0o777), (secrets(tmp).read_bytes(), 0o600), "the servers' crowdy.env is the secrets file as it is, mode 600")
+        for name in ("run.json", "settings.json", "runs.jsonl"):
+            (local / name).unlink()
+        shutil.rmtree(local / "payload")
+        (local / "payload.tar").unlink()
+        for origin, more, words in (("https://ck.test.crowdedkingdoms.com", [], "the Application API of test"), ("https://ck.prod.crowdedkingdoms.com", [], "the Application API of prod"),
+                                    ("https://ck.test.crowdedkingdoms.com", ["--allow-loopback-origin"], "No flag changes this"),
+                                    ("https://ck.prod.crowdedkingdoms.com", ["--allow-loopback-origin", "--force-session-mode"], "No flag changes this"),
+                                    ("https://ck.crowdedkingdoms.com", ["--allow-loopback-origin"], "the Application API of prod"),
+                                    (None, [], "has no CROWDY_API_ORIGIN"), ("https://example.net", ["--allow-loopback-origin"], "cannot place on a tier"), ("http://127.0.0.1:3000", [], "payload --allow-loopback-origin")):
+            code, said = run(*base, "--secrets-env", str(secrets(tmp, origin=origin)), *more)
+            check(str(code).startswith("payload: REFUSED: ") and words in str(code), f"payload refuses {origin} {more}: {code}")
+            check(not any((local / name).exists() for name in ("run.json", "settings.json", "runs.jsonl", "payload", "payload.tar")), f"and nothing is written for it: {origin} {more}")
+        code, said = run(*base, "--secrets-env", str(secrets(tmp, after="STANDIN-MALFORMED-55 no equals sign\n")))
+        check(str(code).startswith("payload: REFUSED: ") and "line 6 is not KEY=value" in str(code) and "STANDIN" not in str(code) and not (local / "payload").exists(),
+              f"a malformed line refuses the payload, and the line is not shown: {code}")
+        code, said = run(*base[:-1], str(moved), "--secrets-env", str(secrets(tmp)))
+        check(str(code).startswith("payload: REFUSED: the jar's own config names the API of its environments at") and not (local / "payload").exists(), f"a jar and a table that differ refuse the payload: {code}")
+        code, said = run(*base, "--secrets-env", str(tmp / "missing.env"))
+        check("the secrets file cannot be read" in str(code), f"a secrets file that is not there: {code}")
+        short = tmp / "short.env"
+        short.write_text(f"CROWDY_API_ORIGIN={dev}\nCROWDY_ORG_TOKEN=STANDIN-TOKEN-9d2e\nCROWDY_ID_PEPPER=\n")
+        code, said = run(*base, "--secrets-env", str(short))
+        check(str(code).endswith("has no CROWDY_ID_PEPPER") and "STANDIN" not in str(code), f"a key with no value is said to be missing, as before: {code}")
+        # A CK on this machine, for a local plan, by its own flag.
+        code, said = run(*base, "--secrets-env", str(secrets(tmp, origin="http://127.0.0.1:3000")), "--allow-loopback-origin")
+        check(code is None and "at 127.0.0.1, this machine's own address and no tier's (--allow-loopback-origin)" in said, f"a loopback origin with the flag, on a local plan: {code} {said}")
+        equal(mesh.run_record(local)["origin"], {"host": "127.0.0.1", "tier": None, "loopback": True}, "and run.json says it is no tier's")
+        # The in-memory CK is as it was: no secrets file, no tier, and a secrets file passed beside --fake is not read.
+        code, said = run(*base, "--fake")
+        check(code is None and "in-memory CK" in said and "Application API at" not in said, f"--fake needs no secrets file and names no origin: {code} {said}")
+        equal(mesh.run_record(local)["origin"], {"inMemory": True}, "run.json says the CK is in memory")
+        code, said = run(*base, "--fake", "--secrets-env", str(secrets(tmp, origin="https://ck.prod.crowdedkingdoms.com")))
+        check(code is None and "STANDIN" not in (local / "payload" / "crowdy.env").read_text() and "CROWDY_ORG_TOKEN" not in (local / "payload" / "crowdy.env").read_text(),
+              "with --fake a secrets file is neither read nor copied: the servers get the run's own sealing secret alone")
+        kept = "".join((local / name).read_text() for name in ("run.json", "settings.json", "runs.jsonl"))
+
+        # The recipe asks before a machine is made, and again before the servers start.
+        if shutil.which("bash"):
+            marker = tmp / "node-ran"
+            (tmp / "bin").mkdir()
+            (tmp / "bin" / "node").write_text(f"#!/bin/sh\ntouch {marker}\n")
+            (tmp / "bin" / "node").chmod(0o755)
+            recipe = HERE.parent / "mesh-2026-12-02" / "env.sh"
+
+            def recipe_run(secrets_file, call):
+                env = dict(os.environ, PATH=f"{tmp / 'bin'}:{os.environ['PATH']}", OUT=str(tmp / "out"), JAR=str(jar), MOD_CHECKOUT=str(tmp), DIST=str(tmp), SECRETS=str(secrets_file),
+                           COUNTRY_DB=str(tmp / "c.mmdb"), OVH_ENV=str(tmp / "ovh.env"), SSH_PUBKEY=str(tmp / "key.pub"), VERS="true", SIZE="9")
+                (tmp / "out").mkdir(exist_ok=True)
+                result = subprocess.run(["bash", "-c", f'source "{recipe}"; {call}; echo "returned $?"'], env=env, capture_output=True, text=True, timeout=120)
+                seen.extend([result.stdout, result.stderr])
+                return result.stdout + result.stderr
+
+            said = recipe_run(secrets(tmp, origin="https://ck.prod.crowdedkingdoms.com"), "vms_up 1 1")
+            check("secrets-tier: REFUSED" in said and "returned 1" in said and not marker.exists(), f"vms_up with production's file: refused, and no machine is asked for: {said}")
+            said = recipe_run(secrets(tmp, origin="https://ck.prod.crowdedkingdoms.com"), "up_mesh")
+            check("secrets-tier: REFUSED" in said and "returned 1" in said and "up:" not in said, f"up_mesh with production's file: refused before a server is started: {said}")
+            said = recipe_run(secrets(tmp), "vms_up 1 1")
+            check("is dev's (ck.dev.crowdedkingdoms.com)" in said and marker.exists(), f"vms_up with dev's file goes on to the machines: {said}")
+        else:
+            print("     (the recipe's check is not run without bash)")
+
+    # `switches`: the origin each server's log names, against the payload.
+    head = "[12:00:00] [main/INFO]: Loading Minecraft 26.3 with Fabric Loader 0.19.5"
+    at = "[12:00:03] [Server thread/INFO]: Crowded Kingdoms server: app 116176140200192 at {}, identities from {}"
+    live, memory = "org-managed players (org token)", "the in-memory test identity"
+    built = {"fake": False, "origin": {"host": "ck.dev.crowdedkingdoms.com", "tier": "dev"}}
+    logs = {sid: "\n".join([head, at.format(dev, live)]) for sid in ("out", "s0000", "s0001")}
+    lines, problems = mesh.origin_findings(built, logs)
+    check(problems == [] and lines == ["API origin, as the servers' logs name it: ck.dev.crowdedkingdoms.com (dev) on 3, of 3 servers; the payload was built for ck.dev.crowdedkingdoms.com"],
+          f"every server names dev's API: {lines} {problems}")
+    lines, problems = mesh.origin_findings(built, dict(logs, s0000="\n".join([head, at.format("https://ck.prod.crowdedkingdoms.com", live)]), s0001=head, s0002=None))
+    check("s0000: its log names the API at ck.prod.crowdedkingdoms.com, prod's, and the payload was built for ck.dev.crowdedkingdoms.com" in problems
+          and "s0001: its log does not name the API it talks to: it has not taken part in the shared world since its start" in problems and len(problems) == 2,
+          f"a server on another tier's API, and one that names none; a log that was not read is the other checks' to name: {problems}")
+    check("ck.prod.crowdedkingdoms.com (prod) on 1" in lines[0], f"and the line counts them by host: {lines}")
+    lines, problems = mesh.origin_findings({}, dict(logs, s0000="\n".join([head, at.format("https://ck.test.crowdedkingdoms.com", live)]), s0001=head))
+    equal(problems, ["s0000: its log names the API at ck.test.crowdedkingdoms.com, which is test's: this tooling builds a mesh for dev only"],
+          "a run folder from before the guard: another tier's API is still named; a server that names none is not")
+    equal(mesh.origin_findings({}, {"s0000": head, "s0001": head}), ([], []), "a run folder from before, whose logs name nothing: nothing to say")
+    lines, problems = mesh.origin_findings(built, dict(logs, s0000="\n".join([head, at.format(dev, memory)])))
+    equal(problems, ["s0000: says its identities are the in-memory CK's, and the payload is for live CK"], "a server on the in-memory CK under a payload for live CK")
+    fake = {"fake": True, "origin": {"inMemory": True}}
+    lines, problems = mesh.origin_findings(fake, {sid: "\n".join([head, at.format(dev, memory)]) for sid in ("out", "s0000")})
+    check(problems == [] and lines[0].startswith("API origin: the payload is for the in-memory CK, which is on no tier: 2 of 2 servers say their identities are the in-memory CK's"),
+          f"an in-memory mesh: the address its logs name is not talked to: {lines} {problems}")
+    lines, problems = mesh.origin_findings(fake, {"s0000": "\n".join([head, at.format("https://ck.prod.crowdedkingdoms.com", live)])})
+    equal(problems, ["s0000: the payload is for the in-memory CK, and its log says its identities are from org-managed players (org token) at ck.prod.crowdedkingdoms.com"],
+          "a server of an in-memory payload that talks to a live API")
+    with tempfile.TemporaryDirectory() as tmp:
+        local, _ = local_mesh(tmp, logs={sid: "\n".join([head, at.format(dev, live), meter()]) for sid in ("out", "s0000", "s0001")})
+        (local / "run.json").write_text(json.dumps(dict(built, blocks={}, config={})))
+        code, said = run("switches", "--run", str(local))
+        check(code is None and "switches: API origin, as the servers' logs name it: ck.dev.crowdedkingdoms.com (dev) on 3, of 3 servers" in said, f"switches on a local mesh's logs: {code} {said}")
+        (local / "local" / "s0001" / "server.log").write_text("\n".join([head, at.format("https://ck.prod.crowdedkingdoms.com", live), meter()]) + "\n")
+        code, said = run("switches", "--run", str(local), "--json")
+        check(code == 1 and "switches: NOT AS ASKED: s0001: its log names the API at ck.prod.crowdedkingdoms.com, prod's" in said and '"apiOrigin": {"host": "ck.dev.crowdedkingdoms.com"' in said,
+              f"a server on production's API: named, and the exit is 1: {code} {said}")
+
+    # No value of the stand-in secrets file but its origin is in anything that was printed, raised or kept.
+    everything = "\n".join(seen) + kept
+    for key, value in values.items():
+        check(value not in everything, f"{key}'s value was printed or kept")
+    check("STANDIN" not in everything and len(seen) > 60, f"and nothing else of the stand-ins either, in {len(seen)} outputs")
 
 
 def test_hosts():
@@ -685,6 +1383,25 @@ def test_bots():
             with quiet() as (_, err):
                 mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "7", "--wave-seconds", "0", "--check-seconds", "0"])
             check("closed already" not in err.getvalue(), "an earlier closing of the same name is not counted again")
+            # A bot told the shared world is full stopped and is counted as told: said apart from the bots that failed.
+            bots.turn_away, bots.told_full = {"Load31"}, {"Load32", "Load33"}
+            bots.lines.clear()
+            with quiet() as (_, err):
+                mesh.main(["bots", "--run", str(run), "--count", "3", "--first", "31", "--wave-seconds", "0", "--check-seconds", "0", "--full-retry", "0"])
+            check("2 of the 3 were told the shared world is full and stopped: Load32, Load33" in err.getvalue() and "counted as told" in err.getvalue()
+                  and "1 of the 3 are closed already and will not be tried again (connection closed: 1): Load31" in err.getvalue(),
+                  f"bots told the world is full are said apart from the ones a server turned away: {err.getvalue()}")
+            check("full-retry off" in bots.lines and bots.lines.index("full-retry off") < next(i for i, line in enumerate(bots.lines) if line.startswith("add ")),
+                  "--full-retry 0 tells the load clients a bot told full stops, before the first bot is added")
+            bots.turn_away, bots.told_full = set(), set()
+            bots.lines.clear()
+            with quiet():
+                mesh.main(["bots", "--run", str(run), "--count", "1", "--first", "40", "--wave-seconds", "0", "--check-seconds", "0", "--full-retry", "600"])
+            check("full-retry 600" in bots.lines, "--full-retry 600: such a bot joins again ten minutes later")
+            bots.lines.clear()
+            with quiet():
+                mesh.main(["bots", "--run", str(run), "--count", "1", "--first", "41", "--wave-seconds", "0", "--check-seconds", "0"])
+            check(not any(line.startswith("full-retry") for line in bots.lines), "without the flag nothing is said: the load client's own rule stands")
             bots.play, bots.asked = 100, 0
             with quiet() as (out, _):
                 mesh.main(["botctl", "--run", str(run), "--sum", "stats"])
@@ -792,6 +1509,20 @@ def test_look():
     check(any(line.startswith("blocks: 400 sent") and "300 sent in the 3.0 min since the last look" in line and "NONE" not in line for line in lines), f"what a role did since the last look: {lines}")
     check(any(line.startswith("redstone:") and "NONE: no redstone bot acted while others did" in line for line in lines), "and one that did nothing while others acted")
     check(any("CHANGED since the first look (t0): came: api-3" in line for line in lines), f"an API instance that came is said: {lines}")
+    # Bots a server turned away with words (the load client of 2026-12-06): waiting in CK's sign-in line, in after it, told the world is full.
+    told = dict(bots, connect_retries=3, line_told=640, line_waiting=120, line_in=500, line_waited_s=21000, line_waited_s_max=95, busy_told=2, full_told=7, full_stopped=7, full_waiting=0)
+    lines = mesh.look_lines(dict(first, bots=told), {})
+    equal(lines[1], "CK's sign-in line: 120 waiting now, told to wait 640 time(s); 500 got in after waiting, 42 s on average and 95 s at the longest; told the world is busy 2 time(s); "
+                    "told the world is full 7 time(s) (7 stopped, 0 waiting to try again)", "a look says how many bots wait in the line, how long the wait was, and how many were told full")
+    check("got in after waiting;" in mesh.told_line(dict(told, line_in=0)), "nobody in yet: no average of nothing")
+    equal(mesh.told_line(bots), "", "a load client from before has no such counts, and the look has no such line")
+    # What the bots were told in play of a record that is not saved (the load client of 2026-12-07).
+    unsaved = dict(told, act_blocks_refused=14, act_items_refused=22, act_items_picked=9, told_too_big=1, told_too_much=11, told_take_refused=2, told_unsaved=12, told_saved_again=0, act_refused_told=18)
+    lines = mesh.look_lines(dict(first, bots=unsaved), {})
+    equal(lines[2], "a record that is not saved, as the bots were told: told their record is too big to save 1 time(s); told something was stopped because they carry too much 11, because "
+                    "their things could not be saved just now 12; told a pick-up was left lying 2; told their things are saved again 0; actions the rule stopped 18 of 36 refused "
+                    "(all 0 while the bots carry little and CK takes their saves)", "a look says what the bots were told of the rule, and how many refused actions it stopped")
+    equal((mesh.unsaved_bots_line(told), len(mesh.look_lines(dict(first, bots=told), {}))), ("", len(lines) - 1), "a load client from before that has no such line")
     gone = dict(later, api={"api-1": "ReadyForClients", "api-2": "Offline"})
     check(any("CHANGED since the first look (t0): went: api-2" in line for line in mesh.look_lines(gone, {"first": first, "last": later})), "and one that went")
     same = dict(later, seconds=360.0, api=first["api"])
@@ -854,7 +1585,119 @@ def test_holdlog():
         check("fluidConsequences 2, fluidFlows 226" in text and "fluidSources 8" in text and "Rows this stored for fluids: 10 (sources and what flows made); flowing blocks left out: 226, 22.6 for each row stored" in text,
               f"fluids stored as sources: {text[text.find('### Fluids'):][:400]}")
         check("`app token expired`: 1" in text, "tokens that ran out")
+        check("what the sessions' sockets did not take: no `sendsDeferred` in the window's `fleet[...]`" in text, "a jar without the socket's counts says so")
+        sends = lambda d, f, m: {**FLEET, "sendsDeferred": d, "sendsFailed": f, "messagesDropped": m}  # noqa: E731
+        with tempfile.TemporaryDirectory() as tmp2:
+            logs2 = {"s0000": "\n".join([meter(at="12:00:00", fleet=sends(10, 0, 0)), meter(at="12:00:10", fleet=sends(52, 1, 3))]),
+                     "s0001": "\n".join([meter(at="12:00:00", fleet=sends(0, 0, 0)), meter(at="12:00:10", fleet=sends(5, 0, 0))]),
+                     "out": "\n".join([meter(players=0, at="12:00:00", fleet=sends(0, 0, 0)), meter(players=0, at="12:00:10", fleet=sends(0, 0, 0))])}
+            _, grid2 = local_mesh(tmp2, logs=logs2)
+            folder2 = Path(tmp2) / "logs"
+            folder2.mkdir()
+            for sid, body in logs2.items():
+                (folder2 / f"{sid}.log").write_text(body + "\n")
+            rows2, under2, over2, stopped2 = holdlog.read_window(grid2, folder2, "12:00:00", "12:00:59")
+            text2 = "\n".join(holdlog.report(grid2, rows2, under2, over2, stopped2, "12:00:00", "12:00:59"))
+            check("sendsDeferred 47, sendsFailed 1, messagesDropped 3; servers that failed a send: s0000; most deferred: s0000 42, s0001 5" in text2,
+                  f"the socket's counts: what the window added over the servers, and who failed a send: {text2[text2.find('what the sessions'):][:300]}")
         check("what the stored-edits agent's watch file calls trouble: 0" in text and "orders that ran out (should be none) 0" in text, "the stored edits' own lines counted, and nothing called trouble")
+        check("CK's mark: no `editMarked` in the window's `feat8[...]`" in text and "rows a read left alone after an edit: no `feat11` group in the window" in text
+              and "a server's own reads (`blocks.editServerReads`): 0 of 3 servers say they read as themselves" in text and "hub calls" not in text and "`feat10`" not in text[:text.find("### The feature meter's groups")]
+              and "turned away with a place in the line: 0 join(s) of 0 player(s)**; turned away busy" in text and "joins told the shared world is full: 0 of 0 player(s)**" in text,
+              f"a jar from before the two switches: the report says what it lacks and prints no line for a group it has not: {text[text.find('### Block cache'):][:900]}")
+        # The jar of 2026-12-06: the mark, a server's own reads, the rows left alone after an edit (feat11) against
+        # the most a server may remember, edits sent again, the sign-in line, the hubs and the order of writes.
+        # s0001 runs an older jar (a mesh may mix jars during a roll): its lines have none of it and are still read.
+        with tempfile.TemporaryDirectory() as tmp3:
+            head = "[11:59:00] [main/INFO]: Loading Minecraft 26.3 with Fabric Loader 0.19.5"
+            mark = "[11:59:02] [Server thread/INFO]: Crowded Kingdoms server: reads of stored edits ask from CK's mark of how far the read before was complete (blocks.editCompleteThrough)"
+            reads = "[11:59:03] [Server thread/INFO]: Crowded Kingdoms server: reads stored block edits as itself, with its org token, where Crowded Kingdoms takes that"
+            started = "[11:59:04] [Server thread/INFO]: Stored block edits: this server reads its own ground as it starts, as itself: 9 areas"
+            refused = ("[12:00:05] [crowdedkingdoms-edits/INFO]: Stored block edits: Crowded Kingdoms does not let this server read them as itself here (ORG_TOKEN_NOT_ALLOWED; an "
+                       "Application API from v2.101.0 takes an org token that holds fleet:session)")
+
+            def newer(at, kept=210, heard=3, calls=10, full=0, lined=1):
+                extra = (f" hubs[calls={calls} told=0 unanswered=0 toldBy=- unansweredBy=- startFailed=0 startFailedBy=- full={full} fullBy={'player:' + str(full) if full else '-'}]"
+                         " feat8[editLate=0 editLateMsNow=0 editMissed=0 editSentAgain=1 editNotHeld=0 editFailed=0 editReadsFor=0 editReadsNotMade=2 editMarked=5 editOwnRule=1"
+                         " editBehindMark=0 editBehindMarkMsNow=0]"
+                         " feat10[orderWrites=4 orderWaits=2 orderWaitMaxUs=4000 orderGives=3 orderTakenBack=0 orderHeld=3 orderHeldMaxUs=250000 orderWentOn=0]"
+                         f" feat11[editReplacedLeft=1 editReplacedKeptNow={kept} editHeardNoted=4 editHeardLeft=2 editHeardKeptNow={heard}]")
+                groups = late()
+                groups[3] = {"moves": 9, "dropShared": 7, "dropKept": 1, "dropRefused": 0}
+                return meter(at=at, feat=groups, extra=extra).replace("codes=-]", f"codes=- lined={lined} ticketed=0 early=0]")
+
+            # Joining players CK's sign-in could not take at once: held at login; turned away with a place in the line
+            # (Load7 three times: it came back sooner than told); turned away busy; told the world is full.
+            def away(at, name, ahead, wait):
+                return (f"[{at}] [crowdedkingdoms-cluster-login/WARN]: Crowded Kingdoms refused {name} at login: The service is busy. Please try again in a moment. "
+                        f"(PLATFORM_BUSY; {ahead} ahead in Crowded Kingdoms' sign-in line, about {wait} s)")
+
+            joins = ["[12:00:01] [crowdedkingdoms-cluster-login/WARN]: Crowded Kingdoms told Load5 to wait at login: The service is busy. Please try again in a moment. "
+                     "(PLATFORM_BUSY; 12 ahead in Crowded Kingdoms' sign-in line, about 4 s); sending their sign-in again in 3800 ms",
+                     away("12:00:02", "Load6", 600, 60), away("12:00:02", "Load7", 601, 60), away("12:00:04", "Load7", 580, 58), away("12:00:08", "Load7", 540, 54),
+                     "[12:00:03] [crowdedkingdoms-cluster-login/WARN]: Crowded Kingdoms refused Load8 at login: The service is busy. Please try again in a moment. (PLATFORM_BUSY)",
+                     "[12:00:05] [crowdedkingdoms-cluster-login/WARN]: Crowded Kingdoms refused Load9 at login: Not allowed. (FORBIDDEN)",
+                     "[12:00:06] [Server thread/INFO]: Load10 (0992312c-c078-3fb3-907d-03a0edcf65ef) lost connection: The shared world is full right now. There is room when other players leave. Join again later.",
+                     "[12:00:07] [Server thread/INFO]: Load10 (0992312c-c078-3fb3-907d-03a0edcf65ef) lost connection: The shared world is full right now. There is room when other players leave. Join again later.",
+                     away("11:59:00", "Load4", 9, 20)]
+            got = holdlog.turned_away("\n".join(joins), "12:00:00", "12:00:59")
+            equal((dict(got["held"]), dict(got["lined"]), sorted(got["waits"]), got["ahead"], dict(got["busy"]), dict(got["full"])),
+                  ({"Load5": 1}, {"Load6": 1, "Load7": 3}, [54, 58, 60, 60], 601, {"Load8": 1}, {"Load10": 2}),
+                  "a server's own lines of joins it could not take at once: held, turned away with a place, busy, full; another refusal and a line outside the window are neither")
+            logs3 = {"s0000": "\n".join([head, mark, reads, started, newer("12:00:00", calls=10), refused] + joins + [newer("12:00:10", calls=25, full=2, lined=4)]),
+                     "s0001": "\n".join([meter(at="12:00:00", feat=late()), meter(at="12:00:10", feat=late())]),
+                     "out": "\n".join([head, mark, reads, newer("12:00:00", kept=0, heard=0), newer("12:00:10", kept=0, heard=65536, lined=4)])}
+            _, grid3 = local_mesh(tmp3, logs=logs3)
+            folder3 = Path(tmp3) / "logs"
+            folder3.mkdir()
+            for sid, body in logs3.items():
+                (folder3 / f"{sid}.log").write_text(body + "\n")
+            rows3, under3, over3, stopped3 = holdlog.read_window(grid3, folder3, "12:00:00", "12:00:59")
+            equal((rows3["s0001"]["lines"], "editHeardKeptNow" in rows3["s0001"]["now"], rows3["s0000"]["now"]["editReplacedKeptNow"], rows3["s0000"]["sum"]["editHeardNoted"],
+                   rows3["s0000"]["switches"]["startAreas"], rows3["s0000"]["switchesInWindow"]["refusedCodes"]), (2, False, 210, 8, 9, {"ORG_TOKEN_NOT_ALLOWED": 1}),
+                  "an older server's meter line without feat11 is read as before; a newer one's feat11, and what its log says of the switches")
+            text3 = "\n".join(holdlog.report(grid3, rows3, under3, over3, stopped3, "12:00:00", "12:00:59"))
+            part = text3[text3.find("### Block cache"):text3.find("### Players a handoff lost")]
+            check("CK's mark (`blocks.editCompleteThrough`): 2 of 3 servers say they read from it; reads that asked from the mark 20, checks by the server's own rule 4, "
+                  "**rows behind the mark (`editBehindMark`, must read 0): 0**" in part, f"CK's mark: {part}")
+            check("a server's own reads (`blocks.editServerReads`): 2 of 3 servers say they read as themselves; 1 read their own ground as they started (9 areas); "
+                  "**CK refused a server's read in the window: 1 time(s) on 1 server(s)** (ORG_TOKEN_NOT_ALLOWED 1: s0000), taken again 0; the switch on with no fleet session on 0; "
+                  "reads made for another server (`editReadsFor`) 0, not made because it read its own (`editReadsNotMade`) 8. "
+                  "Counted from the servers' log lines: this jar's meter does not count the pages a server asked as itself" in part, f"a server's own reads, from log lines: {part}")
+            # The mod's PR 133: the meter counts a server's own reads. They are read from its keys where a server writes
+            # them, and the line says so; s0001 is still on the older jar.
+            keyed = lambda at, asked, refused_, fell, now_: newer(at).replace("feat11[", f"feat11[editAsServer={asked} editAsServerRefused={refused_} editAsServerFailed=1 editFellBack={fell} editAsServerNow={now_} ")  # noqa: E731
+            logs4 = {"s0000": "\n".join([head, mark, reads, started, keyed("12:00:00", 9, 0, 0, 1), keyed("12:00:10", 4, 1, 6, 0)]),
+                     "s0001": logs3["s0001"], "out": "\n".join([head, mark, reads, keyed("12:00:00", 2, 0, 0, 1), keyed("12:00:10", 2, 0, 0, 1)])}
+            with tempfile.TemporaryDirectory() as tmp4:
+                _, grid4 = local_mesh(tmp4, logs=logs4)
+                folder4 = Path(tmp4) / "logs"
+                folder4.mkdir()
+                for sid, body in logs4.items():
+                    (folder4 / f"{sid}.log").write_text(body + "\n")
+                rows4, under4, over4, stopped4 = holdlog.read_window(grid4, folder4, "12:00:00", "12:00:59")
+                text4 = "\n".join(holdlog.report(grid4, rows4, under4, over4, stopped4, "12:00:00", "12:00:59"))
+                check("**From the meter (`feat11`, on 2 of 3 servers): pages asked as itself 17, refused by CK 1, failed 4, reads that fell back to a player's token (`editFellBack`) 6; "
+                      "reading their own ground with no player at the window's end (`editAsServerNow`) 1 server(s)**; the servers without these keys are counted from their log lines above" in text4,
+                      f"a server's own reads, from the meter's keys where the jar has them: {text4[text4.find('- a server'):][:900]}")
+                check("s0000: CK refused its read as itself 1 time(s)" in text4, "and a refusal counted by the meter is trouble, with no log line of it")
+            check("rows a read left alone after an edit (`feat11`, on 2 of 3 servers): after an own edit 4, after a heard one 8; heard edits noted 16; "
+                  "**own edits remembered: most on one server 210 of 65,536 (0.3%, s0000), at the window's end 210 in all; heard edits remembered: most on one server 65,536 of "
+                  "65,536 (100.0%, out), at the window's end 65,539 in all**" in part, f"feat11, with the most a server may remember beside what it remembers: {part}")
+            check("edits CK held none of when they were looked up: sent again 4, still not held after three tries (`editNotHeld`) 0" in part, "edits sent again")
+            check("out: as many heard edits remembered as it may hold (65,536)" in part and "s0000: CK refused its read as itself 1 time(s)" in part
+                  and "what the stored-edits agent's watch file calls trouble: 2" in part, f"a server that is full, and one CK refused, are trouble: {part}")
+            check("lined 6, ticketed 0, early 0" in text3, "the sign-in line's counts, since the window began")
+            check("joins CK's sign-in line held: at login, their sign-in asked again, 1 of 1 player(s); **turned away with a place in the line: 4 join(s) of 2 player(s)**, "
+                  "told to wait 60 s at the median and 60 s at the longest, 601 ahead at the most; one player at the most 3 time(s) (Load7), 1 player(s) more than twice "
+                  "(a player who waits as told is turned away once or twice); turned away busy with no place 1 of 1 player(s)" in text3,
+                  f"the joins the sign-in line held, in the report: {text3[text3.find('- joins CK'):][:500]}")
+            check("**joins told the shared world is full: 2 of 1 player(s)**, one player at the most 2 time(s) (Load10)" in text3, "and the joins told the world is full")
+            check("hub calls (startFailed: a hub that could not start; full: the app's compute ceiling, where a player is told the world is full; both should read 0): "
+                  "calls 15, told 0, unanswered 0, startFailed 0, full 2; servers with a start that failed or the ceiling met: s0000" in text3, f"the hubs' calls: {text3[text3.find('- hub calls'):][:300]}")
+            check("stacks players threw (`feat4`): shared 28, kept on their own server's ground because the region was full (`dropKept`) 4, refused 0" in text3, "thrown stacks, and those a full region left where they fell")
+            check("things given to the world 12, answered for by CK 12, taken back 0, **records that went on with a give unanswered (`orderWentOn`, should read 0): 0**; "
+                  "longest hold 250 ms (" in text3, f"the order of the world's writes: {text3[text3.find('(`feat10`)') - 60:][:300]}")
         seam = holdlog.seam_lines("\n".join([
             "[11:59:00] [Server thread/INFO]: Crowded Kingdoms server: warmed up for the first player from another server in 140 ms (a ghost and a copy made and taken away)",
             "[12:00:01] [Server thread/WARN]: Crowded Kingdoms redstone seam: s0001's tick 900 was late: tick 901 went on without it after 200 ms; it is not waited for until it has kept up for 80 ticks",
@@ -933,6 +1776,14 @@ def test_watch():
             check("-- features, in the last 1 meter line(s) a server, sum(server with the most): mirBytes=3000(s0000:3000)" in text and "seamWaits=5(s0000:5)" in text,
                   f"the features line: the first reading counts a log's last line only\n{text}")
             check("-- bots: total=100" in text and "act_blocks_ok=" in text, "the bots line")
+            check("bots turned away with words" not in text, "a load client from before 2026-12-06 has no counts of bots turned away, and watch has no line for them")
+            bots.extra = " connect_retries=3 line_told=12 line_waiting=4 line_in=8 line_waited_s=400 line_waited_s_max=75 busy_told=0 full_told=2 full_stopped=2 full_waiting=0"
+            with quiet() as (told, _):
+                mesh.main(["watch", "--run", str(run), "--all", "--with-bots"])
+            check("-- bots turned away with words: CK's sign-in line: 4 waiting now, told to wait 12 time(s); 8 got in after waiting, 50 s on average and 75 s at the longest; "
+                  "told the world is busy 0 time(s); told the world is full 2 time(s) (2 stopped, 0 waiting to try again)" in told.getvalue(),
+                  f"watch --with-bots: the bots the sign-in line holds and the ones told the world is full: {told.getvalue()[-600:]}")
+            bots.extra = ""
             lines = [json.loads(line) for line in out_file.read_text().splitlines()]
             equal(len(lines), 2, "--out: one object a sample")
             one = lines[0]
@@ -1435,6 +2286,129 @@ def test_scenario_units():
     equal((now, held, waiting), ({"west": steps["west"][:2], "east": []}, {"west": steps["west"][2:], "east": steps["east"]}, {"Tester1"}), "held from the first note client on, on both sides")
     equal(scenario.hold_from_client({"west": ["note client 25600 Sd2 vanilla"], "east": ["a"]}, "Tester1")[2], {"Sd2"}, "the client's player, when the note names one")
     equal(scenario.hold_from_client({"west": ["a"], "east": ["b"]}, "Tester1")[1], {"west": [], "east": []}, "nothing is held without a client")
+    seen = {
+        "west": ["?on Tester1", "?on Tester2", "?arrived Tester2"],
+        "east": ["?on Tester2", "tp Tester2 2200 -30"],
+    }
+    equal(scenario.start_side(seen, "Tester2"), "east", "a walker who is arrived on only west starts on east")
+    back = {
+        "west": ["?on Tester2", "tp Tester2 1800 -30"],
+        "east": ["?on Tester1", "?on Tester2", "?arrived Tester2"],
+    }
+    equal(scenario.start_side(back, "Tester2"), "west", "a walker who is arrived on only east starts on west")
+    equal(scenario.start_side({"west": ["?on Tester1"], "east": ["note done"]}, "Tester1"), "west", "a player who is on only one side starts there")
+    equal(scenario.seat_line(["tp Tester2 2100 -30"], "Tester2", "east", False), "relocate Tester2 2100 80 -30", "a walker logs in at the far stand on their side")
+    equal(scenario.seat_line(["tp Tester2 2012 -30"], "Tester2", "east", False), "relocate Tester2 2100 80 -30", "a stand inside the platform is not the login spot")
+    equal(scenario.seat_line(["tp Tester2 1990 -30"], "Tester2", "east", False), "relocate Tester2 2100 80 -30", "a teleport onto the other side is not where they start")
+    equal(scenario.seat_line(["tp Tester1 1992 -30", "tp Tester1 0 0"], "Tester1", "west", True), "relocate Tester1 1990 80 -30", "the cleanup teleport to 0 0 is not the login spot")
+    equal(scenario.seat_line(["?on Tester1"], "Tester1", "west", True), "relocate Tester1 1990 80 -30", "a west viewer stands near the line")
+    equal(scenario.seat_line(["?on Tester1"], "Tester1", "east", True), "relocate Tester1 2016 80 -30", "an east viewer stands where the far west stand is an avatar")
+    # --pair holds both sides from the note until that client has logged in, including a side that never names them.
+    west_rest = ["seenmark", "note client 25599", "?sees SeamWest SeamEast avatar"]
+    check(not scenario.pair_step_blocked("waitlimit 90", west_rest, ["SeamWest"], set(), None, set(), "SeamWest"), "setup before the note still goes out")
+    check(not scenario.pair_step_blocked("note client 25599", ["?on SeamWest"], ["SeamWest"], set(), None, set(), "SeamWest"), "the note itself starts the client")
+    check(scenario.pair_step_blocked("?sees SeamWest SeamEast avatar", [], ["SeamWest"], set(), "SeamWest", {"SeamWest"}, "SeamWest"), "steps after the note wait for the login")
+    check(scenario.pair_step_blocked("client SeamEast 25565", ["tp SeamEast 2200 -30"], ["SeamWest"], set(), "SeamWest", {"SeamWest"}, "SeamWest"), "the other side waits even though it never names the viewer")
+    check(not scenario.pair_step_blocked("tp SeamEast 2200 -30", [], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest"), "once that client has logged in the other side is free")
+    check(scenario.pair_step_blocked("note await line", ["tp SeamEast 2012 -30"], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest"), "the line teleport stays unsent until the viewer marks the far phase")
+    check(not scenario.pair_step_blocked("note await line", ["tp SeamEast 2012 -30"], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest", {"line"}), "once that phase is logged the await is free")
+    check(not scenario.pair_step_blocked("tp SeamEast 2100 -30", ["wait 20", "note await line"], ["SeamWest"], {"SeamWest"}, None, {"SeamWest"}, "SeamWest"), "the far stand is sent before the await")
+    check(scenario.pair_step_blocked("note await line", [], ["SeamWest"], set(), "SeamWest", {"SeamWest"}, "SeamWest", {"line"}), "a login that is still open holds the await too")
+    equal(scenario.await_phase("note await line"), "line", "the phase an await names")
+    equal(scenario.await_phase("note phase line"), None, "a phase note is the viewer's mark, not an await")
+
+
+def _seen_pair():
+    """seen's two sides, plus coordinates a nudge would have moved, as the files name them."""
+    return {
+        "west": [
+            "waitlimit 90", "seenmark", "note client 25599", "?on Tester1",
+            "?sees Tester1 Tester2 avatar", "?!sees Tester1 Tester2 mirror",
+            "seenmark", "note phase line", "?sees 1", "?sees Tester1 Tester2 mirror",
+            "?!sees Tester1 Tester2 avatar", "?sameid Tester1 Tester2", "?ghosted Tester1 Tester2",
+            "seenmark", "note phase cross", "?on Tester2", "?arrived Tester2",
+            "?sees Tester1 Tester2 real", "?!sees Tester1 Tester2 mirror",
+            "?adopted Tester1 Tester2", "?!doubled 1", "?!putback Tester1 1", "?!snapped Tester1 1",
+            "console fill 2008 70 -30 2011 80 -30 minecraft:air",
+            "console setblock 2009 80 -30 minecraft:stone",
+            "?state 2010 64 -30 minecraft:stone",
+            "note done",
+        ],
+        "east": [
+            "waitlimit 90", "?on Tester2", "tp Tester2 2100 -30", "wait 20", "note await line",
+            "tp Tester2 2012 -30", "wait 20", "note await cross", "tp Tester2 1990 -30",
+            "?gone Tester2", "note done",
+        ],
+    }
+
+
+def _return_pair():
+    """seen-return swaps the sides: west walks, east watches, and its note client says 25600."""
+    return {
+        "west": [
+            "waitlimit 90", "?on Tester2", "tp Tester2 1900 -30", "wait 20", "note await line",
+            "tp Tester2 1988 -30", "wait 20", "note await cross", "tp Tester2 2012 -30",
+            "?gone Tester2",
+            "console setblock 2009 80 -30 minecraft:stone",
+            "note done",
+        ],
+        "east": [
+            "waitlimit 90", "seenmark", "note client 25600", "?on Tester1",
+            "?sees Tester1 Tester2 avatar", "seenmark", "note phase line",
+            "?ghosted Tester1 Tester2", "seenmark", "note phase cross",
+            "?on Tester2", "?arrived Tester2", "note done",
+        ],
+    }
+
+
+def _prepare(steps, names, ports=None):
+    """What a pair run does to the step files: --names first, then the headless walker."""
+    prepared = scenario.apply_names(steps, names)
+    scenario.insert_headless_walkers(prepared, ports or {"west": 25565, "east": 25565}, scenario.lead_player(names))
+    return prepared
+
+
+def test_headless_walker_insertion():
+    """A walker with no window is started by `client <rewritten name> <port>` before ?on.
+
+    Removing that insertion fails this test. Tester1=A,Tester2=B used to insert nobody,
+    because the old scan only matched Tester or Seam. The viewer's note client port stays,
+    and a coordinate in the old nudge band stays.
+    """
+    ports = {"west": 25565, "east": 25565}
+    seen = _prepare(_seen_pair(), "Tester1=SeamWest1126,Tester2=SeamEast1126", ports)
+    equal(seen["east"][:2], ["relocate SeamEast1126 2100 80 -30", "client SeamEast1126 25565"],
+          "seen's walker is the rewritten east name, on the port that host accepts, ahead of ?on")
+    check(seen["east"].index("client SeamEast1126 25565") < seen["east"].index("?on SeamEast1126"),
+          "the headless client is played before ?on")
+    check(not any(line.startswith("client ") for line in seen["west"]),
+          "the viewer, who has note client, does not also get a headless client")
+    check("note client 25599" in seen["west"] and "note client 25565" not in seen["west"],
+          "note client 25599 is not rewritten to the listen port")
+    check("console setblock 2009 80 -30 minecraft:stone" in seen["west"]
+          and "console fill 2008 70 -30 2011 80 -30 minecraft:air" in seen["west"]
+          and "?state 2010 64 -30 minecraft:stone" in seen["west"]
+          and "tp SeamEast1126 2012 -30" in seen["east"],
+          "coordinates in the old nudge band are not moved")
+    # The case that used to insert nobody: neither name matches Tester or Seam.
+    plain = _prepare(_seen_pair(), "Tester1=A,Tester2=B", ports)
+    equal(plain["east"][1], "client B 25565", "Tester2=B still starts a headless client for B")
+    check(plain["east"].index("client B 25565") < plain["east"].index("?on B"), "B's client is ahead of ?on B")
+    check(not any(line.startswith("client ") for line in plain["west"]), "A, the viewer, gets no headless client")
+    check("note client 25599" in plain["west"], "A's note client port is still 25599")
+    walker = _prepare(_seen_pair(), "Tester1=ViewerA,Tester2=WalkerB", ports)
+    equal(walker["east"][1], "client WalkerB 25565", "WalkerB, which matches neither Tester nor Seam, is still started")
+    back = _prepare(_return_pair(), "Tester1=SeamEast1126,Tester2=SeamWest1126", ports)
+    equal(back["west"][:2], ["relocate SeamWest1126 1900 80 -30", "client SeamWest1126 25565"],
+          "seen-return's walker is the rewritten west name")
+    check(not any(line.startswith("client ") for line in back["east"]), "the east viewer gets no second client")
+    check("note client 25600" in back["east"] and "note client 25565" not in back["east"],
+          "note client 25600 is not rewritten")
+    check("console setblock 2009 80 -30 minecraft:stone" in back["west"], "seen-return does not nudge 2009")
+    source = Path(scenario.__file__).read_text()
+    check(source.index("steps = apply_names(steps, args.names)") < source.index('insert_headless_walkers(steps, {side:'),
+          "the runner rewrites --names before it chooses who gets a headless client")
+    check("nudge_cross_x" not in source, "the coordinate nudge stays removed")
 
 
 def test_isolate():
@@ -1608,6 +2582,316 @@ def test_scenario_runs():
                 server.close()
 
 
+def write_steps(tmp, steps, name):
+    """Scenario files named the way scenario.py reads them: <name>.<side>."""
+    tests = Path(tmp) / "tests"
+    tests.mkdir(exist_ok=True)
+    for side, lines in steps.items():
+        (tests / f"{name}.{side}").write_text("\n".join(lines) + "\n")
+    return tests
+
+
+def play_main(argv):
+    """scenario.main, and the one JSON line it prints. stderr is kept for the failure."""
+    with quiet() as (out, err):
+        code = scenario.main(argv)
+    text = out.getvalue().strip().splitlines()
+    if not text:
+        raise AssertionError(f"scenario.py printed nothing (exit {code}): {err.getvalue()[-800:]}")
+    return code, json.loads(text[-1])
+
+
+def login_client(path):
+    """A stand-in for the game client: it writes the login line the runner holds for, and opens no window."""
+    path.write_text("#!/bin/sh\nsleep 1.5\n"
+                    "echo \"[12:00:02] [Server thread/INFO]: $1[/127.0.0.1:5] logged in with entity id 7 at (0.0, 70.0, 0.0)\" >> \"$CK_TEST_LOG\"\n"
+                    "sleep 30\n")
+    path.chmod(0o755)
+    return path
+
+
+def test_pair_crossing_plays():
+    """The 1-pair scenario, through --pair, with the server logs faked. Not a live Minecraft crossing.
+
+    Tester1=A,Tester2=B still inserts client B on the port the host accepts. The note client port stays
+    25599. ?ghosted is still played, and a coordinate in the old nudge band is not moved.
+    A clear that cannot reach the pair stops the run. --no-isolate leaves an earlier run's steps in place.
+    """
+    seen = _seen_pair()
+    check("?ghosted Tester1 Tester2" in seen["west"], "the pair scenario still checks ?ghosted")
+    check("note await line" in seen["east"] and "wait 20" in seen["east"] and "note await cross" in seen["east"],
+          "the pair scenario still waits at the line and at the cross")
+    check("console setblock 2009 80 -30 minecraft:stone" in seen["west"], "the pair scenario still names 2009")
+    equal(exits(scenario.main, ["--run", "unused", "--tests", "unused", "--scenario", "t", "--west", "a", "--east", "b",
+                                "--south", "c", "--north", "d"]), 2, "four servers without --crossing are refused")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        west, east = tmp / "west", tmp / "east"
+        log_path, steps_path = "/opt/mc-pair-self-test/logs/latest.log", "/opt/mc-pair-self-test/steps.txt"
+        remote_dir = "/opt/mc-pair-self-test"
+        (tmp / "pair.json").write_text(json.dumps({
+            "dir": remote_dir, "log": log_path, "steps": steps_path,
+            "servers": [
+                {"id": "west-1", "ssh": "west-1", "host": "127.0.0.1", "port": 25565},
+                {"id": "east-1", "ssh": "east-1", "host": "127.0.0.1", "port": 25565},
+            ],
+        }))
+        folders = {"west-1": west, "east-1": east}
+        servers = [ScriptServer(west, delay=0.05), ScriptServer(east, delay=0.05)]
+
+        def local_ssh(server, command, timeout=60, input=None, binary=False):
+            folder = folders[server["id"]]
+            command = command.replace(log_path, str(folder / "server.log")).replace(steps_path, str(folder / "steps.txt"))
+            # isolate_steps blanks with `cd <dir>` and the step file's own name, so the full steps path
+            # is not in that command. Map the pair directory after the full paths, or the clear fails closed.
+            command = command.replace(remote_dir, str(folder))
+            if command.startswith("stat "):
+                path = Path(command.split()[-1])
+                size = path.stat().st_size if path.exists() else 0
+                text = f"{size}\n"
+                return text.encode() if binary else text
+            result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=timeout,
+                                    input=input.encode() if isinstance(input, str) else input)
+            if result.returncode != 0:
+                said = (result.stderr.strip()[-300:] or result.stdout.strip()[-300:]).decode(errors="replace")
+                raise RuntimeError(f"{server['id']}: {said}")
+            return result.stdout if binary else result.stdout.decode(errors="replace")
+
+        kept = scenario.PAIR, scenario.REMOTE_DIR, scenario.REMOTE_LOG, scenario.REMOTE_STEPS, scenario.ssh
+        previous = os.environ.get("CK_TEST_LOG")
+        os.environ["CK_TEST_LOG"] = str(west / "server.log")
+        scenario.ssh = local_ssh
+        try:
+            code, record = play_main([
+                "--pair", str(tmp / "pair.json"), "--tests", str(write_steps(tmp, seen, "seen")), "--scenario", "seen",
+                "--west", "west-1", "--east", "east-1", "--names", "Tester1=A,Tester2=B", "--no-home",
+                "--client-script", str(login_client(tmp / "client.sh")), "--timeout", "60", "--out", str(tmp / "out"),
+            ])
+            equal((code, record["result"], record["layout"]), (0, "pass", "1-pair"), f"1-pair crossing: {record}")
+            equal(sorted(record["phases"]), ["cross", "line"], "the pair opened the line phase and the cross phase")
+            played_w, played_e = servers[0].played, servers[1].played
+            check(played_e.index("relocate B 2100 80 -30") < played_e.index("client B 25565") < played_e.index("?on B"),
+                  "B, who matches neither Tester nor Seam, was inserted on the host port ahead of ?on")
+            check(not any(line.startswith("client ") for line in played_w), "A, the viewer, gets no headless client")
+            check("note client 25599" in played_w and not any(line.startswith("note client 25565") for line in played_w),
+                  "note client 25599 was not rewritten to the listen port")
+            check("?ghosted A B" in played_w, "the pair played ?ghosted")
+            check("console setblock 2009 80 -30 minecraft:stone" in played_w and "tp B 2012 -30" in played_e and "tp B 1990 -30" in played_e,
+                  "coordinates in the old nudge band were played as written")
+            check("note await line" not in played_e and "note await cross" not in played_e,
+                  "the awaits stay with the runner; the server is not sent them")
+        finally:
+            scenario.PAIR, scenario.REMOTE_DIR, scenario.REMOTE_LOG, scenario.REMOTE_STEPS, scenario.ssh = kept
+            if previous is None:
+                os.environ.pop("CK_TEST_LOG", None)
+            else:
+                os.environ["CK_TEST_LOG"] = previous
+            for server in servers:
+                server.close()
+
+    # An SSH error while clearing is a failed clear: the run stops, and the scenario is not played.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        (tmp / "pair.json").write_text(json.dumps({
+            "dir": "/opt/mc-pair-self-test", "log": "/opt/mc-pair-self-test/logs/latest.log",
+            "steps": "/opt/mc-pair-self-test/steps.txt",
+            "servers": [
+                {"id": "west-1", "ssh": "west-1", "host": "127.0.0.1", "port": 25565},
+                {"id": "east-1", "ssh": "east-1", "host": "127.0.0.1", "port": 25565},
+            ],
+        }))
+        plain = {"west": ["console say west", "note done"], "east": ["console say east", "note done"]}
+
+        def broken_ssh(server, command, timeout=60, input=None, binary=False):
+            raise RuntimeError("connection closed")
+
+        kept_ssh = scenario.ssh
+        scenario.ssh = broken_ssh
+        try:
+            code, record = play_main([
+                "--pair", str(tmp / "pair.json"), "--tests", str(write_steps(tmp, plain, "plain")), "--scenario", "plain",
+                "--west", "west-1", "--east", "east-1", "--no-home", "--timeout", "15", "--out", str(tmp / "out"),
+            ])
+            equal((code, record["result"]), (2, "not run"), f"a failed clear stops the pair: {record}")
+            check("connection closed" in record["why"], "and the clear's error is the reason")
+        finally:
+            scenario.ssh = kept_ssh
+
+    # --no-isolate turns the pair clear off, so a step an earlier run left is this run's miss.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        west, east = tmp / "west", tmp / "east"
+        log_path, steps_path = "/opt/mc-pair-self-test/logs/latest.log", "/opt/mc-pair-self-test/steps.txt"
+        remote_dir = "/opt/mc-pair-self-test"
+        (tmp / "pair.json").write_text(json.dumps({
+            "dir": remote_dir, "log": log_path, "steps": steps_path,
+            "servers": [
+                {"id": "west-1", "ssh": "west-1", "host": "127.0.0.1", "port": 25565},
+                {"id": "east-1", "ssh": "east-1", "host": "127.0.0.1", "port": 25565},
+            ],
+        }))
+        for folder in (west, east):
+            folder.mkdir()
+            (folder / "steps.txt").write_text("?never an old wait\n")
+            (folder / "server.log").touch()
+        folders = {"west-1": west, "east-1": east}
+        servers = [ScriptServer(folder, from_top=True, delay=0.6) for folder in (west, east)]
+
+        def local_ssh(server, command, timeout=60, input=None, binary=False):
+            folder = folders[server["id"]]
+            command = command.replace(log_path, str(folder / "server.log")).replace(steps_path, str(folder / "steps.txt"))
+            command = command.replace(remote_dir, str(folder))
+            if command.startswith("stat "):
+                path = Path(command.split()[-1])
+                size = path.stat().st_size if path.exists() else 0
+                text = f"{size}\n"
+                return text.encode() if binary else text
+            result = subprocess.run(["bash", "-c", command], capture_output=True, timeout=timeout,
+                                    input=input.encode() if isinstance(input, str) else input)
+            if result.returncode != 0:
+                said = (result.stderr.strip()[-300:] or result.stdout.strip()[-300:]).decode(errors="replace")
+                raise RuntimeError(f"{server['id']}: {said}")
+            return result.stdout if binary else result.stdout.decode(errors="replace")
+
+        kept_ssh = scenario.ssh
+        scenario.ssh = local_ssh
+        try:
+            code, record = play_main([
+                "--pair", str(tmp / "pair.json"), "--tests", str(write_steps(tmp, plain, "left")), "--scenario", "left",
+                "--west", "west-1", "--east", "east-1", "--no-home", "--no-isolate", "--timeout", "20",
+                "--out", str(tmp / "out"),
+            ])
+            equal((code, record["result"], record["isolated"]), (1, "fail", False), f"without isolation the old wait fires: {record}")
+            check(any("?never an old wait" in miss for miss in record["misses"]), "and the miss is the old wait")
+            check("?never an old wait" in (west / "steps.txt").read_text(), "the pair's step file was not cleared")
+        finally:
+            scenario.ssh = kept_ssh
+            for server in servers:
+                server.close()
+
+
+def test_two_server_crossing():
+    """A two-server mesh --run --crossing. The same checks as the pair, and not the --pair path.
+
+    Fake logs only: this does not start Minecraft.
+    """
+    raw = scenario.two_server_crossing_steps()
+    check("?ghosted Tester1 Tester2" in raw["west"], "the two-server scenario checks ?ghosted")
+    check("note await line" in raw["east"] and "wait 20" in raw["east"], "the two-server scenario still waits")
+    check("note client 25599" in raw["west"], "the viewer's note client port is the side token")
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp)
+        by_id = {server["id"]: server for server in grid["servers"]}
+        west_port, east_port = by_id["s0000"]["port"], by_id["s0001"]["port"]
+        prepared = scenario.apply_names({side: list(lines) for side, lines in raw.items()}, "Tester1=ViewerA,Tester2=WalkerB")
+        scenario.insert_headless_walkers(prepared, {"west": west_port, "east": east_port}, "ViewerA")
+        equal(prepared["east"][:2], [f"relocate WalkerB 2100 80 -30", f"client WalkerB {east_port}"],
+              "the two-server walker is inserted on the east host's port, ahead of its steps")
+        check(prepared["east"].index(f"client WalkerB {east_port}") < prepared["east"].index("?on WalkerB"),
+              "that client is ahead of ?on")
+        check(not any(line.startswith("client ") for line in prepared["west"]), "the viewer is not given a headless client")
+        check("note client 25599" in prepared["west"], "the note client port is not rewritten")
+        check("?ghosted ViewerA WalkerB" in prepared["west"], "renaming does not drop ?ghosted")
+        check("console setblock 2009 80 -30 minecraft:stone" in prepared["west"], "2009 is not nudged")
+        servers = [ScriptServer(run / "local" / "s0000", delay=0.05), ScriptServer(run / "local" / "s0001", delay=0.05)]
+        previous = os.environ.get("CK_TEST_LOG")
+        os.environ["CK_TEST_LOG"] = str(run / "local" / "s0000" / "server.log")
+        try:
+            code, record = play_main([
+                "--run", str(run), "--tests", str(write_steps(tmp, raw, "crossing-two")), "--scenario", "crossing-two",
+                "--west", "s0000", "--east", "s0001", "--crossing", "--names", "Tester1=ViewerA,Tester2=WalkerB",
+                "--no-home", "--client-script", str(login_client(Path(tmp) / "client.sh")), "--timeout", "40",
+            ])
+            equal((code, record["result"], record["layout"]), (0, "pass", "2-server"), f"2-server crossing: {record}")
+            equal(record["servers"], {"west": "s0000", "east": "s0001"}, "the two servers are the mesh pair, not a --pair json")
+            equal(sorted(record["phases"]), ["cross", "line"], "the two-server run opened both phases")
+            played_w, played_e = servers[0].played, servers[1].played
+            check(played_e.index(f"relocate WalkerB 2100 80 -30") < played_e.index(f"client WalkerB {east_port}") < played_e.index("?on WalkerB"),
+                  "the runner inserted WalkerB on the east port")
+            check(not any(line.startswith("client ") for line in played_w), "ViewerA was not started headless")
+            check("note client 25599" in played_w and not any(line.startswith("note client ") and "25599" not in line for line in played_w),
+                  "note client 25599 was left as written")
+            check("?ghosted ViewerA WalkerB" in played_w, "the two-server run played ?ghosted")
+            check("console setblock 2009 80 -30 minecraft:stone" in played_w and "tp WalkerB 2012 -30" in played_e,
+                  "the two-server run did not nudge the old band")
+            check("note await line" not in played_e, "the line await was held, not deleted")
+        finally:
+            if previous is None:
+                os.environ.pop("CK_TEST_LOG", None)
+            else:
+                os.environ["CK_TEST_LOG"] = previous
+            for server in servers:
+                server.close()
+
+
+def test_four_server_loop():
+    """One headless walker loops west, east, south, north and back to west. Fake logs only.
+
+    On a 2x2 those are s0000, s0001, s0101 and s0100. north is the southwest cell s0100: the walker
+    crosses it on the way back to the start. No live four-server cluster is involved.
+    """
+    raw = scenario.four_server_loop_steps()
+    equal(scenario.FOUR_SERVER_LOOP, (("west", "s0000"), ("east", "s0001"), ("south", "s0101"), ("north", "s0100")),
+          "west s0000, east s0001, south s0101, north s0100 (the southwest cell)")
+    equal(scenario.loop_crossings(raw), ["east", "south", "north", "west"],
+          "the route crosses every server and the last mark is the return to west")
+    for side, lines in raw.items():
+        check(any(line.startswith("?ghosted ") for line in lines), f"{side} keeps a ?ghosted check")
+    check("wait 20" in raw["west"] and "note await leave-west" in raw["west"] and "note await leave-north" in raw["west"],
+          "the start still waits, including for the return")
+    check("note await leave-west" in raw["east"] and "note await leave-east" in raw["south"] and "note await leave-south" in raw["north"],
+          "each next server waits until the one before it has closed its phase")
+    check(not any(line.startswith("note client") for lines in raw.values() for line in lines),
+          "the loop's walker has no window of their own")
+    equal(scenario.start_side(raw, "Tester2"), "west", "the walker starts on west, the first server of the loop")
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp, cols=2, rows=2)
+        by_id = {server["id"]: server for server in grid["servers"]}
+        ports = {side: by_id[server]["port"] for side, server in scenario.FOUR_SERVER_LOOP}
+        prepared = scenario.apply_names({side: list(lines) for side, lines in raw.items()}, "Tester2=WalkerB")
+        scenario.insert_headless_walkers(prepared, ports, scenario.lead_player("Tester2=WalkerB"))
+        equal(prepared["west"][:2], [f"relocate WalkerB 1900 80 -30", f"client WalkerB {ports['west']}"],
+              "the loop inserts one headless walker on west, on that host's port")
+        check(prepared["west"].index(f"client WalkerB {ports['west']}") < prepared["west"].index("?on WalkerB"),
+              "the client step is ahead of ?on")
+        check(not any(line.startswith("client ") for side, lines in prepared.items() if side != "west" for line in lines),
+              "the other three servers do not get a client")
+        check(not any(line.startswith("note client") for lines in prepared.values() for line in lines),
+              "insertion does not add a window")
+        equal(scenario.loop_crossings(prepared), ["east", "south", "north", "west"],
+              "insertion does not drop a crossing")
+        ids = [server for _, server in scenario.FOUR_SERVER_LOOP]
+        servers = {server: ScriptServer(run / "local" / server, delay=0.05) for server in ids}
+        try:
+            code, record = play_main([
+                "--run", str(run), "--tests", str(write_steps(tmp, raw, "crossing-four")), "--scenario", "crossing-four",
+                "--west", "s0000", "--east", "s0001", "--south", "s0101", "--north", "s0100", "--crossing",
+                "--names", "Tester2=WalkerB", "--no-home", "--timeout", "40",
+            ])
+            equal((code, record["result"], record["layout"]), (0, "pass", "4-server-loop"), f"4-server loop: {record}")
+            equal(record["servers"], {"west": "s0000", "east": "s0001", "south": "s0101", "north": "s0100"},
+                  "the four cells are the ones the loop names")
+            equal(sorted(record["phases"]), ["home", "leave-east", "leave-north", "leave-south", "leave-west"],
+                  "every side closed its phase, and west closed the return")
+            played = {side: servers[server].played for side, server in scenario.FOUR_SERVER_LOOP}
+            equal(scenario.loop_crossings(played), ["east", "south", "north", "west"],
+                  "the played steps crossed every server and returned west")
+            check(played["west"].index(f"client WalkerB {ports['west']}") < played["west"].index("?on WalkerB"),
+                  "the runner inserted the walker")
+            check(played["west"].index("?gone WalkerB") < played["west"].index("?arrived WalkerB") < played["west"].index("note cross west"),
+                  "west sees the walker leave and then come back")
+            check(not any(line.startswith("note client") for lines in played.values() for line in lines),
+                  "the loop opened no window")
+            check(sum(1 for lines in played.values() for line in lines if line.startswith("client ")) == 1,
+                  "one headless client, on the start")
+            for side, lines in played.items():
+                check(any(line.startswith("?ghosted ") for line in lines), f"{side} played ?ghosted")
+                check(not any(line.startswith("note await ") for line in lines), f"{side} was not sent an await")
+        finally:
+            for server in servers.values():
+                server.close()
+
+
 # ----- managed_players.py -----
 
 class Api:
@@ -1678,17 +2962,30 @@ def test_managed_players():
         api = Api({**made, **kept}, busy=2, held={"load-0007"})
         env = Path(tmp) / "mesh.env"
         env.write_text(f"CROWDY_API_ORIGIN={api.origin}\nCROWDY_ORG_TOKEN=not-a-real-token\n")
-        window = ["--secrets-env", str(env), "--org", "84056495811584", "--since", "2026-11-29T00:00:00Z", "--until", "2026-11-29T23:00:00Z"]
+        window = ["--secrets-env", str(env), "--org", "84056495811584", "--since", "2026-11-29T00:00:00Z", "--until", "2026-11-29T23:00:00Z", "--allow-loopback-origin"]
         try:
             with quiet() as (out, _):
                 equal(managed_players.main(["count", *window]), 0, "count")
             check("230 of the organization's 235 managed players" in out.getvalue(), "count keeps the window's players")
+            check(out.getvalue().startswith("on loopback (127.0.0.1), organization 84056495811584: 230 of"), f"and says first which tier and which organization: {out.getvalue()}")
             with quiet() as (out, _):
-                equal(managed_players.main(["delete", *window]), 2, "delete without --yes deletes nothing")
-            equal(len(api.players), 235, "nothing was deleted")
+                equal(managed_players.main(["delete", *window]), 2, "delete without --tier and --yes deletes nothing")
+            check("nothing was deleted. To delete these 230 player(s) of organization 84056495811584 on loopback, pass --tier loopback and --yes" in out.getvalue(), f"and says what it would take: {out.getvalue()}")
+            with quiet() as (out, _):
+                equal(managed_players.main(["delete", *window, "--yes"]), 2, "delete with --yes and no --tier deletes nothing")
+            check("pass --tier loopback\n" in out.getvalue(), f"the tier must be said: {out.getvalue()}")
+            with quiet() as (out, _):
+                equal(managed_players.main(["delete", *window, "--tier", "loopback"]), 2, "delete with --tier and no --yes deletes nothing")
+            check("pass --yes\n" in out.getvalue(), "and so must --yes")
+            with quiet() as (_, err):
+                equal(managed_players.main(["delete", *window, "--tier", "dev", "--yes"]), 3, "a --tier that is not the file's tier is refused")
+            check("--tier dev was asked, and" in err.getvalue() and "which is loopback. Nothing was read or deleted" in err.getvalue(), f"before anything is read: {err.getvalue()}")
+            equal((len(api.players), api.calls), (235, []), "nothing was deleted by any of them")
             waits = []
             ids = sorted(made)
-            state = managed_players.delete_bulk(api.origin, "not-a-real-token", "84056495811584", ids + ids[:1], batch=100, rate=0, sleep=waits.append, say=lambda text: None)
+            said = []
+            state = managed_players.delete_bulk(api.origin, "not-a-real-token", "84056495811584", ids + ids[:1], batch=100, rate=0, sleep=waits.append, say=said.append, loopback=True)
+            equal(said[0], "deleting 231 managed player(s) of organization 84056495811584 on loopback (127.0.0.1)", "a delete's first line: how many, whose, and on which tier")
             equal(waits, [1.25, 1.25], "PLATFORM_BUSY: the wait the API named, twice, and the same call again")
             equal(api.batches, [100, 100, 31], "100 ids a call")
             equal((state["DELETED"], state["NOT_FOUND"], state["LEGAL_HOLD"], state["failed"], state["calls"], state["waits"]), (229, 1, 1, 0, 3, 2),
@@ -1696,8 +2993,9 @@ def test_managed_players():
             equal(sorted(api.players), sorted(list(kept) + ["load-0007"]), "the window's players are gone but the held one; the others are untouched")
             equal(api.tokens, {"Bearer not-a-real-token"}, "the org token is the bearer")
             with quiet() as (out, _):
-                equal(managed_players.main(["delete", *window, "--yes", "--rate", "0"]), 0, "delete --yes through main")
+                equal(managed_players.main(["delete", *window, "--tier", "loopback", "--yes", "--rate", "0"]), 0, "delete --tier --yes through main")
             check("held 1" in out.getvalue() and "legal hold" in out.getvalue(), "a held player is said")
+            check("\ndeleting 1 managed player(s) of organization 84056495811584 on loopback (127.0.0.1)\n" in out.getvalue(), f"after the count, and before the first call, the tier, the organization and the number: {out.getvalue()}")
             check("not-a-real-token" not in out.getvalue(), "the token is not printed")
         finally:
             api.close()
@@ -1706,7 +3004,7 @@ def test_managed_players():
         env.write_text(f"CROWDY_API_ORIGIN={api.origin}\nCROWDY_ORG_TOKEN=not-a-real-token\n")
         try:
             with quiet() as (out, _):
-                equal(managed_players.main(["delete", *window, "--yes", "--single-rate", "5000"]), 0, "the fallback")
+                equal(managed_players.main(["delete", *window, "--tier", "loopback", "--yes", "--single-rate", "5000"]), 0, "the fallback")
             check("has no deleteManagedPlayers" in out.getvalue() and "deleted 230" in out.getvalue(), "falls back to one a call when the field is missing")
             equal((api.calls.count("bulk"), api.calls.count("single"), len(api.players)), (1, 230, 0), "one bulk try, then one call a player")
         finally:
@@ -1715,12 +3013,163 @@ def test_managed_players():
         api = Api(made)
         api.answer = lambda query, variables: {"errors": [{"message": "Forbidden", "extensions": {"code": "FORBIDDEN"}}]}
         try:
-            state = managed_players.delete_bulk(api.origin, "t", "1", ["a", "b"], say=lambda text: None)
+            state = managed_players.delete_bulk(api.origin, "t", "1", ["a", "b"], say=lambda text: None, loopback=True)
             equal((state["failed"], state["DELETED"]), (2, 0), "a refused call fails its ids")
         finally:
             api.close()
     equal(managed_players.wait_named({"retryAfterMs": 90000}), 30.0, "a wait is at most 30 s")
     equal(managed_players.wait_named({}), 1.5, "and 1.5 s when none is named")
+
+
+class Recorder:
+    """Stands in for managed_players' opener: no request leaves this process. It keeps each request's address and
+    whether it carried a bearer, and answers every one with `reply`."""
+
+    def __init__(self, reply):
+        self.reply, self.asked = reply, []
+
+    def open(self, request, timeout=None):
+        self.asked.append((request.full_url, request.get_header("Authorization") is not None))
+        return io.BytesIO(json.dumps(self.reply).encode())
+
+
+def test_managed_players_guard():
+    """managed_players.py counts and deletes on dev only: the secrets file's origin is placed by the payload's own
+    rule before any call, and every request is checked again where it is made. No test here sends anything to a
+    tier: dev's origin is tried against a stand-in opener, and what answers for a server is on this machine."""
+    values = {"CROWDY_APP_ID": "STANDIN-APP-41c7", "CROWDY_ORG_TOKEN": "STANDIN-TOKEN-9d2e", "CROWDY_ID_PEPPER": "STANDIN-PEPPER-63fa", "CROWDY_CLUSTER_SECRET": "STANDIN-SECRET-b80c"}
+    token = values["CROWDY_ORG_TOKEN"]
+    seen = []
+    kept_opener = managed_players.OPENER
+
+    def secrets(folder, origin, name="mesh.env", after=""):
+        path = Path(folder) / name
+        path.write_text((f"CROWDY_API_ORIGIN={origin}\n" if origin is not None else "") + "".join(f"{key}={value}\n" for key, value in values.items()) + after)
+        path.chmod(0o600)
+        return path
+
+    def run(*argv):
+        with quiet() as (out, err):
+            code = managed_players.main(list(argv))
+        seen.extend([str(code), out.getvalue(), err.getvalue()])
+        return code, out.getvalue(), err.getvalue()
+
+    def refused(function, *args, **more):
+        try:
+            seen.append(repr(function(*args, **more)))
+        except mesh.Refused as e:
+            seen.append(str(e))
+            return str(e)
+        return ""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        window = ["--org", "84056495811584", "--since", "2026-11-29T00:00:00Z", "--until", "2026-11-29T23:00:00Z"]
+        equal(managed_players.secrets(secrets(tmp, "https://ck.dev.crowdedkingdoms.com")), {"CROWDY_API_ORIGIN": "https://ck.dev.crowdedkingdoms.com", "CROWDY_ORG_TOKEN": token},
+              "of a secrets file the tool keeps the origin and the org token, and no other value")
+        check(managed_players.placed is not mesh.place_origin and managed_players.mesh is mesh, "the rule is the payload's own, shared")
+        recorder = Recorder({"data": {"managedPlayers": {"players": [{"externalId": "load-1", "createdAt": "2026-11-29T12:00:00.000Z"}], "nextCursor": None}}})
+        managed_players.OPENER = recorder
+        try:
+            # Another tier's file: refused before anything is asked, whatever is passed.
+            for origin, words in (("https://ck.test.crowdedkingdoms.com", "the Application API of test"), ("https://ck.prod.crowdedkingdoms.com", "the Application API of prod"),
+                                  ("https://ck.crowdedkingdoms.com", "the Application API of prod"), ("https://api.example.net", "cannot place on a tier"), (None, "has no CROWDY_API_ORIGIN"),
+                                  ("https://someone:STANDIN-PASSWORD-77@ck.dev.crowdedkingdoms.com", "is not an address of the form https://host"), ("http://127.0.0.1:9", "this machine's own address")):
+                for command, more in (("count", []), ("delete", ["--tier", "dev", "--yes"]), ("delete", ["--tier", "prod", "--yes", "--allow-loopback-origin"] if origin != "http://127.0.0.1:9" else ["--yes"])):
+                    code, out, err = run(command, "--secrets-env", str(secrets(tmp, origin)), *window, *more)
+                    check(code == 3 and err.startswith("managed_players: REFUSED: ") and words in err and out == "", f"{command} {more} with {origin} is refused: {code} {err}")
+            code, out, err = run("count", "--secrets-env", str(secrets(tmp, "https://ck.dev.crowdedkingdoms.com", after="STANDIN-MALFORMED-55 no equals sign\n")), *window)
+            check(code == 3 and "line 6 is not KEY=value" in err and "STANDIN" not in err, f"a malformed line refuses it, by its number: {err}")
+            equal(recorder.asked, [], "and none of them asked anything of anybody")
+            # dev's file: taken. The stand-in opener answers; the request would have gone to dev's API, with the bearer.
+            code, out, err = run("count", "--secrets-env", str(secrets(tmp, "https://ck.dev.crowdedkingdoms.com")), *window)
+            check(code == 0 and out.startswith("on dev (ck.dev.crowdedkingdoms.com), organization 84056495811584: 1 of the organization's 1 managed players"), f"dev's file counts, and says the tier first: {code} {out} {err}")
+            equal(recorder.asked, [("https://ck.dev.crowdedkingdoms.com/graphql", True)], "one request, to dev's API")
+            code, out, err = run("delete", "--secrets-env", str(secrets(tmp, "https://ck.dev.crowdedkingdoms.com")), *window, "--yes")
+            check(code == 2 and "To delete these 1 player(s) of organization 84056495811584 on dev, pass --tier dev" in out, f"a delete on dev needs the tier said: {out}")
+            code, out, err = run("delete", "--secrets-env", str(secrets(tmp, "https://ck.dev.crowdedkingdoms.com")), *window, "--tier", "test", "--yes")
+            check(code == 3 and "--tier test was asked" in err and "which is dev. Nothing was read or deleted" in err, f"and the right one: {err}")
+            # The functions a runner calls by themselves are held to the same rule, where the request is made.
+            before = list(recorder.asked)
+            for origin in ("https://ck.test.crowdedkingdoms.com", "https://ck.prod.crowdedkingdoms.com", "https://ck.crowdedkingdoms.com", "https://api.example.net", "http://127.0.0.1:9", "", None):
+                for function, args in ((managed_players.post, (origin, token, managed_players.LIST, {})), (managed_players.made_in, (origin, token, "1", None, None)),
+                                       (managed_players.delete_bulk, (origin, token, "1", ["a"])), (managed_players.delete_single, (origin, token, "1", ["a"]))):
+                    words = refused(function, *args)
+                    check(words != "" and token not in words, f"{function.__name__} with {origin!r} is refused before a request is made: {words}")
+                for function, args in ((managed_players.delete_bulk, (origin, token, "1", ["a"])), (managed_players.post, (origin, token, managed_players.LIST, {}))):
+                    if origin and "127.0.0.1" not in origin:
+                        check(refused(function, *args, loopback=True) != "", f"and with loopback allowed, {function.__name__} with {origin!r} still is")
+            equal(recorder.asked, before, "none of them made a request")
+            said = []
+            state = managed_players.delete_bulk("https://ck.dev.crowdedkingdoms.com", token, "84056495811584", ["load-1"], rate=0, say=said.append)
+            seen.extend(said + [repr(state)])
+            check(said[0] == "deleting 1 managed player(s) of organization 84056495811584 on dev (ck.dev.crowdedkingdoms.com)" and recorder.asked[-1] == ("https://ck.dev.crowdedkingdoms.com/graphql", True),
+                  f"a runner's own call with dev's origin goes on as it did (the recorded procedure of 2026-12-06), and says its first line: {said}")
+        finally:
+            managed_players.OPENER = kept_opener
+
+        # A redirect is not followed: the bearer goes to the origin that was placed and nowhere else.
+        elsewhere = Api({})
+        outer = {"code": 302}
+
+        class Redirects(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                self.send_response(outer["code"])
+                self.send_header("location", elsewhere.origin + "/graphql")
+                self.send_header("content-length", "0")
+                self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirects)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            for code in (301, 302, 303, 307, 308):
+                outer["code"] = code
+                reply = managed_players.post(f"http://127.0.0.1:{server.server_address[1]}", token, managed_players.LIST, {"o": "1", "a": None}, loopback=True)
+                seen.append(repr(reply))
+                equal(reply, {"errors": [{"message": f"HTTP {code}"}]}, f"a {code} from the API is an error, not a place to go")
+            equal((elsewhere.tokens, elsewhere.calls), (set(), []), "and the address it named was sent nothing: no request, no bearer")
+        finally:
+            server.shutdown()
+            elsewhere.close()
+        # A token a request cannot carry: the error names its kind and not the header.
+        api = Api({})
+        try:
+            reply = managed_players.post(api.origin, "STANDIN-TOKEN-\u4e2d\u6587-9d2e", managed_players.LIST, {"o": "1", "a": None}, loopback=True)
+            seen.append(repr(reply))
+            check(reply == {"errors": [{"message": "the request could not be made (UnicodeEncodeError)"}]} and api.tokens == set(), f"a token that is not a header's text: {reply}")
+            # The whole of it once on this machine's stand-in API, with the stand-in file: what is printed holds no value of it.
+            api.players = {f"load-{i}": "2026-11-29T12:00:00.000Z" for i in range(3)}
+            local = [*window, "--allow-loopback-origin"]
+            for more in ([], ["--yes"], ["--tier", "loopback", "--yes", "--rate", "0"]):
+                run("delete", "--secrets-env", str(secrets(tmp, api.origin)), *local, *more)
+            equal((api.players, api.tokens), ({}, {"Bearer " + token}), "the three were deleted, and the token went as the bearer to the API it was for")
+            api.answer = lambda query, variables: {"errors": [{"message": "Forbidden", "extensions": {"code": "FORBIDDEN"}}]}
+            try:
+                run("count", "--secrets-env", str(secrets(tmp, api.origin)), *local)
+            except RuntimeError as e:
+                seen.append(str(e))
+            (Path(tmp) / "no-token.env").write_text(f"CROWDY_API_ORIGIN={api.origin}\nCROWDY_ID_PEPPER=STANDIN-PEPPER-63fa\n")
+            code, out, err = run("count", "--secrets-env", str(Path(tmp) / "no-token.env"), *local)
+            check(code == 3 and err.strip().endswith("has no CROWDY_ORG_TOKEN"), f"a file with no token: {err}")
+        finally:
+            api.close()
+        # What the tool leaves behind: nothing. It writes no file.
+        equal(sorted(path.name for path in Path(tmp).iterdir()), ["mesh.env", "no-token.env"], "it wrote no file of its own")
+    everything = "\n".join(seen)
+    for key, value in values.items():
+        check(value not in everything, f"{key}'s value was printed, raised or returned")
+    check("STANDIN" not in everything and len(seen) > 100, f"nothing of the stand-in file but its origin's host is in any of {len(seen)} outputs")
+
+    # The harness's own writer of players' records (seam-pose.mjs) refuses production before it reads its token.
+    pose = (HERE.parent.parent / "seam-pose.mjs").read_text()
+    hosts = re.search(r"const PRODUCTION_HOSTS = \[([^\]]*)\]", pose)
+    equal(sorted(re.findall(r'"([^"]+)"', hosts.group(1))) if hosts else None, sorted(host for host, tier in mesh.TIER_HOSTS.items() if tier == "prod"),
+          "seam-pose.mjs's production hosts are the table's")
+    body = pose[pose.index("export async function writeSeamPose"):]
+    check(0 < body.index("refuseProduction(origin);") < body.index('mustEnv("CROWDY_ORG_TOKEN")') < body.index("await gql("), "and it refuses before the token is read or a call is made")
 
 
 # ----- ladder.py -----
@@ -2003,13 +3452,18 @@ def test_ladder_walk():
 
 
 SECTIONS = {
-    "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_hosts, test_bots, test_look, test_boxes, test_watch, test_watch_places,
+    "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_switches, test_config_switches, test_hosts, test_bots, test_look, test_boxes, test_watch, test_watch_places,
              test_down, test_remote_stop, test_stage],
     "holdlog": [test_holdlog],
-    "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
+    "scenario": [test_scenario_units, test_headless_walker_insertion, test_isolate, test_remote_commands, test_scenario_runs,
+                 test_pair_crossing_plays, test_two_server_crossing, test_four_server_loop],
     "managed_players": [test_managed_players],
     "ladder": [test_ladder_rows, test_ladder_places, test_ladder_lock, test_ladder_walk],
 }
+# (Added here and not in the line above it: that line is beside one another open change edits.)
+SECTIONS["holdlog"].append(test_unsaved_record)
+SECTIONS["mesh"].append(test_tier_guard)
+SECTIONS["managed_players"].append(test_managed_players_guard)
 
 
 def main(argv=None):

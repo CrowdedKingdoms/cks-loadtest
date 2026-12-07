@@ -241,6 +241,13 @@ std::string ControlHandler::execute(const std::string& line, bool& quit) {
       fleet_.setConnectRetries(static_cast<int>(most));
       return "ok";
     }
+    if (cmd == "full-retry") {
+      if (tok.size() != 2) throw std::runtime_error("full-retry needs seconds, 30 to 3600, or off");
+      long seconds = tok[1] == "off" ? 0 : parseWhole(tok[1]);
+      if (seconds != 0 && (seconds < 30 || seconds > 3600)) throw std::runtime_error("full-retry is off, or 30 to 3600 seconds");
+      fleet_.setFullRetry(static_cast<int>(seconds));
+      return "ok";
+    }
     if (cmd == "hazards") {
       if (tok.size() != 2 || (tok[1] != "on" && tok[1] != "off")) throw std::runtime_error("hazards needs on or off");
       fleet_.setHazards(tok[1] == "on");

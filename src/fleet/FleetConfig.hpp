@@ -81,7 +81,8 @@ struct FleetConfig {
     int status1WaitMs = 200;      // after this wait, when the token is the newest one
     int status1Retries = 10;      // at most this many times in a row
     int status1RecentMs = 5000;   // "around a refresh": the newest token was stored within this
-    int releaseWaitMs = 5000;     // FLEET_RELEASED reason 1 counted missing after this
+    int releaseWaitMs = 5000;     // a release still pairs after this; the drain cap counts
+                                  // one that never arrives
     int permWindowRadiusChunks = 8;
     int permReloadGraceMs = 5000;
     int firstContactGraceMs = 2000;

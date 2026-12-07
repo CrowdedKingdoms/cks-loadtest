@@ -188,6 +188,7 @@ void Bot::stop(const std::string& why) {
   if (view_) view_->reason = why;
   dead = true;
   rejoinAtTick_ = -1;
+  endAway();
   if (stuckStage_ != 0) leaveStuck("ended");
   closeSocket();
   publish();
@@ -270,6 +271,122 @@ void Bot::lost(const std::string& why) {
   rejoinAtTick_ = ticks_ + rejoinDelayTicks(rejoinAttempts_, rng_.unit());
   counters().rejoins.fetch_add(1, std::memory_order_relaxed);
   say(spec_.name + " rejoin " + std::to_string(rejoinAttempts_) + " after: " + why);
+}
+
+void Bot::endAway() {
+  if (lineWaiting_) {
+    lineWaiting_ = false;
+    counters().lineWaiting.fetch_sub(1, std::memory_order_relaxed);
+  }
+  if (fullWaiting_) {
+    fullWaiting_ = false;
+    counters().fullWaiting.fetch_sub(1, std::memory_order_relaxed);
+  }
+}
+
+void Bot::turnedAway(const std::string& state, const std::string& said) {
+  if (dead) return;
+  // What the server said goes into the bot's line: "still starting" passes by itself, "not white-listed"
+  // never will.
+  std::string words = said;
+  if (words.size() > 160) words.resize(160);
+  for (char& ch : words) {
+    if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+  }
+  std::string why = state + " disconnect" + (words.empty() ? "" : " " + words);
+  ToldAway told = readToldAway(said);
+  if (told.what == Told::Line) {
+    waitInLine(told);
+    return;
+  }
+  if (told.what == Told::Full) {
+    toldFull();
+    return;
+  }
+  if (told.what == Told::Busy) counters().busyTold.fetch_add(1, std::memory_order_relaxed);
+  lost(why);
+}
+
+void Bot::toldInPlay(const std::string& said) {
+  ToldPlay what = readToldInPlay(said);
+  if (what == ToldPlay::Other) return;
+  Counters& c = counters();
+  switch (what) {
+    case ToldPlay::TooBig: {
+      // "You carry too much to save: 1,184 KB, and the limit is 1,024 KB. ...": the two sizes go into the line.
+      static const std::string kHead = "You carry too much to save: ";
+      size_t end = said.find(". ", kHead.size());
+      std::string sizes = said.compare(0, kHead.size(), kHead) == 0 ? said.substr(kHead.size(), end == std::string::npos ? 60 : std::min<size_t>(60, end - kHead.size())) : "";
+      for (char& ch : sizes) {
+        if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+      }
+      c.toldTooBig.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " told it carries too much to save" + (sizes.empty() ? "" : ": " + sizes));
+      break;
+    }
+    case ToldPlay::TooMuch:
+      c.toldTooMuch.fetch_add(1, std::memory_order_relaxed);
+      toldStopTick_ = ticks_;
+      say(spec_.name + " told it carries too much, so nothing moved");
+      break;
+    case ToldPlay::TakeRefused:
+      c.toldTakeRefused.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " told it carries too much to pick that up");
+      break;
+    case ToldPlay::Unsaved:
+      c.toldUnsaved.fetch_add(1, std::memory_order_relaxed);
+      toldStopTick_ = ticks_;
+      say(spec_.name + " told its things could not be saved just now, so nothing moved");
+      break;
+    case ToldPlay::SavedAgain:
+      c.toldSavedAgain.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " told its things are saved again");
+      break;
+    case ToldPlay::Other:
+      break;
+  }
+}
+
+void Bot::waitInLine(const ToldAway& told) {
+  // The game's client shows the words and does nothing; the player joins again when they say. So does the
+  // bot: away for the time it was told, with no connection, and not one try sooner. It is not a failed
+  // connect and uses up no retry. The place is CK's, kept by player: the client is given nothing to send back.
+  closeSocket();
+  resetConnection();
+  int seconds = told.waitSeconds > 0 ? told.waitSeconds : kLineUnnamedSeconds;
+  if (lineSinceTick_ < 0) lineSinceTick_ = ticks_;
+  lineTold_++;
+  if (!lineWaiting_) {
+    lineWaiting_ = true;
+    counters().lineWaiting.fetch_add(1, std::memory_order_relaxed);
+  }
+  counters().lineTold.fetch_add(1, std::memory_order_relaxed);
+  rejoinAtTick_ = ticks_ + lineWaitTicks(seconds, rng_.unit());
+  say(spec_.name + " told to wait in the sign-in line (" + std::to_string(told.ahead) + " ahead): joins again in " +
+      std::to_string(seconds) + " s, told " + std::to_string(lineTold_) + " time(s)");
+  publish();
+}
+
+void Bot::toldFull() {
+  counters().fullTold.fetch_add(1, std::memory_order_relaxed);
+  int again = shared_->fullRetrySeconds;
+  if (again <= 0) {
+    // The world has no room until players leave: the bot does not ask again and again. It ends, and is
+    // counted as told full, apart from the bots that failed.
+    counters().fullStopped.fetch_add(1, std::memory_order_relaxed);
+    say(spec_.name + " told the shared world is full: it stops");
+    stop("told the shared world is full");
+    return;
+  }
+  closeSocket();
+  resetConnection();
+  if (!fullWaiting_) {
+    fullWaiting_ = true;
+    counters().fullWaiting.fetch_add(1, std::memory_order_relaxed);
+  }
+  rejoinAtTick_ = ticks_ + lineWaitTicks(again, rng_.unit());
+  say(spec_.name + " told the shared world is full: joins again in " + std::to_string(again) + " s");
+  publish();
 }
 
 bool Bot::start() {
@@ -582,19 +699,10 @@ void Bot::handleLogin(int packetId, const uint8_t* body, size_t len) {
     return;
   }
   if (packetId == pid(CbLogin::LOGIN_DISCONNECT)) {
-    // The reason is a JSON text. What the server said goes into the bot's line: "still
-    // starting" passes by itself, "not white-listed" never will.
+    // The reason is a JSON text.
     Buf b = bufFrom(body, len);
     std::string said = b.rUtf();
-    std::string why = "login disconnect";
-    if (b.ok && !said.empty()) {
-      if (said.size() > 120) said.resize(120);
-      for (char& ch : said) {
-        if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
-      }
-      why += " " + said;
-    }
-    lost(why);
+    turnedAway("login", b.ok ? said : std::string());
     return;
   }
   if (packetId == pid(CbLogin::CUSTOM_QUERY)) {
@@ -667,7 +775,8 @@ void Bot::handleConfig(int packetId, const uint8_t* body, size_t len) {
     return;
   }
   if (packetId == pid(CbConfig::DISCONNECT)) {
-    lost("config disconnect");
+    // The reason is a text component. A CrowdyCraft server turns a joining player away here, with words.
+    turnedAway("config", componentText(body, len));
     return;
   }
   if (packetId == pid(CbConfig::KEEP_ALIVE)) {
@@ -913,7 +1022,13 @@ void Bot::handlePlay(int packetId, const uint8_t* body, size_t len) {
     return;
   }
   if (packetId == pid(CbPlay::DISCONNECT)) {
-    lost("play disconnect");
+    turnedAway("play", componentText(body, len));
+    return;
+  }
+  if (packetId == pid(CbPlay::SYSTEM_CHAT)) {
+    // A text component, then whether it goes above the hotbar. What the server says of a record that is not saved
+    // is short: a longer text is somebody's chat and is not read.
+    if (len <= 2048) toldInPlay(componentText(body, len));
   }
 }
 
@@ -987,6 +1102,20 @@ void Bot::place() {
     connPlaced_ = true;
     placedAtTick_ = ticks_;
     statusNow_ = true;
+    if (lineSinceTick_ >= 0) {
+      // In the world after the sign-in line: how long it took from the first time it was told to wait.
+      uint64_t waited = static_cast<uint64_t>((ticks_ - lineSinceTick_) / 20);
+      Counters& c = counters();
+      c.lineIn.fetch_add(1, std::memory_order_relaxed);
+      c.lineWaitedSeconds.fetch_add(waited, std::memory_order_relaxed);
+      uint64_t most = c.lineWaitedSecondsMax.load(std::memory_order_relaxed);
+      while (waited > most && !c.lineWaitedSecondsMax.compare_exchange_weak(most, waited, std::memory_order_relaxed)) {
+      }
+      say(spec_.name + " in the world " + std::to_string(waited) + " s after it was first told to wait in the sign-in line (told " +
+          std::to_string(lineTold_) + " time(s))");
+      lineSinceTick_ = -1;
+      lineTold_ = 0;
+    }
   }
   if (respawned) {
     counters().respawns.fetch_add(1, std::memory_order_relaxed);
@@ -1653,6 +1782,7 @@ void Bot::tick() {
     // No socket. The rejoin is a fresh login on the server `add` named.
     if (ticks_ >= rejoinAtTick_) {
       rejoinAtTick_ = -1;
+      endAway();
       reconnect(origHost_, origPort_, 2);
       publish();
     }

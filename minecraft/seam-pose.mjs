@@ -12,6 +12,29 @@ const DEFAULT_ORIGIN = "https://ck.test.crowdedkingdoms.com";
 const DEFAULT_APP_ID = "108581857289472";
 const DEFAULT_SERVER = "west";
 
+// This file makes players and writes their records on the tier its environment names (CROWDY_API_ORIGIN; the test
+// tier when it names none). Its players are offline-mode load accounts, which production never takes, so nothing it
+// writes belongs on production: production's Application API is refused before any call. The hosts are production's
+// in TIER_HOSTS of mesh/mesh.py, which says where each was read; the mesh tools' self-test holds the two lists to each
+// other. It is in this file, and not one beside it, because the installers copy this file by name.
+const PRODUCTION_HOSTS = ["ck.prod.crowdedkingdoms.com", "ck.crowdedkingdoms.com"];
+
+/** Throws when `origin` is production's Application API. The words name the host and nothing else of the origin. */
+export function refuseProduction(origin) {
+  let host = "";
+  try {
+    host = new URL(String(origin)).hostname.replace(/\.$/, "").toLowerCase();
+  } catch {
+    return;
+  }
+  if (PRODUCTION_HOSTS.includes(host)) {
+    throw new Error(
+      `refused: CROWDY_API_ORIGIN is ${host}, production's Application API. The harness's players are load accounts, ` +
+        "which production never takes; nothing was sent. Check which tier's environment this is",
+    );
+  }
+}
+
 function mustEnv(name) {
   const v = process.env[name];
   if (!v) throw new Error(`missing ${name}`);
@@ -230,6 +253,8 @@ export function looksLikeWorldSpawn(pos) {
  */
 export async function writeSeamPose(name, index, opts = {}) {
   const origin = process.env.CROWDY_API_ORIGIN || DEFAULT_ORIGIN;
+  // This mints a player and writes their record: never on production (tier-guard.mjs). Before the token is read.
+  refuseProduction(origin);
   const appId = process.env.CROWDY_APP_ID || DEFAULT_APP_ID;
   const serverId = opts.server || process.env.CROWDY_MC_SERVER || DEFAULT_SERVER;
   const orgToken = mustEnv("CROWDY_ORG_TOKEN");

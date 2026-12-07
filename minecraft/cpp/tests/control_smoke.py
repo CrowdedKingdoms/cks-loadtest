@@ -34,7 +34,10 @@ STATS_KEYS = [
      for role in ("blocks", "fluids", "redstone", "mobs", "items")
      for what in ("sent", "ok", "refused")] + [
     "act_skipped_no_item", "act_skipped_no_target", "act_items_picked", "act_escapes",
-    "connect_retries", "stuck_now", "stuck_total",
+    "connect_retries", "line_told", "line_waiting", "line_in", "line_waited_s", "line_waited_s_max",
+    "busy_told", "full_told", "full_stopped", "full_waiting",
+    "told_too_big", "told_too_much", "told_take_refused", "told_unsaved", "told_saved_again", "act_refused_told",
+    "stuck_now", "stuck_total",
 ] + ["haz_avoided_%s" % kind
      for kind in ("lava", "fire", "magma", "cactus", "berry", "powder_snow", "drop", "water", "rise")] + [
     "haz_retreats",
@@ -178,7 +181,12 @@ def main():
         # A bot that cannot connect tries once more, 1.5 to 2.5 s later, before it ends.
         if first.ask("connect-retries 1") != "ok":
             fail("connect-retries 1 was not taken")
-        for bad in ("connect-retries", "connect-retries 11", "connect-retries -1", "hazards", "hazards maybe", "rise", "rise 0", "rise 65", "rise high"):
+        # A bot told the shared world is full joins again so many seconds later, or stops (off, as it is unless set).
+        for good in ("full-retry 600", "full-retry 30", "full-retry off"):
+            if first.ask(good) != "ok":
+                fail("%s was not taken" % good)
+        for bad in ("connect-retries", "connect-retries 11", "connect-retries -1", "hazards", "hazards maybe", "rise", "rise 0", "rise 65", "rise high",
+                    "full-retry", "full-retry 29", "full-retry 3601", "full-retry soon"):
             if not first.ask(bad).startswith("err "):
                 fail("'%s' was taken" % bad)
         for good in ("hazards off", "hazards on", "rise 3", "rise off", "speed 0", "speed off"):
