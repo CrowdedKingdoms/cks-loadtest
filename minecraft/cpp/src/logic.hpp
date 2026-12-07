@@ -167,7 +167,7 @@ std::string componentText(const uint8_t* body, size_t len);
 // game's client shows them; what the player then does is theirs. A bot does nothing more than before, and counts
 // what it was told: an action the server stopped for this is not one that failed.
 
-enum class ToldPlay : uint8_t { Other = 0, TooBig = 1, TooMuch = 2, TakeRefused = 3, Unsaved = 4, SavedAgain = 5, StopUnknown = 6 };
+enum class ToldPlay : uint8_t { Other = 0, TooBig = 1, TooMuch = 2, TakeRefused = 3, Unsaved = 4, SavedAgain = 5, StopUnknown = 6, StillCrossing = 7 };
 
 // Reads the words that server tells a player in play (its cluster/UnsavedRecord, as of its dev of 2026-12-07):
 // TooBig "You carry too much to save: N KB, and the limit is M KB. ..." (chat, as the state begins and every five
@@ -175,10 +175,11 @@ enum class ToldPlay : uint8_t { Other = 0, TooBig = 1, TooMuch = 2, TakeRefused 
 // big, or a swap that would make it so was not made); TakeRefused "You carry too much to pick that up. ..." (a
 // thing was left lying; the player is saved and stopped in nothing else); Unsaved "Your things could not be saved
 // just now, so nothing moved. ..." (something was stopped because a save was not taken for another reason);
-// SavedAgain "Your things are saved again.". StopUnknown: words that say something was stopped (", so nothing
-// moved.") and are none of these: a stop this client has not been taught, counted so that it is seen and given
-// its own name (the mod's line for an arrival not yet claimed, PR 135, is one until that PR merges). Anything
-// else is Other.
+// SavedAgain "Your things are saved again.". StillCrossing "You are still crossing to this server, so nothing
+// moved. ..." (above the hotbar: a player a server has taken on and not yet claimed in CK was stopped in
+// something; cks-minecraft-mod PR 135, its cluster/UnsavedRecord as of its dev of 2026-12-07 13:04Z). StopUnknown:
+// words that say something was stopped (", so nothing moved.") and are none of these: a stop this client has not
+// been taught, counted so that it is seen and given its own name. Anything else is Other.
 ToldPlay readToldInPlay(const std::string& text);
 
 // The server says why it stopped something at most every two seconds: an action that settles refused counts as
@@ -282,6 +283,8 @@ struct FleetStats {
   uint64_t toldTakeRefused = 0;
   uint64_t toldUnsaved = 0;
   uint64_t toldSavedAgain = 0;
+  // Times a bot was told something was stopped because it was still crossing to that server (not yet claimed).
+  uint64_t toldStillCrossing = 0;
   // Times a bot was told something was stopped in words this client does not know.
   uint64_t toldStopUnknown = 0;
   uint64_t actRefusedTold = 0;

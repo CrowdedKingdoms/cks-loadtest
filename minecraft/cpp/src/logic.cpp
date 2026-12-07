@@ -251,6 +251,7 @@ ToldPlay readToldInPlay(const std::string& text) {
   if (begins("You carry too much.")) return ToldPlay::TooMuch;
   if (begins("Your things could not be saved just now")) return ToldPlay::Unsaved;
   if (begins("Your things are saved again")) return ToldPlay::SavedAgain;
+  if (begins("You are still crossing to this server")) return ToldPlay::StillCrossing;
   // A stop in words this client was not taught: counted, so that it is seen.
   if (text.find(", so nothing moved.") != std::string::npos && text.rfind("<", 0) != 0) return ToldPlay::StopUnknown;
   return ToldPlay::Other;
@@ -395,6 +396,7 @@ std::string formatStats(const FleetStats& s) {
   field("told_take_refused", s.toldTakeRefused);
   field("told_unsaved", s.toldUnsaved);
   field("told_saved_again", s.toldSavedAgain);
+  field("told_still_crossing", s.toldStillCrossing);
   field("told_stop_unknown", s.toldStopUnknown);
   field("act_refused_told", s.actRefusedTold);
   field("stuck_now", s.stuckNow);

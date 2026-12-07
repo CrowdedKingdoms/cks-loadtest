@@ -3403,6 +3403,9 @@ def unsaved_bots_line(bots):
             f"{show(bots.get('told_too_much', 0))}, because their things could not be saved just now {show(bots['told_unsaved'])}; told a pick-up was left lying "
             f"{show(bots.get('told_take_refused', 0))}; told their things are saved again {show(bots.get('told_saved_again', 0))}; actions the rule stopped "
             f"{show(bots.get('act_refused_told', 0))} of {show(refused)} refused (all 0 while the bots carry little and CK takes their saves)"
+            # A bot a server had taken on and not yet claimed in CK was stopped in something (the mod's PR 135): it
+            # crossed and acted in the same half second, as the bots do; the action is refused once and made again.
+            + (f"; told they were still crossing, so nothing moved {show(bots['told_still_crossing'])}" if "told_still_crossing" in bots else "")
             # A stop said in words the load client was not taught is counted, so that a new line of the mod's is seen.
             + ((f"; TOLD SOMETHING WAS STOPPED IN WORDS THE LOAD CLIENT DOES NOT KNOW {show(bots['told_stop_unknown'])} time(s): a new line of the mod's, teach the client "
                 "(`readToldInPlay`); its journal has the words" if bots["told_stop_unknown"] else "; told of a stop in words the load client does not know 0")

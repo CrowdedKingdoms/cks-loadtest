@@ -349,6 +349,11 @@ void Bot::toldInPlay(const std::string& said) {
       c.toldSavedAgain.fetch_add(1, std::memory_order_relaxed);
       say(spec_.name + " told its things are saved again");
       break;
+    case ToldPlay::StillCrossing:
+      c.toldStillCrossing.fetch_add(1, std::memory_order_relaxed);
+      toldStopTick_ = ticks_;
+      say(spec_.name + " told it is still crossing to this server, so nothing moved");
+      break;
     case ToldPlay::StopUnknown: {
       std::string words = said.substr(0, 80);
       for (char& ch : words) {

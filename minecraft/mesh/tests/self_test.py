@@ -1530,6 +1530,8 @@ def test_look():
     equal((mesh.unsaved_bots_line(told), len(mesh.look_lines(dict(first, bots=told), {}))), ("", len(lines) - 1), "a load client from before that has no such line")
     # A stop said in words the load client does not know (a new line of the mod's) is counted and said loudly.
     check(mesh.unsaved_bots_line(dict(unsaved, told_stop_unknown=0)).endswith("; told of a stop in words the load client does not know 0"), "no unknown stop: said as 0")
+    check("; told they were still crossing, so nothing moved 31; told of a stop in words the load client does not know 0" in mesh.unsaved_bots_line(dict(unsaved, told_still_crossing=31, told_stop_unknown=0)),
+          "a look says how many bots were stopped while still crossing (the mod's PR 135)")
     check("TOLD SOMETHING WAS STOPPED IN WORDS THE LOAD CLIENT DOES NOT KNOW 4 time(s): a new line of the mod's, teach the client" in mesh.unsaved_bots_line(dict(unsaved, told_stop_unknown=4)),
           "an unknown stop is not passed over: the look says to teach the client")
     gone = dict(later, api={"api-1": "ReadyForClients", "api-2": "Offline"})
