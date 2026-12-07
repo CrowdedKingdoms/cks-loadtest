@@ -2529,17 +2529,30 @@ def test_managed_players():
         api = Api({**made, **kept}, busy=2, held={"load-0007"})
         env = Path(tmp) / "mesh.env"
         env.write_text(f"CROWDY_API_ORIGIN={api.origin}\nCROWDY_ORG_TOKEN=not-a-real-token\n")
-        window = ["--secrets-env", str(env), "--org", "84056495811584", "--since", "2026-11-29T00:00:00Z", "--until", "2026-11-29T23:00:00Z"]
+        window = ["--secrets-env", str(env), "--org", "84056495811584", "--since", "2026-11-29T00:00:00Z", "--until", "2026-11-29T23:00:00Z", "--allow-loopback-origin"]
         try:
             with quiet() as (out, _):
                 equal(managed_players.main(["count", *window]), 0, "count")
             check("230 of the organization's 235 managed players" in out.getvalue(), "count keeps the window's players")
+            check(out.getvalue().startswith("on loopback (127.0.0.1), organization 84056495811584: 230 of"), f"and says first which tier and which organization: {out.getvalue()}")
             with quiet() as (out, _):
-                equal(managed_players.main(["delete", *window]), 2, "delete without --yes deletes nothing")
-            equal(len(api.players), 235, "nothing was deleted")
+                equal(managed_players.main(["delete", *window]), 2, "delete without --tier and --yes deletes nothing")
+            check("nothing was deleted. To delete these 230 player(s) of organization 84056495811584 on loopback, pass --tier loopback and --yes" in out.getvalue(), f"and says what it would take: {out.getvalue()}")
+            with quiet() as (out, _):
+                equal(managed_players.main(["delete", *window, "--yes"]), 2, "delete with --yes and no --tier deletes nothing")
+            check("pass --tier loopback\n" in out.getvalue(), f"the tier must be said: {out.getvalue()}")
+            with quiet() as (out, _):
+                equal(managed_players.main(["delete", *window, "--tier", "loopback"]), 2, "delete with --tier and no --yes deletes nothing")
+            check("pass --yes\n" in out.getvalue(), "and so must --yes")
+            with quiet() as (_, err):
+                equal(managed_players.main(["delete", *window, "--tier", "dev", "--yes"]), 3, "a --tier that is not the file's tier is refused")
+            check("--tier dev was asked, and" in err.getvalue() and "which is loopback. Nothing was read or deleted" in err.getvalue(), f"before anything is read: {err.getvalue()}")
+            equal((len(api.players), api.calls), (235, []), "nothing was deleted by any of them")
             waits = []
             ids = sorted(made)
-            state = managed_players.delete_bulk(api.origin, "not-a-real-token", "84056495811584", ids + ids[:1], batch=100, rate=0, sleep=waits.append, say=lambda text: None)
+            said = []
+            state = managed_players.delete_bulk(api.origin, "not-a-real-token", "84056495811584", ids + ids[:1], batch=100, rate=0, sleep=waits.append, say=said.append, loopback=True)
+            equal(said[0], "deleting 231 managed player(s) of organization 84056495811584 on loopback (127.0.0.1)", "a delete's first line: how many, whose, and on which tier")
             equal(waits, [1.25, 1.25], "PLATFORM_BUSY: the wait the API named, twice, and the same call again")
             equal(api.batches, [100, 100, 31], "100 ids a call")
             equal((state["DELETED"], state["NOT_FOUND"], state["LEGAL_HOLD"], state["failed"], state["calls"], state["waits"]), (229, 1, 1, 0, 3, 2),
@@ -2547,8 +2560,9 @@ def test_managed_players():
             equal(sorted(api.players), sorted(list(kept) + ["load-0007"]), "the window's players are gone but the held one; the others are untouched")
             equal(api.tokens, {"Bearer not-a-real-token"}, "the org token is the bearer")
             with quiet() as (out, _):
-                equal(managed_players.main(["delete", *window, "--yes", "--rate", "0"]), 0, "delete --yes through main")
+                equal(managed_players.main(["delete", *window, "--tier", "loopback", "--yes", "--rate", "0"]), 0, "delete --tier --yes through main")
             check("held 1" in out.getvalue() and "legal hold" in out.getvalue(), "a held player is said")
+            check("\ndeleting 1 managed player(s) of organization 84056495811584 on loopback (127.0.0.1)\n" in out.getvalue(), f"after the count, and before the first call, the tier, the organization and the number: {out.getvalue()}")
             check("not-a-real-token" not in out.getvalue(), "the token is not printed")
         finally:
             api.close()
@@ -2557,7 +2571,7 @@ def test_managed_players():
         env.write_text(f"CROWDY_API_ORIGIN={api.origin}\nCROWDY_ORG_TOKEN=not-a-real-token\n")
         try:
             with quiet() as (out, _):
-                equal(managed_players.main(["delete", *window, "--yes", "--single-rate", "5000"]), 0, "the fallback")
+                equal(managed_players.main(["delete", *window, "--tier", "loopback", "--yes", "--single-rate", "5000"]), 0, "the fallback")
             check("has no deleteManagedPlayers" in out.getvalue() and "deleted 230" in out.getvalue(), "falls back to one a call when the field is missing")
             equal((api.calls.count("bulk"), api.calls.count("single"), len(api.players)), (1, 230, 0), "one bulk try, then one call a player")
         finally:
@@ -2566,12 +2580,163 @@ def test_managed_players():
         api = Api(made)
         api.answer = lambda query, variables: {"errors": [{"message": "Forbidden", "extensions": {"code": "FORBIDDEN"}}]}
         try:
-            state = managed_players.delete_bulk(api.origin, "t", "1", ["a", "b"], say=lambda text: None)
+            state = managed_players.delete_bulk(api.origin, "t", "1", ["a", "b"], say=lambda text: None, loopback=True)
             equal((state["failed"], state["DELETED"]), (2, 0), "a refused call fails its ids")
         finally:
             api.close()
     equal(managed_players.wait_named({"retryAfterMs": 90000}), 30.0, "a wait is at most 30 s")
     equal(managed_players.wait_named({}), 1.5, "and 1.5 s when none is named")
+
+
+class Recorder:
+    """Stands in for managed_players' opener: no request leaves this process. It keeps each request's address and
+    whether it carried a bearer, and answers every one with `reply`."""
+
+    def __init__(self, reply):
+        self.reply, self.asked = reply, []
+
+    def open(self, request, timeout=None):
+        self.asked.append((request.full_url, request.get_header("Authorization") is not None))
+        return io.BytesIO(json.dumps(self.reply).encode())
+
+
+def test_managed_players_guard():
+    """managed_players.py counts and deletes on dev only: the secrets file's origin is placed by the payload's own
+    rule before any call, and every request is checked again where it is made. No test here sends anything to a
+    tier: dev's origin is tried against a stand-in opener, and what answers for a server is on this machine."""
+    values = {"CROWDY_APP_ID": "STANDIN-APP-41c7", "CROWDY_ORG_TOKEN": "STANDIN-TOKEN-9d2e", "CROWDY_ID_PEPPER": "STANDIN-PEPPER-63fa", "CROWDY_CLUSTER_SECRET": "STANDIN-SECRET-b80c"}
+    token = values["CROWDY_ORG_TOKEN"]
+    seen = []
+    kept_opener = managed_players.OPENER
+
+    def secrets(folder, origin, name="mesh.env", after=""):
+        path = Path(folder) / name
+        path.write_text((f"CROWDY_API_ORIGIN={origin}\n" if origin is not None else "") + "".join(f"{key}={value}\n" for key, value in values.items()) + after)
+        path.chmod(0o600)
+        return path
+
+    def run(*argv):
+        with quiet() as (out, err):
+            code = managed_players.main(list(argv))
+        seen.extend([str(code), out.getvalue(), err.getvalue()])
+        return code, out.getvalue(), err.getvalue()
+
+    def refused(function, *args, **more):
+        try:
+            seen.append(repr(function(*args, **more)))
+        except mesh.Refused as e:
+            seen.append(str(e))
+            return str(e)
+        return ""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        window = ["--org", "84056495811584", "--since", "2026-11-29T00:00:00Z", "--until", "2026-11-29T23:00:00Z"]
+        equal(managed_players.secrets(secrets(tmp, "https://ck.dev.crowdedkingdoms.com")), {"CROWDY_API_ORIGIN": "https://ck.dev.crowdedkingdoms.com", "CROWDY_ORG_TOKEN": token},
+              "of a secrets file the tool keeps the origin and the org token, and no other value")
+        check(managed_players.placed is not mesh.place_origin and managed_players.mesh is mesh, "the rule is the payload's own, shared")
+        recorder = Recorder({"data": {"managedPlayers": {"players": [{"externalId": "load-1", "createdAt": "2026-11-29T12:00:00.000Z"}], "nextCursor": None}}})
+        managed_players.OPENER = recorder
+        try:
+            # Another tier's file: refused before anything is asked, whatever is passed.
+            for origin, words in (("https://ck.test.crowdedkingdoms.com", "the Application API of test"), ("https://ck.prod.crowdedkingdoms.com", "the Application API of prod"),
+                                  ("https://ck.crowdedkingdoms.com", "the Application API of prod"), ("https://api.example.net", "cannot place on a tier"), (None, "has no CROWDY_API_ORIGIN"),
+                                  ("https://someone:STANDIN-PASSWORD-77@ck.dev.crowdedkingdoms.com", "is not an address of the form https://host"), ("http://127.0.0.1:9", "this machine's own address")):
+                for command, more in (("count", []), ("delete", ["--tier", "dev", "--yes"]), ("delete", ["--tier", "prod", "--yes", "--allow-loopback-origin"] if origin != "http://127.0.0.1:9" else ["--yes"])):
+                    code, out, err = run(command, "--secrets-env", str(secrets(tmp, origin)), *window, *more)
+                    check(code == 3 and err.startswith("managed_players: REFUSED: ") and words in err and out == "", f"{command} {more} with {origin} is refused: {code} {err}")
+            code, out, err = run("count", "--secrets-env", str(secrets(tmp, "https://ck.dev.crowdedkingdoms.com", after="STANDIN-MALFORMED-55 no equals sign\n")), *window)
+            check(code == 3 and "line 6 is not KEY=value" in err and "STANDIN" not in err, f"a malformed line refuses it, by its number: {err}")
+            equal(recorder.asked, [], "and none of them asked anything of anybody")
+            # dev's file: taken. The stand-in opener answers; the request would have gone to dev's API, with the bearer.
+            code, out, err = run("count", "--secrets-env", str(secrets(tmp, "https://ck.dev.crowdedkingdoms.com")), *window)
+            check(code == 0 and out.startswith("on dev (ck.dev.crowdedkingdoms.com), organization 84056495811584: 1 of the organization's 1 managed players"), f"dev's file counts, and says the tier first: {code} {out} {err}")
+            equal(recorder.asked, [("https://ck.dev.crowdedkingdoms.com/graphql", True)], "one request, to dev's API")
+            code, out, err = run("delete", "--secrets-env", str(secrets(tmp, "https://ck.dev.crowdedkingdoms.com")), *window, "--yes")
+            check(code == 2 and "To delete these 1 player(s) of organization 84056495811584 on dev, pass --tier dev" in out, f"a delete on dev needs the tier said: {out}")
+            code, out, err = run("delete", "--secrets-env", str(secrets(tmp, "https://ck.dev.crowdedkingdoms.com")), *window, "--tier", "test", "--yes")
+            check(code == 3 and "--tier test was asked" in err and "which is dev. Nothing was read or deleted" in err, f"and the right one: {err}")
+            # The functions a runner calls by themselves are held to the same rule, where the request is made.
+            before = list(recorder.asked)
+            for origin in ("https://ck.test.crowdedkingdoms.com", "https://ck.prod.crowdedkingdoms.com", "https://ck.crowdedkingdoms.com", "https://api.example.net", "http://127.0.0.1:9", "", None):
+                for function, args in ((managed_players.post, (origin, token, managed_players.LIST, {})), (managed_players.made_in, (origin, token, "1", None, None)),
+                                       (managed_players.delete_bulk, (origin, token, "1", ["a"])), (managed_players.delete_single, (origin, token, "1", ["a"]))):
+                    words = refused(function, *args)
+                    check(words != "" and token not in words, f"{function.__name__} with {origin!r} is refused before a request is made: {words}")
+                for function, args in ((managed_players.delete_bulk, (origin, token, "1", ["a"])), (managed_players.post, (origin, token, managed_players.LIST, {}))):
+                    if origin and "127.0.0.1" not in origin:
+                        check(refused(function, *args, loopback=True) != "", f"and with loopback allowed, {function.__name__} with {origin!r} still is")
+            equal(recorder.asked, before, "none of them made a request")
+            said = []
+            state = managed_players.delete_bulk("https://ck.dev.crowdedkingdoms.com", token, "84056495811584", ["load-1"], rate=0, say=said.append)
+            seen.extend(said + [repr(state)])
+            check(said[0] == "deleting 1 managed player(s) of organization 84056495811584 on dev (ck.dev.crowdedkingdoms.com)" and recorder.asked[-1] == ("https://ck.dev.crowdedkingdoms.com/graphql", True),
+                  f"a runner's own call with dev's origin goes on as it did (the recorded procedure of 2026-12-06), and says its first line: {said}")
+        finally:
+            managed_players.OPENER = kept_opener
+
+        # A redirect is not followed: the bearer goes to the origin that was placed and nowhere else.
+        elsewhere = Api({})
+        outer = {"code": 302}
+
+        class Redirects(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                self.send_response(outer["code"])
+                self.send_header("location", elsewhere.origin + "/graphql")
+                self.send_header("content-length", "0")
+                self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redirects)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            for code in (301, 302, 303, 307, 308):
+                outer["code"] = code
+                reply = managed_players.post(f"http://127.0.0.1:{server.server_address[1]}", token, managed_players.LIST, {"o": "1", "a": None}, loopback=True)
+                seen.append(repr(reply))
+                equal(reply, {"errors": [{"message": f"HTTP {code}"}]}, f"a {code} from the API is an error, not a place to go")
+            equal((elsewhere.tokens, elsewhere.calls), (set(), []), "and the address it named was sent nothing: no request, no bearer")
+        finally:
+            server.shutdown()
+            elsewhere.close()
+        # A token a request cannot carry: the error names its kind and not the header.
+        api = Api({})
+        try:
+            reply = managed_players.post(api.origin, "STANDIN-TOKEN-\u4e2d\u6587-9d2e", managed_players.LIST, {"o": "1", "a": None}, loopback=True)
+            seen.append(repr(reply))
+            check(reply == {"errors": [{"message": "the request could not be made (UnicodeEncodeError)"}]} and api.tokens == set(), f"a token that is not a header's text: {reply}")
+            # The whole of it once on this machine's stand-in API, with the stand-in file: what is printed holds no value of it.
+            api.players = {f"load-{i}": "2026-11-29T12:00:00.000Z" for i in range(3)}
+            local = [*window, "--allow-loopback-origin"]
+            for more in ([], ["--yes"], ["--tier", "loopback", "--yes", "--rate", "0"]):
+                run("delete", "--secrets-env", str(secrets(tmp, api.origin)), *local, *more)
+            equal((api.players, api.tokens), ({}, {"Bearer " + token}), "the three were deleted, and the token went as the bearer to the API it was for")
+            api.answer = lambda query, variables: {"errors": [{"message": "Forbidden", "extensions": {"code": "FORBIDDEN"}}]}
+            try:
+                run("count", "--secrets-env", str(secrets(tmp, api.origin)), *local)
+            except RuntimeError as e:
+                seen.append(str(e))
+            (Path(tmp) / "no-token.env").write_text(f"CROWDY_API_ORIGIN={api.origin}\nCROWDY_ID_PEPPER=STANDIN-PEPPER-63fa\n")
+            code, out, err = run("count", "--secrets-env", str(Path(tmp) / "no-token.env"), *local)
+            check(code == 3 and err.strip().endswith("has no CROWDY_ORG_TOKEN"), f"a file with no token: {err}")
+        finally:
+            api.close()
+        # What the tool leaves behind: nothing. It writes no file.
+        equal(sorted(path.name for path in Path(tmp).iterdir()), ["mesh.env", "no-token.env"], "it wrote no file of its own")
+    everything = "\n".join(seen)
+    for key, value in values.items():
+        check(value not in everything, f"{key}'s value was printed, raised or returned")
+    check("STANDIN" not in everything and len(seen) > 100, f"nothing of the stand-in file but its origin's host is in any of {len(seen)} outputs")
+
+    # The harness's own writer of players' records (seam-pose.mjs) refuses production before it reads its token.
+    pose = (HERE.parent.parent / "seam-pose.mjs").read_text()
+    hosts = re.search(r"const PRODUCTION_HOSTS = \[([^\]]*)\]", pose)
+    equal(sorted(re.findall(r'"([^"]+)"', hosts.group(1))) if hosts else None, sorted(host for host, tier in mesh.TIER_HOSTS.items() if tier == "prod"),
+          "seam-pose.mjs's production hosts are the table's")
+    body = pose[pose.index("export async function writeSeamPose"):]
+    check(0 < body.index("refuseProduction(origin);") < body.index('mustEnv("CROWDY_ORG_TOKEN")') < body.index("await gql("), "and it refuses before the token is read or a call is made")
 
 
 # ----- ladder.py -----
@@ -2864,6 +3029,7 @@ SECTIONS = {
 # (Added here and not in the line above it: that line is beside one another open change edits.)
 SECTIONS["holdlog"].append(test_unsaved_record)
 SECTIONS["mesh"].append(test_tier_guard)
+SECTIONS["managed_players"].append(test_managed_players_guard)
 
 
 def main(argv=None):
