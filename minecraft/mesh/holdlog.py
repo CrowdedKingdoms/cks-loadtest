@@ -18,8 +18,12 @@ clock, one day). It prints markdown:
   (`blocks.editCompleteThrough`), a server's own reads (`blocks.editServerReads`), the rows a read leaves alone
   after an edit (`feat11`, each server's fullest count against the most it may hold), edits sent again;
 - players a closed connection kept (the mod's PR 56), tokens that ran out, lookups that failed;
-- fleet sessions and sign-ins, the hubs' calls, the order of the world's writes (`feat10`), the seam, the servers by
-  place;
+- fleet sessions and sign-ins, the hubs' calls, the order of the world's writes (`feat10`);
+- players whose record was not saved (`feat12`, the mod's PR 122): what the gate stopped and what it cost, and the
+  players the servers' own lines name;
+- the seam, the servers by place;
+- the feature meter's groups the servers wrote, and any group this version of the tooling has no line for, as a
+  plain list of its keys and sums;
 - the rings' rounds, when the mod's `tools/seam-rounds.py` is named, and the fleet agent's own report, when its
   script is.
 
@@ -265,6 +269,42 @@ def turned_away(text, start="00:00:00", end="99:99:99"):
     return out
 
 
+# A player whose record CK does not have as it is now (cks-minecraft-mod PR 122), by the server's own lines: the
+# record found too big (said once as the state begins), a give that waited too long for a save, no save for want of
+# a session; and what came back to them out of containers and was taken back out of the world as it began.
+UNSAVED_TOO_BIG = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*Crowded Kingdoms cluster: (\S+?)'s record is (\d+) KB, over (\d+) KB: nothing leaves them")
+UNSAVED_GIVE = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*Crowded Kingdoms cluster: a give of (\S+?)'s has waited too long for a save CK takes")
+UNSAVED_SESSION = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*Crowded Kingdoms cluster: no save of (\S+?)'s record could be made for \d+ s")
+UNSAVED_BACK = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*save order: (\S+?)'s record is not saved, and CK's copy still has what they put away since it was: (\d+) items came back")
+UNSAVED_TAKEN = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*save order: (\S+?)'s record was not saved after they gave things to the world, and CK's copy still has them: "
+                           r"(\d+) entities and (\d+) items taken back")
+
+
+def unsaved_players(text, start="00:00:00", end="99:99:99"):
+    """What a server's log says of players whose record was not saved: {"tooBig": {name: times}, "tooBigKb": the
+    largest record named, "limitKb": the limit named, "giveWaited": {name: times}, "noSession": {name: times},
+    "cameBack": {name: items that came back out of containers}, "takenBack": {name: things taken back out of the
+    world}}."""
+    out = {"tooBig": collections.Counter(), "tooBigKb": 0, "limitKb": 0, "giveWaited": collections.Counter(), "noSession": collections.Counter(),
+           "cameBack": collections.Counter(), "takenBack": collections.Counter()}
+    for line in text.splitlines():
+        if "nothing leaves them" in line or "nothing more leaves them" in line:
+            for regex, name in ((UNSAVED_TOO_BIG, "tooBig"), (UNSAVED_GIVE, "giveWaited"), (UNSAVED_SESSION, "noSession")):
+                found = regex.match(line)
+                if found and start <= found.group(1) <= end:
+                    out[name][found.group(2)] += 1
+                    if name == "tooBig":
+                        out["tooBigKb"], out["limitKb"] = max(out["tooBigKb"], int(found.group(3))), int(found.group(4))
+        elif "save order: " in line and "CK's copy still has" in line:
+            found = UNSAVED_BACK.match(line)
+            if found and start <= found.group(1) <= end:
+                out["cameBack"][found.group(2)] += int(found.group(3))
+            found = UNSAVED_TAKEN.match(line)
+            if found and start <= found.group(1) <= end:
+                out["takenBack"][found.group(2)] += int(found.group(3)) + int(found.group(4))
+    return out
+
+
 def pct(values, q):
     values = sorted(values)
     return values[min(len(values) - 1, int(q * len(values)))] if values else 0
@@ -321,6 +361,7 @@ def read_window(grid, folder, start, end):
                "switches": mesh.switch_said(mesh.since_start(text)),
                "switchesInWindow": mesh.switch_said("\n".join(line for line in text.splitlines() if "as itself" in line and start <= line[1:9] <= end)),
                "turnedAway": turned_away(text, start, end),
+               "unsaved": unsaved_players(text, start, end),
                "tokenExpired": sum(1 for line in text.splitlines() if "app token expired" in line and start <= line[1:9] <= end),
                "lookupsFailed": sum(1 for line in text.splitlines() if "Could not resolve hostname" in line and start <= line[1:9] <= end)}
         for tick in ticks:
@@ -350,12 +391,118 @@ def read_window(grid, folder, start, end):
             for key, value in last.items():
                 row["since"][f"{name}.{key}"] = value if key in mesh.NOW.get(name, ()) or mesh.READING.search(key) else value - first.get(key, 0)
         row["busy"] = row["tick"] + (row["sum"].get("packetUs", 0) + row["sum"].get("taskUs", 0)) / (len(meters) * mesh.METER_TICKS) / 1000
+        # The feature meter's groups this server wrote in the window, by name; and those this version of the tooling
+        # has no line for, each key by its kind (a count added up, what is there now, a longest).
+        folded = mesh.fold(meters)["groups"]
+        row["groups"] = sorted(folded)
+        row["unknown"] = {name: values for name, values in folded.items() if name not in mesh.KNOWN_GROUPS}
         step, free = row["sum"].get("seamStepTicks", 0), row["sum"].get("seamFreeTicks", 0)
         row["stepPct"] = None if not step + free else 100.0 * step / (step + free)
         rows[sid] = row
     for server in grid["servers"]:
         rows.setdefault(server["id"], None)
     return rows, sorted(under), sorted(over), stopped
+
+
+def unsaved_report(everyone, record):
+    """A player whose record is not saved gives nothing and takes nothing (cks-minecraft-mod PR 122): the gate's own
+    group of the meter (`feat12`), and the players the servers' lines name. `everyone`: {id: row} of the servers
+    that wrote a meter line in the window; `record`: the run's run.json."""
+    out = ["\n### Players whose record was not saved (`feat12`, the mod's PR 122)\n"]
+
+    def total(key):
+        return sum(r["sum"].get(key) or 0 for r in everyone.values())
+
+    def asked(times, micros):
+        return f"{total(times):,}" + (f" at {total(micros) / total(times):.0f} millionths of a second each" if total(times) else "")
+
+    out.append("- What to look for: on a mesh whose players carry little and whose records CK takes, nothing is stopped, nothing comes back, no swap is "
+               "refused and no record is encoded to be measured: those four read 0, and no player is named below. Above 0 they say players were stopped; "
+               "the lines under them say who, and why. The rest is what asking costs every player's packets, to read against the tick.")
+    asked_off = (record.get("config") or {}).get("cluster.refuseTooBigTakes", (record.get("cluster") or {}).get("refuseTooBigTakes")) is False
+    writing = sorted(sid for sid, r in everyone.items() if "unsavedGates" in r["sum"])
+    if writing:
+        most_stops, stops_at = max(((r["sum"].get("unsavedStops") or 0, sid) for sid, r in everyone.items()), default=(0, "-"))
+        out.append(f"- the gate (`feat12`, on {len(writing)} of {len(everyone)} servers"
+                   + (f"; not on {', '.join(sorted(set(everyone) - set(writing))[:12])}: a jar from before 2026-12-07" if len(writing) < len(everyone) else "")
+                   + f"): **things stopped (`unsavedStops`) {total('unsavedStops'):,}**" + (f", most on {stops_at} ({most_stops:,})" if most_stops else "")
+                   + f"; **items that came back to a player out of containers (`unsavedCameBack`) {total('unsavedCameBack'):,}; swaps not made because what "
+                   f"would have come back would have made the record too big (`unsavedSwaps`) {total('unsavedSwaps'):,}; records encoded on the server's "
+                   f"thread to learn whether they still fit (`unsavedMeasures`) {asked('unsavedMeasures', 'unsavedMeasureUs')}** (only for a player who "
+                   "carries more than 65 KB in stacks that hold more than their kind)")
+        gate = sorted(((r["sum"].get("unsavedGateUs") or 0) / (r["lines"] * mesh.METER_TICKS) / 1000, sid) for sid, r in everyone.items() if sid in writing)
+        out.append(f"- what asking cost: packets that can take or give asked whether their player is unsaved (`unsavedGates`) {asked('unsavedGates', 'unsavedGateUs')}, "
+                   f"{gate[-1][0]:.3f} ms a tick of the server's thread where it was most ({gate[-1][1]}) and {pct([ms for ms, _ in gate], 0.5):.3f} at the median; "
+                   f"pick-ups asked about before the game makes them (`unsavedTakeAsks`) {asked('unsavedTakeAsks', 'unsavedTakeAskUs')}; stacks encoded to learn "
+                   f"their weight (`unsavedWeighings`) {total('unsavedWeighings'):,}")
+        out.append("- not in the meter: a pick-up left lying because the record would be too big with it has no key (`unsavedTakeAsks` counts the asking, "
+                   "whatever the answer; a take out of a chest that is not made is a swap not made); and each player's asking has a share of the server's "
+                   "thread of its own, five thousandths of a second a second, with no key for a player who used it up: their packet is then among the "
+                   "things stopped; and a plain stack a player threw that is put back because its save was not taken is told to the player and not counted "
+                   "here. The load client counts what its own bots were told (`told_too_much`, `told_unsaved`, `told_take_refused` in its `stats`)")
+    else:
+        out.append("- No `feat12` group in the window: a jar from before 2026-12-07 (the mod's PR 122), or the meter off.")
+    big, gave, session, back, taken = (collections.Counter() for _ in range(5))
+    largest = limit = 0
+    for r in everyone.values():
+        said = r["unsaved"]
+        big.update(said["tooBig"])
+        gave.update(said["giveWaited"])
+        session.update(said["noSession"])
+        back.update(said["cameBack"])
+        taken.update(said["takenBack"])
+        largest, limit = max(largest, said["tooBigKb"]), max(limit, said["limitKb"])
+
+    def named(counts):
+        return f"{len(counts):,} player(s)" + (f" ({', '.join(sorted(counts)[:8])}{', ...' if len(counts) > 8 else ''})" if counts else "")
+
+    out.append(f"- **players the servers' own lines name as unsaved in the window: record too big {named(big)}**"
+               + (f", the largest {largest:,} KB of {limit:,} KB" if big else "")
+               + f"; **a give that waited too long for a save CK takes {named(gave)}; no save for want of a session {named(session)}**; items that came back "
+               f"to them out of containers {sum(back.values()):,} of {len(back):,} player(s); things taken back out of the world as a player left unsaved "
+               f"{sum(taken.values()):,} of {len(taken):,} player(s)")
+    out.append("- the payload: " + ("`cluster.refuseTooBigTakes` asked OFF (a comparison run): a take that would make a record too big is made, and its player "
+                                    "is then unsaved until they have thrown enough down" if asked_off else
+                                    "`cluster.refuseTooBigTakes` as the jar has it (on by default since the mod's PR 122): a take that would make a record too "
+                                    "big is refused, and its player stays saved") + ". `mesh.py switches` says what each server runs.")
+    return out
+
+
+def groups_report(everyone):
+    """The feature meter's groups the servers wrote in the window, and any this version of the tooling has no line
+    for, as a plain list of its keys and sums."""
+    out = ["\n### The feature meter's groups\n"]
+    wrote = collections.defaultdict(list)
+    for sid, r in everyone.items():
+        for name in r["groups"]:
+            wrote[name].append(sid)
+    order = sorted(wrote, key=lambda name: (int(name[4:] or 1), name))
+    short = [name for name in order if len(wrote[name]) < len(everyone)]
+    out.append(f"- groups in the window's meter lines: {', '.join(f'`{name}`' for name in order) or 'none'}"
+               + ("; not on every server: " + "; ".join(f"`{name}` on {len(wrote[name])} of {len(everyone)} (not on "
+                                                        f"{', '.join(sorted(set(everyone) - set(wrote[name]))[:8])})" for name in short) if short else
+                  f", each on all {len(everyone)} servers" if order else ""))
+    missing = sorted(mesh.KNOWN_GROUPS - set(wrote), key=lambda name: int(name[4:] or 1))
+    if missing:
+        out.append(f"- groups this version of the tooling knows that no server wrote: {', '.join(f'`{name}`' for name in missing)} (an older jar, or the meter off)")
+    unknown = [name for name in order if name not in mesh.KNOWN_GROUPS]
+    if not unknown:
+        out.append("- unknown to this version of the tooling: none (it has a line for `feat` to `feat12`)")
+    for name in unknown:
+        keys = []
+        for sid in wrote[name]:
+            for key in everyone[sid]["unknown"][name]:
+                if key not in keys:
+                    keys.append(key)
+        parts = []
+        for key in keys:
+            values = [everyone[sid]["unknown"][name][key] for sid in wrote[name] if key in everyone[sid]["unknown"][name]]
+            how = mesh.kind(name, key)
+            parts.append(f"{key} {mesh.show(max(values) if how == 'most' else sum(values), True)}")
+        out.append(f"- **`{name}`: unknown to this version of the tooling** (it has no line for it; read the mod's docs/mesh-feature-meter.md), on {len(wrote[name])} of "
+                   f"{len(everyone)} servers. Its keys as the meter wrote them, a count added up over the window and the servers, a key ending `Now` as it "
+                   f"was at the window's end added up over the servers, one ending `MaxUs` or `MaxMs` the most: {', '.join(parts) or 'no key'}")
+    return out
 
 
 def rounds_report(script, folder, grid, start, end, every=56):
@@ -385,8 +532,8 @@ def rounds_report(script, folder, grid, start, end, every=56):
     return out, lines
 
 
-def report(grid, rows, under, over, stopped, start, end, rounds=None):
-    """The window as markdown lines."""
+def report(grid, rows, under, over, stopped, start, end, rounds=None, record=None):
+    """The window as markdown lines. `record` is the run's run.json, for what the payload asked of a switch."""
     out = []
     game = {sid: r for sid, r in rows.items() if r and r["place"] != "default"}
     silent = [sid for sid, r in rows.items() if r is None]
@@ -652,6 +799,8 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
                    f"(`orderWentOn`, should read 0): {total('orderWentOn', 'sum', everyone):,}**; longest hold {most('orderHeldMaxUs')[0] / 1000:,.0f} ms"
                    f"{' (' + most('orderHeldMaxUs')[1] + ')' if most('orderHeldMaxUs')[0] else ''}; records that waited for a write {total('orderWaits', 'sum', everyone):,}, the longest {most('orderWaitMaxUs')[0] / 1000:,.0f} ms")
 
+    out.extend(unsaved_report(everyone, record or {}))
+
     out.append("\n### Seam\n")
     steps = sorted((r["stepPct"], sid) for sid, r in game.items() if r["stepPct"] is not None)
     out.append((f"- servers with timed ticks over a line: {len(steps)}; ticks in step: median {pct([s for s, _ in steps], 0.5):.1f}%, under half on {sum(1 for s, _ in steps if s < 50)}; least "
@@ -697,6 +846,8 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None):
         if still:
             out.append(f"- watched and no round in the window: {', '.join(still[:20])}{', ...' if len(still) > 20 else ''}")
 
+    out.extend(groups_report(everyone))
+
     out.append("\n### By place\n\n| place | servers | players a server | tick ms | busy ms | busy ms a player | lowest line | p95 median of medians, worst | ticks in step % (median, least) |\n"
                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for place in ("centre", "edge", "corner", "end", "alone"):
@@ -726,7 +877,7 @@ def main(argv=None):
     rounds = lines = None
     if args.seam_rounds:
         rounds, lines = rounds_report(args.seam_rounds, args.logs, grid, args.start, args.end)
-    print("\n".join(report(grid, rows, under, over, stopped, args.start, args.end, rounds)))
+    print("\n".join(report(grid, rows, under, over, stopped, args.start, args.end, rounds, mesh.run_record(args.run))))
     if lines:
         print("\n### The rings' rounds, a watched block a line (tools/seam-rounds.py)\n\n```\n" + "\n".join(lines) + "\n```")
     if args.fleet_watch:

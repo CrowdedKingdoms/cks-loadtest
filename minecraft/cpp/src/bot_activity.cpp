@@ -361,6 +361,9 @@ void Bot::finishAct(bool ok) {
   bool sent = !(act_.kind == ActKind::Scoop && act_.seq == 0);
   if (sent) {
     if (!act_.escape) (ok ? c.ok[role] : c.refused[role]).fetch_add(1, std::memory_order_relaxed);
+    // Refused, and the server said why while it was under way (or just before: it says so every two seconds at
+    // the most): stopped by the rule for a record that is not saved, and counted as that beside `refused`.
+    if (!ok && !act_.escape && toldStopTick_ >= act_.startTick - kToldStopTicks) counters().actRefusedTold.fetch_add(1, std::memory_order_relaxed);
     static const char* const kWhat[] = {"none", "dig", "place", "pour", "scoop", "toggle", "dust", "undust", "hit", "drop"};
     std::string line = spec_.name + " act " + (act_.escape ? "escape" : roleName(act_.role)) + " " + kWhat[static_cast<size_t>(act_.kind)];
     if (act_.kind == ActKind::Hit) {
@@ -1041,7 +1044,8 @@ void Bot::updateGoal() {
   if (pick < 0) return;
   const Ent& e = ents_[pick];
   if (items && best < 0.5) {
-    // Standing on it and it is still there: the inventory has no room for it. Leave it.
+    // Standing on it and it is still there: the inventory has no room for it, or the server leaves it lying
+    // because the bot's record is not saved or would be too big with it (it then says so: toldInPlay). Leave it.
     ents_.erase(pick);
     goalOn_ = false;
     return;

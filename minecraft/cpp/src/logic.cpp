@@ -240,6 +240,16 @@ ToldAway readToldAway(const std::string& text) {
   return out;
 }
 
+ToldPlay readToldInPlay(const std::string& text) {
+  auto begins = [&text](const char* words) { return text.rfind(words, 0) == 0; };
+  if (begins("You carry too much to pick that up")) return ToldPlay::TakeRefused;
+  if (begins("You carry too much to save")) return ToldPlay::TooBig;
+  if (begins("You carry too much.")) return ToldPlay::TooMuch;
+  if (begins("Your things could not be saved just now")) return ToldPlay::Unsaved;
+  if (begins("Your things are saved again")) return ToldPlay::SavedAgain;
+  return ToldPlay::Other;
+}
+
 int lineWaitTicks(int toldSeconds, double unit) {
   double u = std::clamp(unit, 0.0, 1.0);
   return std::max(1, toldSeconds) * 20 + static_cast<int>(u * kLineLateTicks);
@@ -373,6 +383,12 @@ std::string formatStats(const FleetStats& s) {
   field("full_told", s.fullTold);
   field("full_stopped", s.fullStopped);
   field("full_waiting", s.fullWaiting);
+  field("told_too_big", s.toldTooBig);
+  field("told_too_much", s.toldTooMuch);
+  field("told_take_refused", s.toldTakeRefused);
+  field("told_unsaved", s.toldUnsaved);
+  field("told_saved_again", s.toldSavedAgain);
+  field("act_refused_told", s.actRefusedTold);
   field("stuck_now", s.stuckNow);
   field("stuck_total", s.stuckTotal);
   for (size_t kind = 1; kind < 10; kind++) field((std::string("haz_avoided_") + kHazardNames[kind]).c_str(), s.hazAvoided[kind]);

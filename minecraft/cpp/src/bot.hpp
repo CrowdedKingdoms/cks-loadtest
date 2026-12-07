@@ -116,6 +116,14 @@ struct Counters {
   std::atomic<uint64_t> fullTold{0};
   std::atomic<uint64_t> fullStopped{0};
   std::atomic<int64_t> fullWaiting{0};
+  // What a server told bots in play about a record that is not saved (ToldPlay), by kind, and the actions that
+  // settled refused after the bot was told that something was stopped.
+  std::atomic<uint64_t> toldTooBig{0};
+  std::atomic<uint64_t> toldTooMuch{0};
+  std::atomic<uint64_t> toldTakeRefused{0};
+  std::atomic<uint64_t> toldUnsaved{0};
+  std::atomic<uint64_t> toldSavedAgain{0};
+  std::atomic<uint64_t> actRefusedTold{0};
   // Bots held in one place now, and how many times a bot came to be.
   std::atomic<int64_t> stuckNow{0};
   std::atomic<uint64_t> stuckTotal{0};
@@ -220,6 +228,9 @@ class Bot {
   int lineSinceTick_ = -1;
   int lineTold_ = 0;
   bool fullWaiting_ = false;
+  // The tick the server last said it stopped something because the record is not saved (ToldPlay::TooMuch,
+  // Unsaved). Far in the past: never.
+  int toldStopTick_ = -1000000;
   int rejoins_ = 0;
   bool sentAbilities_ = false;
   int ticks_ = 0;
@@ -452,6 +463,9 @@ class Bot {
   void toldFull();
   // The bot is no longer away for the line or for a full world: its connect is due, or it has ended.
   void endAway();
+  // Words the server sent in play, in chat or above the hotbar (`said`: the text component's words). What it says
+  // of a record that is not saved is counted and written to the bot's line; the bot does nothing else for it.
+  void toldInPlay(const std::string& said);
   void parseWaypoints();
   void parseWanderBox();
 
