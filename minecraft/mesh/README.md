@@ -540,8 +540,8 @@ origin is dev's:
 A mesh as this builds it (offline-mode servers, bots that are load accounts) cannot run on production by the
 mod's own rules, and on test it would need `environment` `test` and `testOfflineMode`, which `--config-json`
 refuses on purpose. A mesh on test would be a change to this guard, made on purpose, with the tier named.
-`managed_players.py` reads the same file's origin and token by itself and has no such guard yet: it counts or
-deletes players wherever its secrets file points.
+`managed_players.py` is held to the same rule since 2026-12-07 ("Players a run made"): it counts and deletes on
+dev only, by `place_origin`, before any call and again at every request.
 
 **Bots the sign-in line holds, and a full world.** A CrowdyCraft server signs a player in to CK while they log
 in. Since Application API v2.99.0 a sign-in CK cannot take yet stands in a line, and the server turns the joining
@@ -925,8 +925,28 @@ time before the first joins, then:
 
 ```
 python3 minecraft/mesh/managed_players.py count  --secrets-env <file> --org <organization id> --since <ISO time> [--until <ISO time>]
-python3 minecraft/mesh/managed_players.py delete --secrets-env <file> --org <organization id> --since <ISO time> --until <ISO time> --yes
+python3 minecraft/mesh/managed_players.py delete --secrets-env <file> --org <organization id> --since <ISO time> --until <ISO time> --tier dev --yes
 ```
+
+**It counts and deletes on dev only.** A deletion on the wrong tier destroys accounts, so the tool places the
+secrets file's API origin on a tier before it asks anything, by the rule a payload is held to (`mesh.py`'s
+`read_secrets` and `place_origin`; "Another tier" above): dev's origin is taken; test's and production's are
+refused whatever is passed, and so are a host that cannot be placed, a file with no origin and a file with a line
+that is not `KEY=value`. `--allow-loopback-origin` takes a CK on this machine, which is on no tier. The rule is
+asked again where each request is made, so a runner that calls `delete_bulk` with an origin of its own is held to
+it too, and a redirect is not followed: the org token goes to the origin that was placed and nowhere else.
+
+- **What a count says first:** `on dev (ck.dev.crowdedkingdoms.com), organization <id>: N of the organization's
+  M managed players were made from ... to ...`.
+- **What a delete needs:** `--tier`, which must be the tier that line named, and `--yes`. With either missing it
+  deletes nothing and says which to pass. A `--tier` that is not the file's tier is refused before anything is
+  read. Before its first call it says `deleting N managed player(s) of organization <id> on dev (<host>)`.
+- **The token.** The tool reads the origin and the org token from the file and keeps no other value. The token is
+  the bearer of its requests. It is not printed, logged, put in an error or written to a file, and the tool
+  writes no file.
+- **A runner of your own** that imports the tool, as the deletion of 2026-12-06 did (`secrets(path)`, then
+  `delete_bulk(origin, token, org, ids, ...)`), runs as it did on dev's origin. On any other origin `delete_bulk`
+  raises before a call is made. Its first line to `say` is the one above: do not swallow it.
 
 It lists the organization's players with the org token (`players:manage`), keeps those made in the range and
 deletes them through `deleteManagedPlayers(input: { orgId, externalIds })`, 100 a call (`--batch`), one call after
