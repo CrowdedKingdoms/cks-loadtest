@@ -8,7 +8,7 @@ server loads), payload/ (the files every server gets) and, for a local mesh, one
   layout   the plan as a table: every server's cell, machine and ports, the server across each of its lines and at each corner
   payload  collect the files every server needs (mod, launcher, whitelist, ages, config)
   up       start the servers (this machine for a local plan, the plan's hosts otherwise)
-  switches what every server's log says, since its start, of the stored-edit switches the payload asked for; exit 1 where one does nothing
+  switches what every server says, since its start, of the switches the payload asked for (its log, and the config it wrote back); exit 1 where one does nothing
   down     stop them
   watch    one table from every server's last meter line, and the sums; --out keeps every sample in a file
   say      run a console command on some or all servers
@@ -32,6 +32,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -440,6 +441,129 @@ def jar_support(jar):
     return out
 
 
+def class_fields(data):
+    """{name: descriptor} of a compiled class's own fields that are not static, read from its bytes (the constant
+    pool, then the fields' table). Raises ValueError on bytes that are not a class."""
+    if data[:4] != b"\xca\xfe\xba\xbe":
+        raise ValueError("not a class file")
+    at, text = 10, {}
+    count = struct.unpack_from(">H", data, 8)[0]
+    index = 1
+    while index < count:
+        tag = data[at]
+        if tag == 1:
+            length = struct.unpack_from(">H", data, at + 1)[0]
+            text[index] = data[at + 3:at + 3 + length].decode("utf-8", errors="replace")
+            at += 3 + length
+        elif tag in (5, 6):
+            at += 9
+            index += 1
+        elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
+            at += 5
+        elif tag in (7, 8, 16, 19, 20):
+            at += 3
+        elif tag == 15:
+            at += 4
+        else:
+            raise ValueError(f"constant of kind {tag}")
+        index += 1
+    at += 6
+    at += 2 + 2 * struct.unpack_from(">H", data, at)[0]
+    fields = {}
+    count = struct.unpack_from(">H", data, at)[0]
+    at += 2
+    for _ in range(count):
+        access, name, descriptor, attributes = struct.unpack_from(">HHHH", data, at)
+        at += 8
+        for _ in range(attributes):
+            at += 6 + struct.unpack_from(">I", data, at + 2)[0]
+        if not access & 0x0008:
+            fields[text[name]] = text[descriptor]
+    return fields
+
+
+def config_fields(jar):
+    """The keys a server jar's config has, read from its ServerConfig classes: {"": {key: descriptor}, "cluster":
+    {...}, "signIn": {...}, ...}, a section being a field of ServerConfig whose type is one of its own classes. None
+    when the jar or its config's class cannot be read as such (a stand-in jar): nothing can then be checked."""
+    try:
+        classes = {name.rsplit("/", 1)[-1][:-len(".class")]: data for name, data in jar_classes(jar) if name.rsplit("/", 1)[-1].startswith("ServerConfig")}
+        top = class_fields(classes["ServerConfig"])
+        out = {"": top}
+        for key, descriptor in top.items():
+            inner = re.fullmatch(r"L[\w/]*/(ServerConfig\$\w+);", descriptor)
+            if inner and inner.group(1) in classes:
+                out[key] = class_fields(classes[inner.group(1)])
+        return out
+    except (zipfile.BadZipFile, OSError, KeyError, ValueError, IndexError, struct.error):
+        return None
+
+
+# A value's kinds by the field's type in the class: a wrong kind is a config the server cannot read, and a server that
+# cannot read its config starts on the mod's defaults, production among them.
+FIELD_KINDS = {"Z": (bool,), "I": (int,), "J": (int,), "S": (int,), "B": (int,), "D": (int, float), "F": (int, float), "Ljava/lang/String;": (str,)}
+# Keys of the server's config that --config-json does not take, and what sets each. The tier's own keys are refused
+# outright: this tooling builds a mesh for dev (see the README, "Another tier").
+CONFIG_OWNED = {"version": "the payload itself", "environment": None, "environments": None, "testOfflineMode": None, "viewDistanceBlocks": "--ck-view",
+                "loadAccounts": "--load-accounts-json and the load accounts' own flags", "cluster.file": "the mesh's own map", "cluster.serverId": "the mesh's own map",
+                "cluster.fleetSession": "--session-mode", "cluster.sessionAtHome": "--session-mode", "cluster.locatorBar": "--locator-bar",
+                "cluster.presenceBlocks": "--presence", "blocks.fluidSourcesOnly": "--fluid-sources-only", "blocks.editCompleteThrough": "--edit-complete-through",
+                "blocks.editServerReads": "--edit-server-reads", "geoip.countryDatabase": "--country-database"}
+
+
+def flat(value, prefix=""):
+    """{"cluster.refuseTooBigTakes": False, ...} of a config object: its sections' keys by their path, one level
+    down; a top-level key that is not an object by its own name."""
+    out = {}
+    for key, inner in value.items():
+        if isinstance(inner, dict) and not prefix:
+            out.update(flat(inner, key + "."))
+        else:
+            out[prefix + key] = inner
+    return out
+
+
+def config_overlay(args, fields, unchecked):
+    """What --config-json and the switches' own flags lay over the server's config, as {path: value}, each key
+    checked against the jar's config (`fields`, from config_fields): a key the jar does not have is refused, since a
+    server ignores it and the run would say one thing and measure another; so is a value of another kind than the
+    key's, a key another flag owns and a key of the tier. With a jar whose config cannot be read nothing is checked,
+    and a line that begins NOT CHECKED is added to `unchecked`."""
+    asked = {}
+    if args.config_json:
+        text = args.config_json
+        extra = json.loads(text if text.lstrip().startswith("{") else Path(text).read_text())
+        if not isinstance(extra, dict):
+            sys.exit("--config-json is one JSON object of the server config's sections, or a file that holds one, "
+                     "such as {\"signIn\": {\"queueTicket\": true}}")
+        asked.update(flat(extra))
+    if args.no_refuse_too_big_takes:
+        if asked.get("cluster.refuseTooBigTakes", False) is not False:
+            sys.exit("--no-refuse-too-big-takes turns cluster.refuseTooBigTakes off, and --config-json turns it on: ask for one")
+        asked["cluster.refuseTooBigTakes"] = False
+    for path, value in sorted(asked.items()):
+        section, _, key = path.rpartition(".")
+        if path in CONFIG_OWNED or section in CONFIG_OWNED:
+            owner = CONFIG_OWNED[path if path in CONFIG_OWNED else section]
+            if owner is None:
+                sys.exit(f"--config-json: {path} is the tier's, and this tooling builds a mesh for dev only (the README, \"Another tier\")")
+            sys.exit(f"--config-json: {path} is set by {owner}, which checks it: ask for it there")
+        if value is None:
+            sys.exit(f"--config-json: {path} is null. A key left out keeps the jar's own default; say the value to set one")
+        if fields is None:
+            continue
+        if section not in fields or key not in fields[section]:
+            sys.exit(f"{args.mod_jar} has no {path} in its config: its servers would ignore it. Build the mod with the switch, or leave {path} out")
+        kinds = FIELD_KINDS.get(fields[section][key])
+        if kinds is not None and (not isinstance(value, kinds) or isinstance(value, bool) and bool not in kinds):
+            sys.exit(f"--config-json: {path} is {json.dumps(value)}, and the jar's {path} is {'on or off (true or false)' if kinds == (bool,) else 'a number' if str not in kinds else 'text'}: "
+                     "a server that cannot read its config starts on the mod's defaults")
+    if asked and fields is None:
+        unchecked.append(f"payload: NOT CHECKED: this jar's config could not be read, so nothing says it has {', '.join(sorted(asked))}. A server ignores a key "
+                         "its jar does not have. Run `mesh.py switches` after the first start: it reads each key back from the config every server wrote")
+    return asked
+
+
 def load_accounts(args):
     """The loadAccounts object of the server's config: today's defaults, then the switches, then --load-accounts-json
     over all of it (a key given as null is left out), so a key the mod renames needs no change here."""
@@ -621,6 +745,12 @@ def cmd_payload(args):
                      f"{', or --cluster-json' if mode == 'fleet' else ''}). Ask for --session-mode fleet, or leave --edit-server-reads out")
         blocks["editServerReads"] = True
     tier, unchecked = {}, []
+    # The mod's other switches (cluster.refuseTooBigTakes, signIn.*, any key of the config a run wants another way):
+    # laid over last, each key checked against the jar. run.json keeps what was asked, by its path.
+    overlay = config_overlay(args, None if support.get("unread") else config_fields(args.mod_jar), unchecked)
+    for path, value in overlay.items():
+        section, _, key = path.rpartition(".")
+        (config.setdefault(section, {}) if section else config)[key] = value
     if not args.fake:
         # On live CK a switch may be written for a tier whose API does not take it yet: read the tier, or say it was not.
         for switch, flag in (("editCompleteThrough", "--edit-complete-through"), ("editServerReads", "--edit-server-reads")):
@@ -660,7 +790,8 @@ def cmd_payload(args):
               "modJar": {"file": Path(args.mod_jar).name, "sha256": sha256_file(args.mod_jar), "bytes": Path(args.mod_jar).stat().st_size,
                          "fleetSession": support["fleetSession"], "fakeFleetSession": support["fakeFleetSession"],
                          "locatorBar": support["locatorBar"], "forced": bool(args.force_session_mode)},
-              "cluster": cluster, "blocks": blocks, "tier": tier, "loadAccounts": accounts, "viewDistanceBlocks": args.ck_view,
+              "environment": config["environment"], "cluster": cluster, "blocks": blocks, "config": overlay, "tier": tier, "loadAccounts": accounts,
+              "viewDistanceBlocks": args.ck_view,
               "mesh": {"name": mesh["name"], "cols": mesh["cols"], "rows": mesh["rows"], "cell": mesh["cell"], "servers": len(mesh["servers"]),
                        "local": bool(mesh.get("local"))},
               "server": {"xmx": args.xmx, "viewDistance": args.view_distance, "simulationDistance": args.simulation_distance,
@@ -680,6 +811,14 @@ def cmd_payload(args):
     if mode == "fleet" and not args.fake:
         print("payload: the org token in the secrets file needs the scope fleet:session (it is not checked here)"
               + ("; with --edit-server-reads the same token reads the app's stored edits, so the app must be one its app list allows" if blocks.get("editServerReads") else ""))
+    takes = overlay.get("cluster.refuseTooBigTakes", cluster.get("refuseTooBigTakes"))
+    print("payload: " + ("a take that would make a player's record too big is MADE (cluster.refuseTooBigTakes off: a comparison run; the jar's own default, "
+                         "the mesh owner's decision of 2026-12-05, is that it is refused)" if takes is False
+                         else "a take that would make a player's record too big is refused where the jar has the rule (cluster.refuseTooBigTakes "
+                         + ("asked on" if takes is True else "left to the jar's own default") + "; --no-refuse-too-big-takes turns it off for a comparison run)")
+          + "; other keys of the server's config laid over the jar's defaults (--config-json): "
+          + (", ".join(f"{path}={json.dumps(value)}" for path, value in sorted(overlay.items()) if path != "cluster.refuseTooBigTakes") or "none, so signIn.* run as the jar has them")
+          + ". `mesh.py switches` reads each back from the config every server writes as it starts")
     # Last, so that whoever shows only the payload's last lines shows these.
     for line in unchecked:
         print(line, file=sys.stderr)
@@ -989,6 +1128,11 @@ PAIR = re.compile(r"(?:^|\s)([^\s=\[\]]+)=(-?\d+(?:\.\d+)?)(?=\s|$)")
 # meter's. Every line of them counts, so the lines between two readings are added up. The other groups (signin,
 # fleet) count since the server started, and the last line says it all.
 PER_LINE = re.compile(r"^feat\d*$")
+# The feature meter's groups this version of the tooling has read the mod's docs/mesh-feature-meter.md for: feat to
+# feat12 (cks-minecraft-mod at d7dbf23e, 2026-12-07). A group beside these is one the mod added since: its keys are
+# still read and added up as any group's are, and `watch` and holdlog.py show it under its own name as unknown, so
+# that a new group is seen on the day it is first run and not found missing afterwards.
+KNOWN_GROUPS = frozenset(["feat"] + [f"feat{n}" for n in range(2, 13)])
 # In the other groups, a key that is a reading rather than a count: a percentile, a most, a mean.
 READING = re.compile(r"(P\d+|Max|Avg|Mean)$")
 # In the other groups, counts that are "now", not "since the start": added up over servers, never subtracted over time.
@@ -1415,15 +1559,21 @@ def summarize(rows):
     between = [r["interval"] for r in live if (r.get("interval") or {}).get("lines")]
     if between:
         out.update(meterLines=max(i["lines"] for i in between), tpsMinAnyLine=min(i["tpsMin"] for i in between), p95WorstAnyLine=max(i["p95Max"] for i in between))
-    features = {}
+    features, unknown = {}, {}
     for name in sorted({name for r in live for name in r.get("groups") or {}} - {"parts", "sent", "link", "signin"}):
         if PER_LINE.match(name):
             # feat, feat2, feat3 are one list of keys cut in three for the line's length.
-            features.update(group_totals(live, name))
+            totals = group_totals(live, name)
+            features.update(totals)
+            if name not in KNOWN_GROUPS:
+                unknown[name] = totals
         else:
             out[name] = group_totals(live, name)
     if features:
         out["feat"] = features
+    if unknown:
+        # A group of the feature meter this version of the tooling has no line for: kept under its own name too.
+        out["featUnknown"] = unknown
     # The centre apart from the edges and the corners: a server with four lines against those with three and two.
     by_place = {}
     for place in PLACES:
@@ -1527,6 +1677,36 @@ def held_line(totals):
             f"heard {kept('editHeardKeptNow')}")
 
 
+def unsaved_line(totals):
+    """The feature meter's twelfth group on one line, from a summary's feat totals: the gate of a record that cannot
+    be saved (cks-minecraft-mod PR 122). What was stopped, what came back, the swaps not made and the records
+    encoded, which all read 0 while every record is saved and no player carries much; then what the asking cost.
+    "" when no server reports the group (a jar from before 2026-12-07)."""
+    if "unsavedGates" not in totals:
+        return ""
+
+    def count(key):
+        return (totals.get(key) or {}).get("sum", 0)
+
+    def asked(times, micros):
+        return show(count(times), True) + (f" at {count(micros) / count(times):.0f} millionths of a second each" if count(times) else "")
+
+    stops = totals.get("unsavedStops") or {}
+    return (f"a record that cannot be saved (feat12), in the meter lines since the reading before: things stopped {show(count('unsavedStops'), True)}"
+            + (f" (most on {stops['worstServer']}: {show(stops['worst'], True)})" if stops.get("worst") else "")
+            + f", items that came back out of containers {show(count('unsavedCameBack'), True)}, swaps not made {show(count('unsavedSwaps'), True)}, "
+            f"records encoded to learn whether they fit {asked('unsavedMeasures', 'unsavedMeasureUs')} (these four read 0 while every record is saved and no "
+            f"player carries much); packets that can take or give asked {asked('unsavedGates', 'unsavedGateUs')}, pick-ups asked about "
+            f"{asked('unsavedTakeAsks', 'unsavedTakeAskUs')}, stacks weighed {show(count('unsavedWeighings'), True)}")
+
+
+def unknown_lines(unknown):
+    """A line for each feature-meter group this version of the tooling has no line for ({name: its keys' totals}):
+    every key as the meter wrote it, added up over the servers that wrote it, also those that read 0."""
+    return [f"{name}[...]: a group this version of the tooling does not know (read the mod's docs/mesh-feature-meter.md for it); its keys as the meter "
+            f"wrote them, added up over the servers that write it: {totals_line(totals) or 'no key'}" for name, totals in sorted(unknown.items())]
+
+
 def print_watch(one, args):
     rows, summary = one["servers"], one["summary"]
     live = [r for r in rows if r["tps"] is not None]
@@ -1556,7 +1736,12 @@ def print_watch(one, args):
         held = held_line(summary.get("feat") or {})
         if held:
             print("-- " + held)
-        for name in sorted(set(summary) - {"fleet", "feat", "places", "editReads", "ended"}):
+        unsaved = unsaved_line(summary.get("feat") or {})
+        if unsaved:
+            print("-- " + unsaved)
+        for line in unknown_lines(summary.get("featUnknown") or {}):
+            print("-- " + line)
+        for name in sorted(set(summary) - {"fleet", "feat", "featUnknown", "places", "editReads", "ended"}):
             if isinstance(summary[name], dict):
                 print(f"-- {name}[...] since the servers started: " + totals_line(summary[name]))
         if len(summary.get("places", {})) > 1:
@@ -1578,6 +1763,8 @@ def print_watch(one, args):
         print("-- bots: " + " ".join(f"{k}={show(v)}" for k, v in one["bots"].items()))
         if told_line(one["bots"]):
             print("-- bots turned away with words: " + told_line(one["bots"]))
+        if unsaved_bots_line(one["bots"]):
+            print("-- bots told of a record that is not saved: " + unsaved_bots_line(one["bots"]))
 
 
 def read_versions(command):
@@ -1696,6 +1883,103 @@ def switch_said(text):
     return out
 
 
+# Switches of the mod a mesh may set beside the stored-edit ones, by their path in the server's config: the JVM
+# property that wins over the file (after crowdedkingdoms.server.), and what a server's log says of it as it starts,
+# as (the value the line means, the line's words), where the jar says anything. Read back from the config each
+# server wrote as it started: the mod writes its config again with every key its jar knows, so a key that is not
+# there is one that jar does not have.
+CONFIG_SWITCHES = (("cluster.refuseTooBigTakes", "refuseTooBigTakes", None),
+                   ("signIn.early", "signInEarly", (False, "signIn.early is off")),
+                   ("signIn.lineMessage", "signInLineMessage", None),
+                   ("signIn.queueTicket", "signInQueueTicket", (True, "(signIn.queueTicket)")))
+# The words of a server's log that `switches` reads, for a far server's grep.
+SWITCH_WORDS = tuple(words for _, words in SWITCH_SAID) + tuple(said[1] for _, _, said in CONFIG_SWITCHES if said)
+CONFIG_BEGINS = "CONFIG-AS-THE-SERVER-WROTE-IT"
+
+
+def config_said(text):
+    """A server's config as it wrote it back at its start, by path ({"cluster.refuseTooBigTakes": True, ...}), with
+    "written": whether the server has written it (the mod's file names every environment; a payload's does not).
+    None when the text is not the file."""
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    out = {path: inner for path, inner in flat({key: inner for key, inner in value.items() if key != "environments"}).items() if not isinstance(inner, (dict, list))}
+    out["written"] = isinstance(value.get("environments"), dict)
+    return out
+
+
+def flag_overrides(flags):
+    """{path: on or off} of the config switches a run's JVM flags set: such a property wins over the file."""
+    out = {}
+    for path, name, _ in CONFIG_SWITCHES:
+        for flag in flags or []:
+            found = re.fullmatch(rf"-Dcrowdedkingdoms\.server\.{name}=(\w+)", flag.strip())
+            if found:
+                out[path] = found.group(1).lower() == "true"
+    return out
+
+
+def on_off(value):
+    return "on" if value is True else "off" if value is False else json.dumps(value)
+
+
+def config_findings(asked, configs, logs, flags=None, environment="dev"):
+    """What the config every server wrote as it started says of the mod's other switches, against what the payload
+    asked (`asked`: {path: value}, run.json's config; `configs`: {id: config_said(...) or None}; `logs`: {id: a
+    server's log since its start, or None}). (lines to print, problems): a problem is a server that does not run a
+    key as asked, a mesh whose servers do not agree, a log that says another thing than the config, or a server
+    that runs another environment than the payload wrote, which is one that could not read its config."""
+    lines, problems = [], []
+    read = {sid: one for sid, one in configs.items() if one is not None and one["written"]}
+    for sid in sorted(set(configs) - set(read)):
+        problems.append(f"{sid}: " + ("its config was not read" if configs[sid] is None else "has not written its config back: not started since the payload was laid"))
+    if not read:
+        return lines, problems
+    elsewhere = sorted(f"{sid} ({one.get('environment')})" for sid, one in read.items() if one.get("environment") != environment)
+    lines.append(f"environment: {len(read) - len(elsewhere)} of {len(read)} servers run `{environment}`, as the payload wrote")
+    for one in elsewhere:
+        problems.append(f"{one}: runs another environment than the payload wrote: it could not read its config and started on the mod's defaults, or its config is another payload's")
+    overrides = flag_overrides(flags)
+    watched = {path: (name, said) for path, name, said in CONFIG_SWITCHES}
+    for path in list(watched) + sorted(set(asked) - set(watched)):
+        name, said = watched.get(path, (None, None))
+        runs = {sid: overrides[path] if path in overrides else one.get(path) for sid, one in read.items()}
+        by_value = {}
+        for sid, value in runs.items():
+            by_value.setdefault(json.dumps(value), []).append(sid)
+        missing = by_value.pop("null", [])
+        words = "; ".join(f"{on_off(json.loads(value))} on {len(sids)}" for value, sids in sorted(by_value.items(), key=lambda item: -len(item[1])))
+        how = "asked " + on_off(asked[path]) if path in asked else "not asked (the jar's own default)"
+        lines.append(f"{path} {how}: of {len(read)} servers, {words or 'none says it'}"
+                     + (f"; {len(missing)} have no such key (a jar without the switch)" if missing else "")
+                     + (f"; -Dcrowdedkingdoms.server.{name}={str(overrides[path]).lower()} in the payload's flags wins over the file" if path in overrides else "")
+                     + ("" if said or path not in watched else "; a server's log says nothing of it, so this is its config alone"))
+        if path in asked:
+            for sid in sorted(runs):
+                if runs[sid] is None:
+                    problems.append(f"{sid}: has no {path} in the config it wrote (a jar without the switch): it ignores what the payload asked")
+                elif runs[sid] != asked[path]:
+                    problems.append(f"{sid}: runs {path} {on_off(runs[sid])}, and the payload asked {on_off(asked[path])}"
+                                    + (" (a JVM flag of the payload wins over its file)" if path in overrides else ""))
+        elif len(by_value) + bool(missing) > 1:
+            problems.append(f"the servers do not agree on {path}, which the payload did not ask: "
+                            + "; ".join(f"{on_off(json.loads(value))} on {', '.join(sorted(sids)[:8])}" for value, sids in sorted(by_value.items()))
+                            + (f"; no such key on {', '.join(sorted(missing)[:8])}" if missing else ""))
+        if said:
+            means, phrase = said
+            for sid in sorted(runs):
+                if runs[sid] is None or logs.get(sid) is None:
+                    continue
+                logged = means if phrase in logs[sid] else not means
+                if logged != runs[sid]:
+                    problems.append(f"{sid}: its log says {path} is {on_off(logged)} and its config says {on_off(runs[sid])}")
+    return lines, problems
+
+
 def switch_findings(blocks, said):
     """What the servers' logs say against what the payload asked (`blocks` of run.json; `said`: {id: switch_said(...)
     or None for a server whose log was not read}). (lines to print, problems): a problem is a server on which a switch
@@ -1742,25 +2026,46 @@ def switch_findings(blocks, said):
 
 
 def cmd_switches(args):
-    """What every server's log says, since its last start, of the stored-edit switches the payload asked for
-    (run.json's blocks): the mark and a server's own reads. A switch that was asked and does nothing on a server
-    (a jar or config without it, no fleet session, an API that does not take it) is named, and the exit is 1."""
+    """What every server says, since its last start, of the switches the payload asked for. The stored-edit ones
+    (run.json's blocks: the mark and a server's own reads) from its log; the others (run.json's config:
+    cluster.refuseTooBigTakes, signIn.*, any key --config-json laid over) from the config it wrote back as it
+    started, and from its log where the jar says anything. A switch that was asked and does nothing on a server (a
+    jar or config without it, no fleet session, an API that does not take it), servers that do not agree, and a
+    server on another environment than the payload wrote are named, and the exit is 1."""
     run = Path(args.run)
     mesh = load(run)
-    blocks = run_record(run).get("blocks") or {}
+    record = run_record(run)
+    blocks = record.get("blocks") or {}
+    asked = dict(record.get("config") or {})
+    for path, _, _ in CONFIG_SWITCHES:
+        # A cluster key laid over with --cluster-json is asked too.
+        section, _, key = path.rpartition(".")
+        if section == "cluster" and path not in asked and key in (record.get("cluster") or {}):
+            asked[path] = record["cluster"][key]
+    settings = run / "settings.json"
+    flags = json.loads(settings.read_text()).get("flags", []) if settings.exists() else []
 
     def read(server):
+        """(the log since the server's last start, or the lines of it that say a switch; its config as it wrote it)"""
         if mesh["local"]:
-            path = local_folder(run, server) / "server.log"
-            return switch_said(since_start(path.read_text(errors="replace"))) if path.exists() else None
+            log, config = local_folder(run, server) / "server.log", local_folder(run, server) / "config" / "crowdedkingdoms-server.json"
+            return (since_start(log.read_text(errors="replace")) if log.exists() else None, config.read_text(errors="replace") if config.exists() else None)
         log = f"{REMOTE_DIR}/server.log"
-        words = " ".join(f"-e '{words}'" for _, words in SWITCH_SAID)
-        text = ssh(server, f"n=$(grep -an '{STARTING}' {log} | tail -1 | cut -d: -f1); tail -n +${{n:-1}} {log} | grep -a -F {words} | cut -c1-400 | tail -n 2000; echo READ",
-                   timeout=60)
-        return switch_said(text) if "READ" in text else None
+        words = " ".join(f"-e '{words}'" for words in SWITCH_WORDS)
+        # The config holds no secret (the mod keeps its org token and pepper in the environment file): it is read
+        # whole and only the keys named here are kept.
+        text = ssh(server, f"n=$(grep -an '{STARTING}' {log} | tail -1 | cut -d: -f1); tail -n +${{n:-1}} {log} | grep -a -F {words} | cut -c1-400 | tail -n 2000; echo READ; "
+                           f"echo {CONFIG_BEGINS}; cat {REMOTE_DIR}/config/crowdedkingdoms-server.json 2>/dev/null", timeout=60)
+        said, _, config = text.partition(CONFIG_BEGINS)
+        return (said if "READ" in said else None, config.strip() or None)
 
-    said = each(mesh["servers"], read, "switches", workers=32)
-    lines, problems = switch_findings(blocks, {server["id"]: said.get(server["id"]) for server in mesh["servers"]})
+    got = each(mesh["servers"], read, "switches", workers=32)
+    logs = {server["id"]: (got.get(server["id"]) or (None, None))[0] for server in mesh["servers"]}
+    configs = {server["id"]: config_said((got.get(server["id"]) or (None, None))[1]) for server in mesh["servers"]}
+    said = {sid: switch_said(text) if text is not None else None for sid, text in logs.items()}
+    lines, problems = switch_findings(blocks, said)
+    more, wrong = config_findings(asked, configs, logs, flags, record.get("environment", "dev"))
+    lines, problems = lines + more, problems + wrong
     for line in lines:
         print("switches: " + line)
     for line in problems[:60]:
@@ -1768,7 +2073,9 @@ def cmd_switches(args):
     if len(problems) > 60:
         print(f"switches: ... and {len(problems) - 60} more")
     if args.json:
-        print(json.dumps({"blocks": blocks, "said": said, "problems": problems}))
+        kept = {path for path, _, _ in CONFIG_SWITCHES} | set(asked) | {"environment", "written"}
+        print(json.dumps({"blocks": blocks, "config": asked, "said": said, "problems": problems,
+                          "configs": {sid: one and {path: value for path, value in one.items() if path in kept} for sid, one in configs.items()}}))
     if problems:
         sys.exit(1)
     print("switches: every server says what the payload asked")
@@ -1787,6 +2094,8 @@ def look_lines(now, before):
         if told_line(bots):
             # Bots a server turned away with words are waiting or were told, and are not among the failed.
             lines.append(told_line(bots))
+        if unsaved_bots_line(bots):
+            lines.append("a record that is not saved, as the bots were told: " + unsaved_bots_line(bots))
     counts = sorted(now["players"].items(), key=lambda item: item[1])
     if counts:
         values = [count for _, count in counts]
@@ -2835,6 +3144,20 @@ def told_line(bots):
             f"({show(bots.get('full_stopped', 0))} stopped, {show(bots.get('full_waiting', 0))} waiting to try again)")
 
 
+def unsaved_bots_line(bots):
+    """What the load clients' `stats` say of bots a server told in play that their record is not saved, on one line
+    (cks-minecraft-mod PR 122): told the record is too big, told something was stopped (for carrying too much, for
+    want of a save), told a pick-up was left lying, told saved again, and how many of the refused actions the rule
+    stopped. "" for load clients from before 2026-12-07, which did not read the words."""
+    if "told_unsaved" not in bots:
+        return ""
+    refused = sum(value for key, value in bots.items() if re.fullmatch(r"act_[a-z]+_refused", key))
+    return (f"told their record is too big to save {show(bots.get('told_too_big', 0))} time(s); told something was stopped because they carry too much "
+            f"{show(bots.get('told_too_much', 0))}, because their things could not be saved just now {show(bots['told_unsaved'])}; told a pick-up was left lying "
+            f"{show(bots.get('told_take_refused', 0))}; told their things are saved again {show(bots.get('told_saved_again', 0))}; actions the rule stopped "
+            f"{show(bots.get('act_refused_told', 0))} of {show(refused)} refused (all 0 while the bots carry little and CK takes their saves)")
+
+
 def closed_bots(run, mesh):
     """{name: [reasons]} of the bots every load client lists as closed (ended, not retried), `stopped` ones left out."""
     gens = generators(run, mesh)
@@ -3205,6 +3528,14 @@ def main(argv=None):
     p.add_argument("--edit-server-reads", action="store_true",
                    help="blocks.editServerReads on every server: a server reads its app's stored edits as itself, with its org token "
                         "(refused on a jar without the switch, and without a fleet session, where the switch does nothing)")
+    p.add_argument("--no-refuse-too-big-takes", action="store_true",
+                   help="cluster.refuseTooBigTakes OFF on every server, for a comparison run: a pick-up or a take out of a chest that would make "
+                        "a player's record too big to save is made, as before 2026-12-06. The jar's own default is on (the mesh owner's "
+                        "decision), and a mesh runs it unless this is said (refused on a jar without the switch)")
+    p.add_argument("--config-json",
+                   help="a JSON object of the server config's sections, or a file with one, laid over the config last: "
+                        "{\"signIn\": {\"queueTicket\": true}}, {\"signIn\": {\"lineMessage\": false, \"early\": false}}. Each key is refused when the "
+                        "jar's config has no such key or holds another kind of value; keys another flag sets, and the tier's, are refused")
     p.add_argument("--versions-cmd",
                    help="live CK: a command that prints one line `api-instance <name> <status> ... v<version>` for every API instance of the "
                         "tier. With --edit-complete-through (v2.97.0) or --edit-server-reads (v2.101.0) the payload is refused when an "

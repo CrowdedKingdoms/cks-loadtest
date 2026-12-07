@@ -17,6 +17,7 @@ import os
 import re
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
@@ -258,8 +259,69 @@ def local_mesh(tmp, cols=2, rows=1, logs=None, origin_x=113, origin_z=-66):
         folder.mkdir(parents=True)
         (folder / "steps.txt").write_text("")
         (folder / "server.log").write_text((logs or {}).get(server["id"], meter()) + "\n")
+        (folder / "config").mkdir()
+        (folder / "config" / "crowdedkingdoms-server.json").write_text(json.dumps(server_config()))
     (run / "settings.json").write_text(json.dumps({"fake": True, "botPrefix": "Load", "bots": 100, "flyAtY": 210, "ground": False}))
     return run, grid
+
+
+def server_config(environment="dev", **changed):
+    """The config a server of the mod's dev of 2026-12-07 writes back as it starts: every key its jar knows, the
+    environments among them (which a payload's file does not have). `changed`: a path with __ for the dot, to a
+    value, or to None for a key that jar does not have (signIn__early=False, cluster__refuseTooBigTakes=None)."""
+    config = {"version": 2, "environment": environment, "environments": {"dev": {"origin": "https://example.invalid", "appId": "1"}},
+              "cluster": {"file": "", "serverId": "", "fleetSession": True, "refuseTooBigTakes": True}, "blocks": {"editCompleteThrough": False, "editServerReads": False},
+              "signIn": {"lineMessage": True, "queueTicket": False, "early": True}}
+    for path, value in changed.items():
+        section, key = path.split("__")
+        if value is None:
+            config[section].pop(key, None)
+        else:
+            config[section][key] = value
+    return config
+
+
+def class_file(name, fields):
+    """A compiled class's bytes with those fields ({name: descriptor}) and no code: what mesh.class_fields reads. A
+    static field named NOT_A_KEY is added, which is no key of the config."""
+    pool = []
+
+    def utf(text):
+        pool.append(b"\x01" + struct.pack(">H", len(text.encode())) + text.encode())
+        return len(pool)
+
+    def klass(text):
+        pool.append(b"\x07" + struct.pack(">H", utf(text)))
+        return len(pool)
+
+    this, parent = klass(name), klass("java/lang/Object")
+    entries = [(0x0001, utf(field), utf(descriptor)) for field, descriptor in fields.items()] + [(0x0019, utf("NOT_A_KEY"), utf("Ljava/lang/String;"))]
+    return (b"\xca\xfe\xba\xbe" + struct.pack(">HHH", 0, 69, len(pool) + 1) + b"".join(pool) + struct.pack(">HHHH", 0x0031, this, parent, 0)
+            + struct.pack(">H", len(entries)) + b"".join(struct.pack(">HHHH", access, field, descriptor, 0) for access, field, descriptor in entries) + struct.pack(">HH", 0, 0))
+
+
+def real_jar(path, takes=True, sign_in=("lineMessage", "queueTicket", "early")):
+    """A zip whose ServerConfig classes are real class files, with the fields the mod's dev of 2026-12-07 has
+    (`takes`: cluster.refuseTooBigTakes among them; `sign_in`: the signIn keys). Nothing in it runs."""
+    base = "com/crowdedkingdoms/minecraft/server/"
+    inner = "L" + base + "config/ServerConfig$%s;"
+    cluster = {"file": "Ljava/lang/String;", "serverId": "Ljava/lang/String;", "relay": "Z", "redstone": "Z", "blockMirror": "Z", "presenceBlocks": "I", "spawnWhereJoined": "Z",
+               "sessionAtHome": "Z", "locatorBar": "Ljava/lang/String;", "fleetSession": "Z", "showLines": "Z"}
+    if takes:
+        cluster["refuseTooBigTakes"] = "Z"
+    with zipfile.ZipFile(path, "w") as jar:
+        jar.writestr(base + "config/ServerConfig.class", class_file(base + "config/ServerConfig", {
+            "version": "I", "environment": "Ljava/lang/String;", "environments": "Ljava/util/Map;", "testOfflineMode": "Z", "viewDistanceBlocks": "I",
+            "cluster": inner % "Cluster", "blocks": inner % "Blocks", "signIn": inner % "SignIn", "loadAccounts": inner % "LoadAccounts", "geoip": inner % "GeoIp"}))
+        jar.writestr(base + "config/ServerConfig$Cluster.class", class_file(base + "config/ServerConfig$Cluster", cluster))
+        jar.writestr(base + "config/ServerConfig$Blocks.class", class_file(base + "config/ServerConfig$Blocks", {
+            "fluidSourcesOnly": "Z", "fluidOrderSeconds": "I", "editCompleteThrough": "Z", "editServerReads": "Z"}))
+        jar.writestr(base + "config/ServerConfig$SignIn.class", class_file(base + "config/ServerConfig$SignIn", {key: "Z" for key in sign_in}))
+        jar.writestr(base + "config/ServerConfig$LoadAccounts.class", class_file(base + "config/ServerConfig$LoadAccounts", {
+            "names": "Ljava/lang/String;", "flyAtY": "I", "ground": "Z", "invulnerable": "Z", "kit": "Ljava/util/Map;"}))
+        jar.writestr(base + "config/ServerConfig$GeoIp.class", class_file(base + "config/ServerConfig$GeoIp", {"serverCountry": "Ljava/lang/String;", "countryDatabase": "Ljava/lang/String;"}))
+        jar.writestr(base + "ck/FakeTransport.class", b"\xca\xfe sessions openFleetSession")
+    return path
 
 
 def fake_jar(path, fleet_config=False, fake_fleet=False, load_fields=("names", "flyAtY"), locator=False, sources=False, mark=False, reads=False):
@@ -681,6 +743,266 @@ def test_switches():
         equal(mesh.held_line({"seamWaits": {"sum": 3, "worst": 3, "worstServer": "s0000", "servers": 1}}), "", "and none on a mesh whose jars have no feat11")
 
 
+def test_config_switches():
+    """The mod's other switches: `payload` lays them over the config, each key checked against the jar's own config
+    classes; `switches` reads them back from the config every server wrote as it started."""
+    fields = mesh.class_fields(class_file("a/B", {"early": "Z", "presenceBlocks": "I"}))
+    equal(fields, {"early": "Z", "presenceBlocks": "I"}, "a class's own fields with their kinds, the static one left out")
+    try:
+        mesh.class_fields(b"\xca\xfe not a class")
+        check(False, "bytes that are not a class were read as one")
+    except ValueError:
+        check(True, "bytes that are not a class raise")
+    with tempfile.TemporaryDirectory() as tmp:
+        run, _ = local_mesh(tmp)
+        tmp = Path(tmp)
+        (tmp / "api.jar").write_bytes(b"api")
+        (tmp / "launch.jar").write_bytes(b"launch")
+        new = real_jar(tmp / "new.jar")
+        before = real_jar(tmp / "before.jar", takes=False, sign_in=("lineMessage", "queueTicket"))
+        stand_in = fake_jar(tmp / "stand-in.jar", fleet_config=True, fake_fleet=True, locator=True)
+        got = mesh.config_fields(new)
+        check(got["cluster"]["refuseTooBigTakes"] == "Z" and got["signIn"] == {"lineMessage": "Z", "queueTicket": "Z", "early": "Z"} and got[""]["environment"] == "Ljava/lang/String;",
+              f"the keys a jar's config has, by section: {got}")
+        equal(mesh.config_fields(stand_in), None, "a stand-in jar, whose classes are not class files: nothing can be read")
+        base = ["payload", "--run", str(run), "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"), "--bots", "5", "--fake"]
+
+        def config():
+            return json.loads((run / "payload" / "config" / "crowdedkingdoms-server.json").read_text())
+
+        # Nothing asked: the config says nothing of them, and the jar's own defaults stand.
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(new)])
+        check("refuseTooBigTakes" not in config()["cluster"] and "signIn" not in config() and mesh.run_record(run)["config"] == {},
+              f"nothing asked: nothing written, and run.json says nothing was laid over: {config()}")
+        check("is refused where the jar has the rule (cluster.refuseTooBigTakes left to the jar's own default" in out.getvalue()
+              and "none, so signIn.* run as the jar has them" in out.getvalue() and err.getvalue() == "", f"and the payload's last line says so: {out.getvalue()}")
+        # The takes' switch, off for a comparison run.
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(new), "--no-refuse-too-big-takes"])
+        equal((config()["cluster"]["refuseTooBigTakes"], mesh.run_record(run)["config"], mesh.run_record(run)["cluster"]["refuseTooBigTakes"], mesh.run_record(run)["environment"]),
+              (False, {"cluster.refuseTooBigTakes": False}, False, "dev"), "--no-refuse-too-big-takes writes it off, in the config and in run.json, which names the environment written")
+        check("is MADE (cluster.refuseTooBigTakes off: a comparison run" in out.getvalue().splitlines()[-1] and err.getvalue() == "", f"and the payload's last line says it loudly: {out.getvalue()}")
+        refused = str(exits(mesh.main, base + ["--mod-jar", str(before), "--no-refuse-too-big-takes"]))
+        check("has no cluster.refuseTooBigTakes in its config: its servers would ignore it" in refused, f"on a jar without the switch it is refused: {refused}")
+        check("ask for one" in str(exits(mesh.main, base + ["--mod-jar", str(new), "--no-refuse-too-big-takes", "--config-json", '{"cluster": {"refuseTooBigTakes": true}}'])),
+              "the flag and --config-json saying two things are refused")
+        # --config-json: any key of the config, each checked.
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(new), "--config-json", '{"signIn": {"queueTicket": true, "early": false}, "cluster": {"showLines": true}}'])
+        equal((config()["signIn"], config()["cluster"]["showLines"], mesh.run_record(run)["config"]),
+              ({"queueTicket": True, "early": False}, True, {"signIn.queueTicket": True, "signIn.early": False, "cluster.showLines": True}),
+              "--config-json lays its keys over the config, and run.json keeps them by their path")
+        check("cluster.showLines=true, signIn.early=false, signIn.queueTicket=true" in out.getvalue().splitlines()[-1] and "mesh.py switches" in out.getvalue().splitlines()[-1],
+              f"and they are named in the payload's last line: {out.getvalue()}")
+        (tmp / "over.json").write_text(json.dumps({"signIn": {"lineMessage": False}}))
+        equal(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", str(tmp / "over.json")]), None, "from a file too")
+        equal(config()["signIn"], {"lineMessage": False}, "which is laid over the same way")
+        refused = str(exits(mesh.main, base + ["--mod-jar", str(before), "--config-json", '{"signIn": {"early": false}}']))
+        check("has no signIn.early in its config" in refused, f"a key the jar does not have is refused: {refused}")
+        check("has no signIn.erly" in str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", '{"signIn": {"erly": false}}'])), "so is a key spelt wrong")
+        check("has no cluster.NOT_A_KEY" in str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", '{"cluster": {"NOT_A_KEY": "x"}}'])), "and a static field, which is no key")
+        refused = str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", '{"signIn": {"queueTicket": "yes"}}']))
+        check('signIn.queueTicket is "yes"' in refused and "on or off (true or false)" in refused and "starts on the mod's defaults" in refused, f"a value of another kind is refused, and why: {refused}")
+        check("a number" in str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", '{"blocks": {"fluidOrderSeconds": true}}'])), "on or off where a number belongs is refused too")
+        for text, words in (('{"environment": "test"}', "environment is the tier's, and this tooling builds a mesh for dev only"), ('{"testOfflineMode": true}', "the tier's"),
+                            ('{"environments": {"dev": {"appId": "2"}}}', "the tier's"), ('{"blocks": {"editServerReads": true}}', "set by --edit-server-reads, which checks it"),
+                            ('{"cluster": {"fleetSession": false}}', "set by --session-mode"), ('{"loadAccounts": {"ground": true}}', "set by --load-accounts-json"),
+                            ('{"viewDistanceBlocks": 64}', "set by --ck-view"),
+                            ('{"signIn": {"early": null}}', "A key left out keeps the jar's own default")):
+            refused = str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", text]))
+            check(words in refused, f"--config-json {text} is refused ({words}): {refused}")
+        (tmp / "list.json").write_text('["signIn"]')
+        check("one JSON object of the server config's sections" in str(exits(mesh.main, base + ["--mod-jar", str(new), "--config-json", str(tmp / "list.json")])), "what is not an object is refused")
+        # A jar whose config cannot be read: nothing is checked, and that is said last.
+        with quiet() as (out, err):
+            mesh.main(base + ["--mod-jar", str(stand_in), "--no-refuse-too-big-takes"])
+        check(err.getvalue().startswith("payload: NOT CHECKED: this jar's config could not be read, so nothing says it has cluster.refuseTooBigTakes") and "mesh.py switches" in err.getvalue(),
+              f"a jar that cannot be read: written, and said as not checked: {err.getvalue()}")
+
+    # What every server wrote back, against what was asked.
+    head = "[12:00:00] [main/INFO]: Loading Minecraft 26.3 with Fabric Loader 0.19.5"
+    early_off = "[12:00:02] [Server thread/INFO]: Crowded Kingdoms server: a player whose sign-in is near its end has their session ended before they are signed in again, as until 2026-12-06 (signIn.early is off)"
+    ticket_on = "[12:00:02] [Server thread/INFO]: Crowded Kingdoms server: a sign-in told to wait in CK's sign-in line goes again with its ticket (signIn.queueTicket)"
+    said = mesh.config_said(json.dumps(server_config()))
+    equal((said["written"], said["environment"], said["cluster.refuseTooBigTakes"], said["signIn.early"], said["signIn.queueTicket"], "environments" in said),
+          (True, "dev", True, True, False, False), "a server's config as it wrote it, by path; the environments are not kept")
+    equal((mesh.config_said("{"), mesh.config_said(None), mesh.config_said(json.dumps({"environment": "dev", "cluster": {}}))["written"]), (None, None, False),
+          "what is not the file is none; a payload's own file, which no server has written back, says so")
+    default = {sid: said for sid in ("out", "s0000", "s0001")}
+    logs = {sid: head for sid in default}
+    lines, problems = mesh.config_findings({}, default, logs)
+    equal(problems, [], "nothing asked, and every server on the jar's defaults: nothing to tell")
+    check(lines[0] == "environment: 3 of 3 servers run `dev`, as the payload wrote"
+          and lines[1] == "cluster.refuseTooBigTakes not asked (the jar's own default): of 3 servers, on on 3; a server's log says nothing of it, so this is its config alone"
+          and lines[2] == "signIn.early not asked (the jar's own default): of 3 servers, on on 3" and "signIn.queueTicket not asked (the jar's own default): of 3 servers, off on 3" in lines[4],
+          f"a line for the environment and for each switch: {lines}")
+    off = mesh.config_said(json.dumps(server_config(cluster__refuseTooBigTakes=False)))
+    lines, problems = mesh.config_findings({"cluster.refuseTooBigTakes": False}, {"out": off, "s0000": off, "s0001": off}, logs)
+    check(problems == [] and lines[1].startswith("cluster.refuseTooBigTakes asked off: of 3 servers, off on 3"), f"asked off and off everywhere: {lines} {problems}")
+    older = mesh.config_said(json.dumps(server_config(cluster__refuseTooBigTakes=None)))
+    lines, problems = mesh.config_findings({"cluster.refuseTooBigTakes": False}, {"out": off, "s0000": said, "s0001": older, "s0002": None,
+                                                                                  "s0003": mesh.config_said(json.dumps({"environment": "dev", "cluster": {}}))}, logs)
+    check("off on 1; on on 1" in lines[1] or "on on 1; off on 1" in lines[1], f"the servers by what they run: {lines[1]}")
+    check("1 have no such key (a jar without the switch)" in lines[1], "and those whose jar has no such key")
+    check("s0000: runs cluster.refuseTooBigTakes on, and the payload asked off" in problems, f"a server that runs it another way than asked: {problems}")
+    check(any(line.startswith("s0001: has no cluster.refuseTooBigTakes in the config it wrote (a jar without the switch)") for line in problems), "a server whose jar ignores what was asked")
+    check("s0002: its config was not read" in problems and any(line.startswith("s0003: has not written its config back") for line in problems), "a config not read, and one no server has written back")
+    lines, problems = mesh.config_findings({}, {"out": said, "s0000": said, "s0001": off}, logs)
+    check(problems == ["the servers do not agree on cluster.refuseTooBigTakes, which the payload did not ask: off on s0001; on on out, s0000"], f"a mesh that runs two ways, though nobody asked: {problems}")
+    prod = mesh.config_said(json.dumps(server_config(environment="prod")))
+    lines, problems = mesh.config_findings({}, {"out": said, "s0000": prod}, logs)
+    check(lines[0] == "environment: 1 of 2 servers run `dev`, as the payload wrote" and any(line.startswith("s0000 (prod): runs another environment than the payload wrote: it could not read its config")
+                                                                                         for line in problems), f"a server that started on the mod's defaults is named: {problems}")
+    # The log beside the config, for the two switches a server speaks of.
+    signed = mesh.config_said(json.dumps(server_config(signIn__early=False, signIn__queueTicket=True)))
+    asked = {"signIn.early": False, "signIn.queueTicket": True}
+    equal(mesh.config_findings(asked, {"s0000": signed}, {"s0000": "\n".join([head, early_off, ticket_on])})[1], [], "the config and the log agree")
+    problems = mesh.config_findings(asked, {"s0000": signed}, {"s0000": head})[1]
+    equal(problems, ["s0000: its log says signIn.early is on and its config says off", "s0000: its log says signIn.queueTicket is off and its config says on"],
+          "a config that says one thing and a log that says another")
+    equal(mesh.config_findings({}, {"s0000": said}, {"s0000": "\n".join([head, early_off])})[1], ["s0000: its log says signIn.early is off and its config says on"], "the other way round")
+    # A JVM flag of the payload wins over the file.
+    equal(mesh.flag_overrides(["-Xmx2G", "-Dcrowdedkingdoms.server.refuseTooBigTakes=false", "-Dcrowdedkingdoms.server.signInQueueTicket=true", "-Dcrowdedkingdoms.server.fakeEditLog=true"]),
+          {"cluster.refuseTooBigTakes": False, "signIn.queueTicket": True}, "the switches a run's JVM flags set")
+    lines, problems = mesh.config_findings({}, {"s0000": said}, {"s0000": "\n".join([head, ticket_on])}, ["-Dcrowdedkingdoms.server.refuseTooBigTakes=false", "-Dcrowdedkingdoms.server.signInQueueTicket=true"])
+    check(problems == [] and "off on 1" in lines[1] and "-Dcrowdedkingdoms.server.refuseTooBigTakes=false in the payload's flags wins over the file" in lines[1], f"a flag wins, and is said: {lines}")
+    problems = mesh.config_findings({"cluster.refuseTooBigTakes": True}, {"s0000": said}, {"s0000": head}, ["-Dcrowdedkingdoms.server.refuseTooBigTakes=false"])[1]
+    equal(problems, ["s0000: runs cluster.refuseTooBigTakes off, and the payload asked on (a JVM flag of the payload wins over its file)"], "a flag against what was asked")
+    # A key --config-json laid over that is none of the four is read back too.
+    lines, problems = mesh.config_findings({"cluster.showLines": True}, {"s0000": mesh.config_said(json.dumps(server_config(cluster__showLines=True))), "s0001": said}, logs)
+    check(any(line.startswith("cluster.showLines asked on: of 2 servers, on on 1; 1 have no such key") for line in lines) and any(line.startswith("s0001: has no cluster.showLines") for line in problems),
+          f"any key that was asked: {lines} {problems}")
+
+    # `switches`, on a local mesh's own folders.
+    with tempfile.TemporaryDirectory() as tmp:
+        run, grid = local_mesh(tmp, logs={sid: "\n".join([head, meter()]) for sid in ("out", "s0000", "s0001")})
+        (run / "run.json").write_text(json.dumps({"blocks": {}, "config": {}}))
+        with quiet() as (out, _):
+            mesh.main(["switches", "--run", str(run)])
+        check("switches: cluster.refuseTooBigTakes not asked (the jar's own default): of 3 servers, on on 3" in out.getvalue()
+              and "switches: environment: 3 of 3 servers run `dev`" in out.getvalue() and "switches: every server says what the payload asked" in out.getvalue(),
+              f"a mesh on the jar's defaults: {out.getvalue()}")
+        (run / "run.json").write_text(json.dumps({"blocks": {}, "config": {"cluster.refuseTooBigTakes": False}}))
+        equal(exits(mesh.main, ["switches", "--run", str(run)]), 1, "asked off and on everywhere: the exit is 1")
+        for server in grid["servers"]:
+            (run / "local" / server["id"] / "config" / "crowdedkingdoms-server.json").write_text(json.dumps(server_config(cluster__refuseTooBigTakes=False)))
+        with quiet() as (out, _):
+            mesh.main(["switches", "--run", str(run), "--json"])
+        check("switches: cluster.refuseTooBigTakes asked off: of 3 servers, off on 3" in out.getvalue() and '"cluster.refuseTooBigTakes": false' in out.getvalue()
+              and "appId" not in out.getvalue() and "origin" not in out.getvalue(), f"asked off and off everywhere; --json keeps the keys that were read and nothing else of a config: {out.getvalue()}")
+        # A cluster key laid over with --cluster-json is asked too.
+        (run / "run.json").write_text(json.dumps({"blocks": {}, "config": {}, "cluster": {"refuseTooBigTakes": True}}))
+        equal(exits(mesh.main, ["switches", "--run", str(run)]), 1, "what --cluster-json asked is checked the same way")
+        (run / "local" / "s0001" / "config" / "crowdedkingdoms-server.json").unlink()
+        (run / "run.json").write_text(json.dumps({"blocks": {}, "config": {"cluster.refuseTooBigTakes": False}}))
+        with quiet() as (out, _):
+            try:
+                mesh.main(["switches", "--run", str(run)])
+            except SystemExit:
+                pass
+        check("switches: NOT AS ASKED: s0001: its config was not read" in out.getvalue(), f"a server with no config: {out.getvalue()}")
+
+
+# The gate of a record that cannot be saved, as the mod's jar of 2026-12-07 writes it (cks-minecraft-mod PR 122).
+FEAT12 = " feat12[unsavedGates={gates} unsavedGateUs={gateUs} unsavedMeasures={measures} unsavedMeasureUs={measureUs} unsavedStops={stops} unsavedCameBack={back} unsavedSwaps={swaps} unsavedWeighings={weighings} unsavedTakeAsks={asks} unsavedTakeAskUs={askUs}]"
+
+
+def feat12(gates=400, gateUs=8000, measures=0, measureUs=0, stops=0, back=0, swaps=0, weighings=12, asks=90, askUs=2250):
+    return FEAT12.format(gates=gates, gateUs=gateUs, measures=measures, measureUs=measureUs, stops=stops, back=back, swaps=swaps, weighings=weighings, asks=asks, askUs=askUs)
+
+
+def test_unsaved_record():
+    """The meter's group for a record that cannot be saved (feat12) in `watch` and in the hold's report, the players
+    the servers' lines name, and a group this version of the tooling does not know."""
+    quiet_line = mesh.unsaved_line(mesh.summarize([mesh.server_row({"id": "s0000"}, meter(extra=feat12()))])["feat"])
+    equal(quiet_line, "a record that cannot be saved (feat12), in the meter lines since the reading before: things stopped 0, items that came back out of containers 0, swaps not made 0, "
+                      "records encoded to learn whether they fit 0 (these four read 0 while every record is saved and no player carries much); packets that can take or give asked 400 at "
+                      "20 millionths of a second each, pick-ups asked about 90 at 25 millionths of a second each, stacks weighed 12", "watch's line for feat12 on a mesh where nothing is stopped")
+    equal(mesh.unsaved_line({"seamWaits": {"sum": 3, "worst": 3, "worstServer": "s0000", "servers": 1}}), "", "and none on a mesh whose jars have no feat12")
+    equal(sorted(mesh.KNOWN_GROUPS, key=lambda name: int(name[4:] or 1))[-1], "feat12", "the groups this version has a line for end at feat12")
+    with tempfile.TemporaryDirectory() as tmp:
+        new = " feat13[shinyThings=5 shinyUs=1200 shinyMaxUs={most} shinyNow={now}]"
+        logs = {"out": meter(players=0, extra=feat12(gates=0, gateUs=0, asks=0, askUs=0, weighings=0)),
+                "s0000": meter(extra=feat12(stops=7, back=3, swaps=2, measures=4, measureUs=140000) + new.format(most=900, now=2)),
+                "s0001": meter(extra=feat12() + new.format(most=400, now=1))}
+        run, _ = local_mesh(tmp, logs=logs)
+        with quiet() as (out, _):
+            mesh.main(["watch", "--run", str(run), "--all"])
+        check("-- a record that cannot be saved (feat12), in the meter lines since the reading before: things stopped 7 (most on s0000: 7), items that came back out of containers 3, "
+              "swaps not made 2, records encoded to learn whether they fit 4 at 35000 millionths of a second each" in out.getvalue(), f"watch, with players stopped: {out.getvalue()}")
+        check("-- feat13[...]: a group this version of the tooling does not know (read the mod's docs/mesh-feature-meter.md for it); its keys as the meter wrote them, added up over the "
+              "servers that write it: shinyThings=10 shinyUs=2400 shinyNow=3; shinyMaxUs median 900 worst 900 (s0000)" in out.getvalue(), f"watch shows a group it does not know, every key: {out.getvalue()}")
+        check("-- feat13[...] since the servers started" not in out.getvalue() and "-- featUnknown" not in out.getvalue(), "and shows it once, as what it is")
+        equal(sorted(mesh.summarize(mesh.read_servers(run, mesh.load(run)))["featUnknown"]), ["feat13"], "and a reading's summary keeps it under its own name, for --json and --out")
+    with tempfile.TemporaryDirectory() as tmp:
+        known = {"s0000": meter(extra=feat12()), "s0001": meter(extra=feat12()), "out": meter(players=0, extra=feat12())}
+        run, _ = local_mesh(tmp, logs=known)
+        with quiet() as (out, _):
+            mesh.main(["watch", "--run", str(run), "--all"])
+        check("does not know" not in out.getvalue() and "featUnknown" not in json.dumps(mesh.summarize(mesh.read_servers(run, mesh.load(run)))), "a mesh with the known groups alone: no such line")
+
+    # The hold's report.
+    too_big = "[12:00:03] [Server thread/WARN]: Crowded Kingdoms cluster: Load7's record is 1184 KB, over 1024 KB: nothing leaves them until it is saved"
+    gave = "[12:00:04] [Server thread/WARN]: Crowded Kingdoms cluster: a give of Load8's has waited too long for a save CK takes: nothing more leaves them until one is taken"
+    session = "[12:00:05] [Server thread/WARN]: Crowded Kingdoms cluster: no save of Load9's record could be made for 5 s (their session is being opened again): nothing leaves them until one is taken"
+    back = ("[12:00:04] [Server thread/WARN]: Crowded Kingdoms save order: Load8's record is not saved, and CK's copy still has what they put away since it was: 6 items came back to them; "
+            "2 items had been moved on and stay (they are in the record too until it is saved)")
+    taken = ("[12:00:06] [Server thread/WARN]: Crowded Kingdoms save order: Load7's record was not saved after they gave things to the world, and CK's copy still has them: "
+             "1 entities and 3 items taken back out of the world")
+    said = holdlog.unsaved_players("\n".join([too_big, too_big.replace("12:00:03", "11:00:00"), gave, session, back, taken]), "12:00:00", "12:00:59")
+    equal((dict(said["tooBig"]), said["tooBigKb"], said["limitKb"], dict(said["giveWaited"]), dict(said["noSession"]), dict(said["cameBack"]), dict(said["takenBack"])),
+          ({"Load7": 1}, 1184, 1024, {"Load8": 1}, {"Load9": 1}, {"Load8": 6}, {"Load7": 4}), "the players a server's own lines name as unsaved, in the window")
+
+    def window(logs, record=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, grid = local_mesh(tmp, logs=logs)
+            folder = Path(tmp) / "logs"
+            folder.mkdir()
+            for sid, text in logs.items():
+                (folder / f"{sid}.log").write_text(text + "\n")
+            rows, under, over, stopped = holdlog.read_window(grid, folder, "12:00:00", "12:00:59")
+            return rows, "\n".join(holdlog.report(grid, rows, under, over, stopped, "12:00:00", "12:00:59", None, record))
+
+    two = lambda **changed: "\n".join([meter(at="12:00:00", feat=late(), extra=feat12(**changed)), meter(at="12:00:10", feat=late(), extra=feat12())])  # noqa: E731
+    rows, text = window({"s0000": two(), "s0001": two(), "out": two(gates=0, gateUs=0)})
+    part = text[text.find("### Players whose record was not saved"):text.find("### Seam")]
+    check("- the gate (`feat12`, on 3 of 3 servers): **things stopped (`unsavedStops`) 0**; **items that came back to a player out of containers (`unsavedCameBack`) 0; swaps not made "
+          "because what would have come back would have made the record too big (`unsavedSwaps`) 0; records encoded on the server's thread to learn whether they still fit "
+          "(`unsavedMeasures`) 0**" in part, f"the report's line for the gate, on a mesh where nothing is stopped: {part}")
+    check("packets that can take or give asked whether their player is unsaved (`unsavedGates`) 2,000 at 20 millionths of a second each, 0.040 ms a tick of the server's thread where it was "
+          "most" in part and "pick-ups asked about before the game makes them (`unsavedTakeAsks`) 540 at 25 millionths of a second each; stacks encoded to learn their weight "
+          "(`unsavedWeighings`) 72" in part, f"and what the asking cost: {part}")
+    check("- What to look for: on a mesh whose players carry little and whose records CK takes, nothing is stopped" in part and "those four read 0" in part, "with one line of what to look for")
+    check("players the servers' own lines name as unsaved in the window: record too big 0 player(s)**; **a give that waited too long for a save CK takes 0 player(s); no save for want of a "
+          "session 0 player(s)**" in part, f"and nobody named: {part}")
+    check("a pick-up left lying because the record would be too big with it has no key" in part and "with no key for a player who used it up" in part, "what the meter does not count is said")
+    check("- the payload: `cluster.refuseTooBigTakes` as the jar has it" in part, "and what the payload asked of the takes")
+    check("- groups in the window's meter lines: `feat`, `feat2`, `feat3`, `feat4`, `feat5`, `feat6`, `feat7`, `feat12`, each on all 3 servers" in text
+          and "- unknown to this version of the tooling: none (it has a line for `feat` to `feat12`)" in text, f"the groups the servers wrote, and none unknown: {text[text.find('### The feature'):][:700]}")
+    check("groups this version of the tooling knows that no server wrote: `feat8`, `feat9`, `feat10`, `feat11`" in text, "and the known ones that were not written")
+    # Players stopped, a server on an older jar, a comparison run, and a group nobody has read.
+    busy = "\n".join([meter(at="12:00:00", feat=late(), extra=feat12(stops=7, back=6, swaps=2, measures=4, measureUs=140000) + " feat13[shinyThings=5 shinyMaxUs=900 shinyNow=2]"),
+                      too_big, gave, back, session, taken, meter(at="12:00:10", feat=late(), extra=feat12(stops=1) + " feat13[shinyThings=1 shinyMaxUs=300 shinyNow=4]")])
+    rows, text = window({"s0000": busy, "s0001": "\n".join([meter(at="12:00:00", feat=late()), meter(at="12:00:10", feat=late())]), "out": two(gates=0, gateUs=0)},
+                        {"config": {"cluster.refuseTooBigTakes": False}})
+    part = text[text.find("### Players whose record was not saved"):text.find("### Seam")]
+    check("(`feat12`, on 2 of 3 servers; not on s0001: a jar from before 2026-12-07): **things stopped (`unsavedStops`) 8**, most on s0000 (8); **items that came back to a player out of "
+          "containers (`unsavedCameBack`) 6; swaps not made because what would have come back would have made the record too big (`unsavedSwaps`) 2; records encoded on the server's thread "
+          "to learn whether they still fit (`unsavedMeasures`) 4 at 35000 millionths of a second each**" in part, f"players stopped, and a server whose jar has no such group: {part}")
+    check("record too big 1 player(s) (Load7)**, the largest 1,184 KB of 1,024 KB; **a give that waited too long for a save CK takes 1 player(s) (Load8); no save for want of a session "
+          "1 player(s) (Load9)**; items that came back to them out of containers 6 of 1 player(s); things taken back out of the world as a player left unsaved 4 of 1 player(s)" in part,
+          f"and the players the servers name: {part}")
+    check("- the payload: `cluster.refuseTooBigTakes` asked OFF (a comparison run)" in part, "a comparison run says so")
+    check("- **`feat13`: unknown to this version of the tooling** (it has no line for it; read the mod's docs/mesh-feature-meter.md), on 1 of 3 servers." in text
+          and "the most: shinyThings 6, shinyMaxUs 900, shinyNow 4" in text, f"a group nobody has read is shown, every key, by its kind: {text[text.find('### The feature'):][:900]}")
+    check("`feat12` on 2 of 3 (not on s0001)" in text and "`feat13` on 1 of 3 (not on out, s0001)" in text, "and which servers wrote which group")
+    rows, text = window({"s0000": "\n".join([meter(at="12:00:00", feat=late()), too_big, meter(at="12:00:10", feat=late())]), "out": meter(players=0, at="12:00:00", feat=late())})
+    part = text[text.find("### Players whose record was not saved"):text.find("### Seam")]
+    check("- No `feat12` group in the window: a jar from before 2026-12-07 (the mod's PR 122), or the meter off." in part and "record too big 1 player(s) (Load7)" in part,
+          f"a jar without the group still parses, the report says the group is missing, and the servers' lines are still read: {part}")
+
+
 def test_hosts():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -957,6 +1279,13 @@ def test_look():
                     "told the world is full 7 time(s) (7 stopped, 0 waiting to try again)", "a look says how many bots wait in the line, how long the wait was, and how many were told full")
     check("got in after waiting;" in mesh.told_line(dict(told, line_in=0)), "nobody in yet: no average of nothing")
     equal(mesh.told_line(bots), "", "a load client from before has no such counts, and the look has no such line")
+    # What the bots were told in play of a record that is not saved (the load client of 2026-12-07).
+    unsaved = dict(told, act_blocks_refused=14, act_items_refused=22, act_items_picked=9, told_too_big=1, told_too_much=11, told_take_refused=2, told_unsaved=12, told_saved_again=0, act_refused_told=18)
+    lines = mesh.look_lines(dict(first, bots=unsaved), {})
+    equal(lines[2], "a record that is not saved, as the bots were told: told their record is too big to save 1 time(s); told something was stopped because they carry too much 11, because "
+                    "their things could not be saved just now 12; told a pick-up was left lying 2; told their things are saved again 0; actions the rule stopped 18 of 36 refused "
+                    "(all 0 while the bots carry little and CK takes their saves)", "a look says what the bots were told of the rule, and how many refused actions it stopped")
+    equal((mesh.unsaved_bots_line(told), len(mesh.look_lines(dict(first, bots=told), {}))), ("", len(lines) - 1), "a load client from before that has no such line")
     gone = dict(later, api={"api-1": "ReadyForClients", "api-2": "Offline"})
     check(any("CHANGED since the first look (t0): went: api-2" in line for line in mesh.look_lines(gone, {"first": first, "last": later})), "and one that went")
     same = dict(later, seconds=360.0, api=first["api"])
@@ -1036,7 +1365,7 @@ def test_holdlog():
                   f"the socket's counts: what the window added over the servers, and who failed a send: {text2[text2.find('what the sessions'):][:300]}")
         check("what the stored-edits agent's watch file calls trouble: 0" in text and "orders that ran out (should be none) 0" in text, "the stored edits' own lines counted, and nothing called trouble")
         check("CK's mark: no `editMarked` in the window's `feat8[...]`" in text and "rows a read left alone after an edit: no `feat11` group in the window" in text
-              and "a server's own reads (`blocks.editServerReads`): 0 of 3 servers say they read as themselves" in text and "hub calls" not in text and "`feat10`" not in text
+              and "a server's own reads (`blocks.editServerReads`): 0 of 3 servers say they read as themselves" in text and "hub calls" not in text and "`feat10`" not in text[:text.find("### The feature meter's groups")]
               and "turned away with a place in the line: 0 join(s) of 0 player(s)**; turned away busy" in text and "joins told the shared world is full: 0 of 0 player(s)**" in text,
               f"a jar from before the two switches: the report says what it lacks and prints no line for a group it has not: {text[text.find('### Block cache'):][:900]}")
         # The jar of 2026-12-06: the mark, a server's own reads, the rows left alone after an edit (feat11) against
@@ -2288,13 +2617,15 @@ def test_ladder_walk():
 
 
 SECTIONS = {
-    "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_switches, test_hosts, test_bots, test_look, test_boxes, test_watch, test_watch_places,
+    "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_switches, test_config_switches, test_hosts, test_bots, test_look, test_boxes, test_watch, test_watch_places,
              test_down, test_remote_stop, test_stage],
     "holdlog": [test_holdlog],
     "scenario": [test_scenario_units, test_isolate, test_remote_commands, test_scenario_runs],
     "managed_players": [test_managed_players],
     "ladder": [test_ladder_rows, test_ladder_places, test_ladder_lock, test_ladder_walk],
 }
+# (Added here and not in the line above it: that line is beside one another open change edits.)
+SECTIONS["holdlog"].append(test_unsaved_record)
 
 
 def main(argv=None):
