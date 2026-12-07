@@ -6,7 +6,8 @@ server loads), payload/ (the files every server gets) and, for a local mesh, one
 
   plan     write mesh.json and cluster.json for a grid of cols x rows servers and a default server
   layout   the plan as a table: every server's cell, machine and ports, the server across each of its lines and at each corner
-  payload  collect the files every server needs (mod, launcher, whitelist, ages, config)
+  secrets-tier  which tier a secrets file's API origin is on; exit 1 unless it is dev's. Run it before a machine is made
+  payload  collect the files every server needs (mod, launcher, whitelist, ages, config); refused unless the secrets file's origin is dev's
   up       start the servers (this machine for a local plan, the plan's hosts otherwise)
   switches what every server says, since its start, of the switches the payload asked for (its log, and the config it wrote back); exit 1 where one does nothing
   down     stop them
@@ -26,6 +27,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -441,12 +443,13 @@ def jar_support(jar):
     return out
 
 
-def class_fields(data):
-    """{name: descriptor} of a compiled class's own fields that are not static, read from its bytes (the constant
-    pool, then the fields' table). Raises ValueError on bytes that are not a class."""
+def class_pool(data):
+    """A compiled class's constant pool, read from its bytes: ({index: text} of its text constants, the indexes of
+    the texts that are string constants of its code, where the pool ends). Raises ValueError on bytes that are not
+    a class."""
     if data[:4] != b"\xca\xfe\xba\xbe":
         raise ValueError("not a class file")
-    at, text = 10, {}
+    at, text, strings = 10, {}, []
     count = struct.unpack_from(">H", data, 8)[0]
     index = 1
     while index < count:
@@ -461,12 +464,21 @@ def class_fields(data):
         elif tag in (3, 4, 9, 10, 11, 12, 17, 18):
             at += 5
         elif tag in (7, 8, 16, 19, 20):
+            if tag == 8:
+                strings.append(struct.unpack_from(">H", data, at + 1)[0])
             at += 3
         elif tag == 15:
             at += 4
         else:
             raise ValueError(f"constant of kind {tag}")
         index += 1
+    return text, strings, at
+
+
+def class_fields(data):
+    """{name: descriptor} of a compiled class's own fields that are not static, read from its bytes (the constant
+    pool, then the fields' table). Raises ValueError on bytes that are not a class."""
+    text, _, at = class_pool(data)
     at += 6
     at += 2 + 2 * struct.unpack_from(">H", data, at)[0]
     fields = {}
@@ -497,6 +509,168 @@ def config_fields(jar):
         return out
     except (zipfile.BadZipFile, OSError, KeyError, ValueError, IndexError, struct.error):
         return None
+
+
+# ----- which tier a payload is for -----
+
+# The host of the Application API on each tier, and the tier this tooling builds a mesh for. Where each was read, on
+# 2026-12-07:
+#   dev, test, prod  cks-minecraft-mod at d7dbf23e, server/.../config/ServerConfig.java, defaultEnvironments(): the
+#                    origin the mod itself uses for each `environment` when its environment file names none. It is
+#                    the source the servers have, compiled into the jar a payload ships. The platform's own table
+#                    of its tiers (the `api` of TIERS in its root repository's scripts/github-app-register.mjs) has
+#                    the same three, and CrowdyCPP's include/crowdy/default_origin.hpp has dev's on its dev branch.
+#   prod's other     The platform's open-issues list, OI-2026-10-23-003 and -004: production also answers at the
+#   name             bare name.
+# A payload reads the same addresses out of the jar it ships (jar_hosts) and is refused when the jar and this table
+# do not agree, so a table gone stale is found at the payload and not on a tier.
+TIER_HOSTS = {"ck.dev.crowdedkingdoms.com": "dev", "ck.test.crowdedkingdoms.com": "test", "ck.prod.crowdedkingdoms.com": "prod",
+              "ck.crowdedkingdoms.com": "prod"}
+PAYLOAD_TIER = "dev"
+# Any other host of this domain is an address of the platform that the table cannot place: refused whatever is passed.
+PLATFORM_DOMAIN = "crowdedkingdoms.com"
+# The one value `payload` reads out of a secrets file, and the keys whose presence it checks (never their values).
+ORIGIN_KEY = b"CROWDY_API_ORIGIN"
+SECRET_KEYS = (b"CROWDY_ORG_TOKEN", b"CROWDY_ID_PEPPER", b"CROWDY_CLUSTER_SECRET")
+
+
+class Refused(Exception):
+    """A secrets file a payload is not built from. The words never hold a line of the file or a value of it other
+    than the host of its API origin."""
+
+
+def read_secrets(path):
+    """What `payload` needs to know of a secrets file, and nothing else of it: {"origin": the value of
+    CROWDY_API_ORIGIN (an address) or None, "keys": the names among SECRET_KEYS that have a value}.
+
+    The file is read a line at a time, as bytes, the way the mod reads it (its config/EnvFile: blank lines and #
+    comments skipped, KEY=value, the key trimmed, the value trimmed and its double quotes unwrapped, the last of two
+    lines for one key winning). Only the origin's value is ever decoded or kept. Of every other line the key is
+    compared with the names above and the value's length with 0; the line is then dropped. Raises Refused for a
+    file that cannot be read, a line that is not KEY=value (the mod skips such a line in silence, and it may be the
+    origin's), an origin line the mod would not read, and two origin lines that differ. An error names a line by
+    its number, never by what is on it."""
+    origins, keys = [], set()
+    try:
+        with open(path, "rb") as file:
+            for number, raw in enumerate(file, 1):
+                line = raw.strip()
+                del raw
+                if not line or line.startswith(b"#"):
+                    continue
+                eq = line.find(b"=")
+                if eq <= 0:
+                    raise Refused(f"{path}: line {number} is not KEY=value. A server skips such a line in silence, so what it was meant to "
+                                  "set is not set. Mend the line (it is not shown here: the file holds secrets)")
+                key, has_value = line[:eq].strip(), bool(line[eq + 1:].strip().strip(b'"'))
+                if key == ORIGIN_KEY:
+                    value = line[eq + 1:].strip()
+                    if len(value) >= 2 and value.startswith(b'"') and value.endswith(b'"'):
+                        value = value[1:-1]
+                    try:
+                        origins.append((number, value.decode("utf-8")))
+                    except UnicodeDecodeError:
+                        raise Refused(f"{path}: line {number} sets {ORIGIN_KEY.decode()} to something that is not text") from None
+                elif ORIGIN_KEY.lower() in key.lower():
+                    raise Refused(f"{path}: line {number} names {ORIGIN_KEY.decode()} in a way a server does not read (the key is exactly "
+                                  f"{ORIGIN_KEY.decode()}, with no `export` before it): the server would fall back to its config's own origin")
+                elif key in SECRET_KEYS and has_value:
+                    keys.add(key.decode())
+                del line
+    except OSError as e:
+        raise Refused(f"{path}: the secrets file cannot be read ({e.strerror or type(e).__name__})") from None
+    if len({value for _, value in origins}) > 1:
+        raise Refused(f"{path}: lines {', '.join(str(number) for number, _ in origins)} set {ORIGIN_KEY.decode()} to different addresses "
+                      "(a server takes the last): leave one")
+    return {"origin": origins[-1][1] if origins and origins[-1][1] else None, "keys": keys}
+
+
+# An API origin as this tooling takes one: http or https, a host name or an address, a port, a plain path. Nothing
+# before the host (a user name), no query: an address written any other way is not placed at all.
+ORIGIN = re.compile(r"(https?)://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(:\d{1,5})?(/[A-Za-z0-9._~/-]*)?")
+
+
+def origin_host(origin):
+    """The host of an API origin, in lower case; None when the text is not such an address (ORIGIN)."""
+    found = ORIGIN.fullmatch((origin or "").strip())
+    host = found.group(2).strip("[]").rstrip(".").lower() if found else ""
+    return host or None
+
+
+def is_loopback(host):
+    """Whether a host is this machine's own: `localhost`, or a loopback address."""
+    try:
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def place_origin(origin, where, allow_loopback=False, local_plan=False, jar=None):
+    """Which tier a secrets file's API origin is on, for a payload: {"host", "tier"} for the tier this tooling
+    builds for (PAYLOAD_TIER), or {"host", "tier": None, "loopback": True} for a CK on this machine when the caller
+    allowed that and the plan is a local one. Raises Refused for everything else, and the default is refusal: no
+    origin, an address that is none, another tier's (whatever is passed), an address of the platform's domain the
+    table does not have (whatever is passed), any other host (whatever is passed). `where` names the file in the
+    words; `jar` is jar_hosts of the payload's jar, the mod's own statement of the same addresses."""
+    ours = sorted(host for host, tier in TIER_HOSTS.items() if tier == PAYLOAD_TIER)
+    only = (f"This tooling builds a mesh for {PAYLOAD_TIER} only: its payload writes {PAYLOAD_TIER}'s rules into every server (online-mode off, load "
+            f"accounts), which must never run against another tier")
+    if jar:
+        strange = sorted(jar - set(TIER_HOSTS))
+        if strange or not jar & set(ours):
+            raise Refused(f"the jar's own config names the API of its environments at {', '.join(sorted(jar))}, and this tooling's table of the tiers "
+                          f"(TIER_HOSTS in mesh.py) has {PAYLOAD_TIER}'s at {', '.join(ours)}"
+                          + (f" and does not have {', '.join(strange)}" if strange else "") + ". One of the two is out of date: read where the mod "
+                          "states each tier's origin (config/ServerConfig.java, defaultEnvironments) and bring the table to it before a payload is built")
+    if not origin:
+        raise Refused(f"{where} has no {ORIGIN_KEY.decode()}, so nothing in it says which tier's Application API the servers would talk to. Say it "
+                      f"in the file ({PAYLOAD_TIER}'s is https://{ours[0]}), and check that the rest of the file is {PAYLOAD_TIER}'s too")
+    host = origin_host(origin)
+    if host is None:
+        raise Refused(f"{where}: {ORIGIN_KEY.decode()} is not an address of the form https://host, so it cannot be placed on a tier. "
+                      f"{PAYLOAD_TIER}'s is https://{ours[0]}")
+    tier = TIER_HOSTS.get(host)
+    if tier == PAYLOAD_TIER:
+        return {"host": host, "tier": tier}
+    if tier is not None:
+        raise Refused(f"{where} points the servers at {host}, which is the Application API of {tier}. {only}. No flag changes this. "
+                      f"Check which tier's secrets file this is: {PAYLOAD_TIER}'s origin is https://{ours[0]}")
+    if host == PLATFORM_DOMAIN or host.endswith("." + PLATFORM_DOMAIN):
+        raise Refused(f"{where} points the servers at {host}, an address of Crowded Kingdoms that this tooling cannot place on a tier (it knows "
+                      f"{', '.join(sorted(TIER_HOSTS))}). {only}. No flag changes this. If {host} is {PAYLOAD_TIER}'s, add it to TIER_HOSTS in "
+                      "mesh.py with where that was read")
+    if is_loopback(host):
+        if allow_loopback and local_plan:
+            return {"host": host, "tier": None, "loopback": True}
+        raise Refused(f"{where} points the servers at {host}, this machine's own address: a CK run here, which is on no tier. "
+                      + ("--allow-loopback-origin is for a local plan (`plan` with no --hosts): on other machines that address is each machine's own"
+                         if allow_loopback else "For a local plan, `payload --allow-loopback-origin` takes it; a mesh on machines cannot use it"))
+    raise Refused(f"{where} points the servers at {host}, which this tooling cannot place on a tier (it knows {', '.join(sorted(TIER_HOSTS))}). {only}. "
+                  f"No flag changes this. {PAYLOAD_TIER}'s origin is https://{ours[0]}")
+
+
+def jar_hosts(jar):
+    """The hosts a server jar's own config names for the API of its environments: the http and https addresses among
+    the string constants of its ServerConfig class (the mod's defaultEnvironments). An empty set when the jar or
+    the class cannot be read, or names none."""
+    try:
+        for name, data in jar_classes(jar):
+            if name.rsplit("/", 1)[-1] == "ServerConfig.class":
+                text, strings, _ = class_pool(data)
+                return {host for host in (origin_host(text.get(index, "")) for index in strings) if host}
+    except (zipfile.BadZipFile, OSError, ValueError, IndexError, struct.error):
+        pass
+    return set()
+
+
+def cmd_secrets_tier(args):
+    """Which tier a secrets file's API origin is on, before anything is made or started with it. Exit 1, with what to
+    check, unless it is the tier this tooling builds a mesh for. It reads the origin and nothing else of the file."""
+    try:
+        placed = place_origin(read_secrets(args.secrets_env)["origin"], args.secrets_env)
+    except Refused as e:
+        sys.exit(f"secrets-tier: REFUSED: {e}")
+    print(f"secrets-tier: the API origin in {args.secrets_env} is {placed['tier']}'s ({placed['host']}): a payload for {placed['tier']} may be built from it")
 
 
 # A value's kinds by the field's type in the class: a wrong kind is a config the server cannot read, and a server that
@@ -650,6 +824,20 @@ def cmd_payload(args):
     mode = session_mode(args)
     support = jar_support(args.mod_jar)
     accounts = load_accounts(args)
+    # Which tier the servers would talk to, before anything is written: the secrets file's API origin must be the
+    # tier this payload is for. The in-memory CK has no secrets file and no tier.
+    placed, secrets = {"inMemory": True}, None
+    if not args.fake:
+        if not args.secrets_env:
+            sys.exit("a mesh on live CK needs --secrets-env (CROWDY_API_ORIGIN, CROWDY_ORG_TOKEN, CROWDY_ID_PEPPER, CROWDY_CLUSTER_SECRET)")
+        try:
+            secrets = read_secrets(args.secrets_env)
+            placed = place_origin(secrets["origin"], args.secrets_env, args.allow_loopback_origin, bool(mesh.get("local")), jar_hosts(args.mod_jar))
+        except Refused as e:
+            sys.exit(f"payload: REFUSED: {e}")
+        for key in SECRET_KEYS:
+            if key.decode() not in secrets["keys"]:
+                sys.exit(f"{args.secrets_env} has no {key.decode()}")
     if mode == "fleet" and not args.force_session_mode:
         # A jar that does not know the switch ignores it and opens a session for every player on every server: a run
         # that says "fleet" and measured something else.
@@ -773,13 +961,9 @@ def cmd_payload(args):
         secret = kept.read_text().strip()
         env.write_text(f"# a local mesh on the in-memory CK: this secret seals records between its own servers only\nCROWDY_CLUSTER_SECRET={secret}\n")
     else:
-        if not args.secrets_env:
-            sys.exit("a mesh on live CK needs --secrets-env (CROWDY_ORG_TOKEN, CROWDY_ID_PEPPER, CROWDY_CLUSTER_SECRET)")
-        text = Path(args.secrets_env).read_text()
-        for key in ("CROWDY_ORG_TOKEN", "CROWDY_ID_PEPPER", "CROWDY_CLUSTER_SECRET"):
-            if not re.search(rf"^{key}=.+", text, re.M):
-                sys.exit(f"{args.secrets_env} has no {key}")
-        env.write_text(text)
+        # The file as it is, copied and never read here: read_secrets above is the only reading of it.
+        env.touch(mode=0o600)
+        shutil.copyfile(args.secrets_env, env)
     env.chmod(0o600)
     settings = {"fake": bool(args.fake), "xmx": args.xmx, "viewDistance": args.view_distance, "simulationDistance": args.simulation_distance,
                 "difficulty": args.difficulty, "bots": args.bots, "botPrefix": args.bot_prefix, "flags": args.flag or [],
@@ -790,7 +974,7 @@ def cmd_payload(args):
               "modJar": {"file": Path(args.mod_jar).name, "sha256": sha256_file(args.mod_jar), "bytes": Path(args.mod_jar).stat().st_size,
                          "fleetSession": support["fleetSession"], "fakeFleetSession": support["fakeFleetSession"],
                          "locatorBar": support["locatorBar"], "forced": bool(args.force_session_mode)},
-              "environment": config["environment"], "cluster": cluster, "blocks": blocks, "config": overlay, "tier": tier, "loadAccounts": accounts,
+              "environment": config["environment"], "origin": placed, "cluster": cluster, "blocks": blocks, "config": overlay, "tier": tier, "loadAccounts": accounts,
               "viewDistanceBlocks": args.ck_view,
               "mesh": {"name": mesh["name"], "cols": mesh["cols"], "rows": mesh["rows"], "cell": mesh["cell"], "servers": len(mesh["servers"]),
                        "local": bool(mesh.get("local"))},
@@ -808,6 +992,10 @@ def cmd_payload(args):
           f"load accounts {'on the ground' if accounts.get('ground') else 'flying at y ' + str(accounts.get('flyAtY', 0))}"
           f"{', can be hurt' if accounts.get('invulnerable') is False else ''}{', with a kit' if accounts.get('kit') else ''}; "
           f"jar sha256 {record['modJar']['sha256'][:12]}{'; label ' + args.label if args.label else ''}; {run / 'payload.tar'}")
+    if not args.fake:
+        print(f"payload: the servers talk to the Application API at {placed['host']}, "
+              + (f"{placed['tier']}'s, the tier this payload is for" if placed["tier"] else "this machine's own address and no tier's (--allow-loopback-origin)")
+              + " (the secrets file's origin, the one value read from it; a file of another tier is refused)")
     if mode == "fleet" and not args.fake:
         print("payload: the org token in the secrets file needs the scope fleet:session (it is not checked here)"
               + ("; with --edit-server-reads the same token reads the app's stored edits, so the app must be one its app list allows" if blocks.get("editServerReads") else ""))
@@ -1893,7 +2081,7 @@ CONFIG_SWITCHES = (("cluster.refuseTooBigTakes", "refuseTooBigTakes", None),
                    ("signIn.lineMessage", "signInLineMessage", None),
                    ("signIn.queueTicket", "signInQueueTicket", (True, "(signIn.queueTicket)")))
 # The words of a server's log that `switches` reads, for a far server's grep.
-SWITCH_WORDS = tuple(words for _, words in SWITCH_SAID) + tuple(said[1] for _, _, said in CONFIG_SWITCHES if said)
+SWITCH_WORDS = tuple(words for _, words in SWITCH_SAID) + tuple(said[1] for _, _, said in CONFIG_SWITCHES if said) + ("identities from",)
 CONFIG_BEGINS = "CONFIG-AS-THE-SERVER-WROTE-IT"
 
 
@@ -1980,6 +2168,58 @@ def config_findings(asked, configs, logs, flags=None, environment="dev"):
     return lines, problems
 
 
+# The mod's line as a server takes part in the shared world: the app, the API's origin and where its players'
+# identities come from. On the in-memory CK the origin named is the config's own and nothing is sent to it.
+ORIGIN_SAID = re.compile(r"Crowded Kingdoms server: app \S* at (\S+), identities from ([^\n]*)")
+IN_MEMORY_IDENTITY = "the in-memory test identity"
+
+
+def origin_findings(record, logs):
+    """What every server's log says, since its start, of the API it talks to, against the payload (`record`:
+    run.json; `logs`: {id: its log since its start, or None}). (lines to print, problems): a problem is a server
+    whose log names the API of another tier or an address that cannot be placed, on a payload for live CK; a server
+    of a payload for the in-memory CK that says its identities are from anywhere else; and, on a payload whose
+    origin run.json names, a server whose log names another host or none."""
+    lines, problems = [], []
+    said = {}
+    for sid, text in logs.items():
+        found = ORIGIN_SAID.findall(text or "")
+        said[sid] = (found[-1][0].rstrip(","), found[-1][1].strip()) if found else None
+    named = {sid: one for sid, one in said.items() if one}
+    if not named and not record.get("origin"):
+        return lines, problems
+    if record.get("fake"):
+        memory = sorted(sid for sid, (_, identities) in named.items() if identities.startswith(IN_MEMORY_IDENTITY))
+        lines.append(f"API origin: the payload is for the in-memory CK, which is on no tier: {len(memory)} of {len(logs)} servers say their identities are the "
+                     "in-memory CK's (the address their logs name is their config's own, and nothing is sent to it)")
+        for sid in sorted(set(named) - set(memory)):
+            problems.append(f"{sid}: the payload is for the in-memory CK, and its log says its identities are from {named[sid][1][:60]} at "
+                            f"{origin_host(named[sid][0]) or 'an address that cannot be read'}")
+        return lines, problems
+    asked = (record.get("origin") or {}).get("host")
+    hosts = {}
+    for sid, (origin, identities) in named.items():
+        host = origin_host(origin)
+        hosts.setdefault(host, []).append(sid)
+        tier = TIER_HOSTS.get(host)
+        if identities.startswith(IN_MEMORY_IDENTITY):
+            problems.append(f"{sid}: says its identities are the in-memory CK's, and the payload is for live CK")
+        elif host is None:
+            problems.append(f"{sid}: its log names the API at an address that cannot be read")
+        elif asked and host != asked:
+            problems.append(f"{sid}: its log names the API at {host}" + (f", {tier}'s" if tier else "") + f", and the payload was built for {asked}")
+        elif not asked and tier != PAYLOAD_TIER:
+            problems.append(f"{sid}: its log names the API at {host}, " + (f"which is {tier}'s" if tier else "which cannot be placed on a tier")
+                            + f": this tooling builds a mesh for {PAYLOAD_TIER} only")
+    lines.append("API origin, as the servers' logs name it: "
+                 + "; ".join(f"{host or 'unreadable'} ({TIER_HOSTS.get(host) or 'no tier known'}) on {len(sids)}" for host, sids in sorted(hosts.items(), key=lambda item: -len(item[1])))
+                 + f", of {len(logs)} servers" + (f"; the payload was built for {asked}" if asked else ""))
+    if asked:
+        for sid in sorted(sid for sid, one in said.items() if one is None and logs.get(sid) is not None):
+            problems.append(f"{sid}: its log does not name the API it talks to: it has not taken part in the shared world since its start")
+    return lines, problems
+
+
 def switch_findings(blocks, said):
     """What the servers' logs say against what the payload asked (`blocks` of run.json; `said`: {id: switch_said(...)
     or None for a server whose log was not read}). (lines to print, problems): a problem is a server on which a switch
@@ -2030,8 +2270,9 @@ def cmd_switches(args):
     (run.json's blocks: the mark and a server's own reads) from its log; the others (run.json's config:
     cluster.refuseTooBigTakes, signIn.*, any key --config-json laid over) from the config it wrote back as it
     started, and from its log where the jar says anything. A switch that was asked and does nothing on a server (a
-    jar or config without it, no fleet session, an API that does not take it), servers that do not agree, and a
-    server on another environment than the payload wrote are named, and the exit is 1."""
+    jar or config without it, no fleet session, an API that does not take it), servers that do not agree, a server
+    on another environment than the payload wrote, and a server whose log names the API of another tier than the
+    payload was built for are named, and the exit is 1."""
     run = Path(args.run)
     mesh = load(run)
     record = run_record(run)
@@ -2066,6 +2307,8 @@ def cmd_switches(args):
     lines, problems = switch_findings(blocks, said)
     more, wrong = config_findings(asked, configs, logs, flags, record.get("environment", "dev"))
     lines, problems = lines + more, problems + wrong
+    more, wrong = origin_findings(record, logs)
+    lines, problems = lines + more, problems + wrong
     for line in lines:
         print("switches: " + line)
     for line in problems[:60]:
@@ -2074,7 +2317,7 @@ def cmd_switches(args):
         print(f"switches: ... and {len(problems) - 60} more")
     if args.json:
         kept = {path for path, _, _ in CONFIG_SWITCHES} | set(asked) | {"environment", "written"}
-        print(json.dumps({"blocks": blocks, "config": asked, "said": said, "problems": problems,
+        print(json.dumps({"blocks": blocks, "config": asked, "apiOrigin": record.get("origin"), "said": said, "problems": problems,
                           "configs": {sid: one and {path: value for path, value in one.items() if path in kept} for sid, one in configs.items()}}))
     if problems:
         sys.exit(1)
@@ -3541,13 +3784,23 @@ def main(argv=None):
                         "tier. With --edit-complete-through (v2.97.0) or --edit-server-reads (v2.101.0) the payload is refused when an "
                         "instance that takes players is older; without the command that is said as NOT CHECKED")
     p.add_argument("--fake", action="store_true", help="the in-memory CK, its records shared through a folder (a local mesh)")
-    p.add_argument("--secrets-env", help="live CK: a file with CROWDY_ORG_TOKEN, CROWDY_ID_PEPPER and CROWDY_CLUSTER_SECRET")
+    p.add_argument("--secrets-env",
+                   help="live CK: a file with CROWDY_API_ORIGIN, CROWDY_APP_ID, CROWDY_ORG_TOKEN, CROWDY_ID_PEPPER and CROWDY_CLUSTER_SECRET. The "
+                        "payload is refused unless its CROWDY_API_ORIGIN is dev's: this tooling builds a mesh for dev only. The origin is "
+                        "the one value read from the file; the file itself is copied to the servers' crowdy.env, mode 600")
+    p.add_argument("--allow-loopback-origin", action="store_true",
+                   help="live CK on this machine: take a secrets file whose CROWDY_API_ORIGIN is localhost or a loopback address, which is on "
+                        "no tier. Only for a local plan. It takes no other address: another tier's is refused whatever is passed")
     p.add_argument("--country-database", help="live CK: an MMDB country database (GeoLite2 Country), for players who connect from the internet")
     p.add_argument("--xmx", default="2G")
     p.add_argument("--view-distance", type=int, default=6)
     p.add_argument("--simulation-distance", type=int, default=4)
     p.add_argument("--difficulty", default="normal")
     p.add_argument("--flag", action="append", help="one more JVM argument for every server")
+
+    p = sub.add_parser("secrets-tier")
+    p.add_argument("--secrets-env", required=True, help="a mesh's secrets file: its CROWDY_API_ORIGIN is read, and nothing else of it")
+    p.set_defaults(function=cmd_secrets_tier)
 
     p = add("switches", cmd_switches)
     p.add_argument("--json", action="store_true", help="what each server said and the problems, as one JSON line too")

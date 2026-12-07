@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import socketserver
 import struct
@@ -281,9 +282,10 @@ def server_config(environment="dev", **changed):
     return config
 
 
-def class_file(name, fields):
+def class_file(name, fields, strings=()):
     """A compiled class's bytes with those fields ({name: descriptor}) and no code: what mesh.class_fields reads. A
-    static field named NOT_A_KEY is added, which is no key of the config."""
+    static field named NOT_A_KEY is added, which is no key of the config. `strings` are string constants of its
+    code, as a default written into a method is."""
     pool = []
 
     def utf(text):
@@ -295,14 +297,21 @@ def class_file(name, fields):
         return len(pool)
 
     this, parent = klass(name), klass("java/lang/Object")
+    for text in strings:
+        pool.append(b"\x08" + struct.pack(">H", utf(text)))
     entries = [(0x0001, utf(field), utf(descriptor)) for field, descriptor in fields.items()] + [(0x0019, utf("NOT_A_KEY"), utf("Ljava/lang/String;"))]
     return (b"\xca\xfe\xba\xbe" + struct.pack(">HHH", 0, 69, len(pool) + 1) + b"".join(pool) + struct.pack(">HHHH", 0x0031, this, parent, 0)
             + struct.pack(">H", len(entries)) + b"".join(struct.pack(">HHHH", access, field, descriptor, 0) for access, field, descriptor in entries) + struct.pack(">HH", 0, 0))
 
 
-def real_jar(path, takes=True, sign_in=("lineMessage", "queueTicket", "early")):
+# The Application API's origin on each tier, as the mod's ServerConfig names them for its environments.
+TIER_ORIGINS = ("https://ck.dev.crowdedkingdoms.com", "https://ck.test.crowdedkingdoms.com", "https://ck.prod.crowdedkingdoms.com")
+
+
+def real_jar(path, takes=True, sign_in=("lineMessage", "queueTicket", "early"), origins=TIER_ORIGINS):
     """A zip whose ServerConfig classes are real class files, with the fields the mod's dev of 2026-12-07 has
-    (`takes`: cluster.refuseTooBigTakes among them; `sign_in`: the signIn keys). Nothing in it runs."""
+    (`takes`: cluster.refuseTooBigTakes among them; `sign_in`: the signIn keys) and the origins it names for its
+    environments as string constants. Nothing in it runs."""
     base = "com/crowdedkingdoms/minecraft/server/"
     inner = "L" + base + "config/ServerConfig$%s;"
     cluster = {"file": "Ljava/lang/String;", "serverId": "Ljava/lang/String;", "relay": "Z", "redstone": "Z", "blockMirror": "Z", "presenceBlocks": "I", "spawnWhereJoined": "Z",
@@ -312,7 +321,8 @@ def real_jar(path, takes=True, sign_in=("lineMessage", "queueTicket", "early")):
     with zipfile.ZipFile(path, "w") as jar:
         jar.writestr(base + "config/ServerConfig.class", class_file(base + "config/ServerConfig", {
             "version": "I", "environment": "Ljava/lang/String;", "environments": "Ljava/util/Map;", "testOfflineMode": "Z", "viewDistanceBlocks": "I",
-            "cluster": inner % "Cluster", "blocks": inner % "Blocks", "signIn": inner % "SignIn", "loadAccounts": inner % "LoadAccounts", "geoip": inner % "GeoIp"}))
+            "cluster": inner % "Cluster", "blocks": inner % "Blocks", "signIn": inner % "SignIn", "loadAccounts": inner % "LoadAccounts", "geoip": inner % "GeoIp"},
+            ("dev", "test", "prod", "100038969531392", "") + tuple(origins)))
         jar.writestr(base + "config/ServerConfig$Cluster.class", class_file(base + "config/ServerConfig$Cluster", cluster))
         jar.writestr(base + "config/ServerConfig$Blocks.class", class_file(base + "config/ServerConfig$Blocks", {
             "fluidSourcesOnly": "Z", "fluidOrderSeconds": "I", "editCompleteThrough": "Z", "editServerReads": "Z"}))
@@ -632,7 +642,7 @@ def test_payload():
         # On live CK a switch can be written for a tier whose API does not take it yet. With a versions command the
         # tier is read and an older API refuses the payload; without one that is said, loudly. The secrets file is a
         # stand-in: no key of it is a real one.
-        (tmp / "secrets.env").write_text("CROWDY_ORG_TOKEN=stand-in\nCROWDY_ID_PEPPER=stand-in\nCROWDY_CLUSTER_SECRET=stand-in\n")
+        (tmp / "secrets.env").write_text("CROWDY_API_ORIGIN=https://ck.dev.crowdedkingdoms.com\nCROWDY_ORG_TOKEN=stand-in\nCROWDY_ID_PEPPER=stand-in\nCROWDY_CLUSTER_SECRET=stand-in\n")
         live = [word for word in base if word != "--fake"] + ["--secrets-env", str(tmp / "secrets.env"), "--mod-jar", str(reading)]
 
         def tier(*lines):
@@ -1001,6 +1011,233 @@ def test_unsaved_record():
     part = text[text.find("### Players whose record was not saved"):text.find("### Seam")]
     check("- No `feat12` group in the window: a jar from before 2026-12-07 (the mod's PR 122), or the meter off." in part and "record too big 1 player(s) (Load7)" in part,
           f"a jar without the group still parses, the report says the group is missing, and the servers' lines are still read: {part}")
+
+
+def test_tier_guard():
+    """A payload is built only from a secrets file whose API origin is dev's: `payload` and `secrets-tier` refuse
+    another tier's, one with no origin and one that cannot be placed; the one override is for a CK on this machine;
+    the recipe asks before a machine is made; `switches` reads the origin each server's log names. No value of the
+    file but the origin's host is ever printed or kept."""
+    dev = "https://ck.dev.crowdedkingdoms.com"
+    # A stand-in secrets file: every value its own, none of them real, so that one that leaks is found by name.
+    values = {"CROWDY_APP_ID": "STANDIN-APP-41c7", "CROWDY_ORG_TOKEN": "STANDIN-TOKEN-9d2e", "CROWDY_ID_PEPPER": "STANDIN-PEPPER-63fa", "CROWDY_CLUSTER_SECRET": "STANDIN-SECRET-b80c"}
+    seen = []
+
+    def secrets(folder, origin=dev, name="secrets.env", before="", after=""):
+        path = Path(folder) / name
+        path.write_text(before + (f"CROWDY_API_ORIGIN={origin}\n" if origin is not None else "") + "".join(f"{key}={value}\n" for key, value in values.items()) + after)
+        path.chmod(0o600)
+        return path
+
+    def refused(function, *args):
+        """The words a refusal carried ("" when there was none), kept for the look at the end."""
+        try:
+            function(*args)
+        except mesh.Refused as e:
+            seen.append(str(e))
+            return str(e)
+        return ""
+
+    def run(*argv):
+        """(the exit's code or message, or None; what was printed), both kept for the look at the end."""
+        code = None
+        with quiet() as (out, err):
+            try:
+                mesh.main(list(argv))
+            except SystemExit as e:
+                code = e.code if e.code is not None else 0
+        seen.extend([str(code), out.getvalue(), err.getvalue()])
+        return code, out.getvalue() + err.getvalue()
+
+    # The table is the mod's own: dev, test and production, and production's other name.
+    equal(mesh.TIER_HOSTS, {"ck.dev.crowdedkingdoms.com": "dev", "ck.test.crowdedkingdoms.com": "test", "ck.prod.crowdedkingdoms.com": "prod", "ck.crowdedkingdoms.com": "prod"},
+          "the tiers' API hosts")
+    check(all(host == "ck.crowdedkingdoms.com" or host.endswith(".crowdedkingdoms.com") for host in mesh.TIER_HOSTS) and mesh.PAYLOAD_TIER == "dev",
+          "every one of them is of the platform's own domain, and the tier a payload is for is dev")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        # Reading the file: the origin's value and the names of the keys that have one, as the mod reads it.
+        equal(mesh.read_secrets(secrets(tmp)), {"origin": dev, "keys": {"CROWDY_ORG_TOKEN", "CROWDY_ID_PEPPER", "CROWDY_CLUSTER_SECRET"}}, "the origin, and which keys have a value; nothing else")
+        equal(mesh.read_secrets(secrets(tmp, origin=f'  "{dev}"  ', before="# a comment\n\n   \n"))["origin"], dev, "comments and blank lines skipped, the value trimmed and its double quotes unwrapped, as the mod does")
+        equal(mesh.read_secrets(secrets(tmp, after=f"CROWDY_API_ORIGIN={dev}\n"))["origin"], dev, "the same origin said twice is one origin")
+        equal(mesh.read_secrets(secrets(tmp, origin=None, after="CROWDY_API_ORIGIN=\nCROWDY_ID_PEPPER=\n")), {"origin": None, "keys": {"CROWDY_ORG_TOKEN", "CROWDY_ID_PEPPER", "CROWDY_CLUSTER_SECRET"}},
+              "an empty origin is none; a key said again with no value does not unsay the first for the check that it is there")
+        equal(mesh.read_secrets(secrets(tmp, origin=None))["origin"], None, "a file with no origin has none")
+        words = refused(mesh.read_secrets, secrets(tmp, after="STANDIN-MALFORMED-55 this line has no equals sign\n"))
+        check("line 6 is not KEY=value" in words and "STANDIN" not in words and "equals sign" not in words, f"a malformed line is named by its number and not shown: {words}")
+        words = refused(mesh.read_secrets, secrets(tmp, before="=STANDIN-MALFORMED-56\n"))
+        check("line 1 is not KEY=value" in words and "STANDIN" not in words, f"so is one that begins with the sign: {words}")
+        words = refused(mesh.read_secrets, secrets(tmp, origin=None, before="export CROWDY_API_ORIGIN=https://ck.prod.crowdedkingdoms.com\n"))
+        check("line 1 names CROWDY_API_ORIGIN in a way a server does not read" in words and "prod" not in words, f"an origin line the mod would not read is refused, by its number: {words}")
+        words = refused(mesh.read_secrets, secrets(tmp, after="CROWDY_API_ORIGIN=https://ck.prod.crowdedkingdoms.com\n"))
+        check("lines 1, 6 set CROWDY_API_ORIGIN to different addresses" in words, f"two origins that differ are refused: a server would take the last: {words}")
+        words = refused(mesh.read_secrets, tmp / "no-such-file.env")
+        check("the secrets file cannot be read" in words, f"a file that is not there: {words}")
+        (tmp / "bytes.env").write_bytes(b"CROWDY_API_ORIGIN=\xff\xfe\n")
+        check("line 1 sets CROWDY_API_ORIGIN to something that is not text" in refused(mesh.read_secrets, tmp / "bytes.env"), "an origin that is not text")
+
+        # Placing an origin: dev's is taken, written any of the ways an address is.
+        for origin in (dev, dev + "/", "https://CK.Dev.CrowdedKingdoms.com:443/graphql", "http://ck.dev.crowdedkingdoms.com."):
+            equal(mesh.place_origin(origin, "the file"), {"host": "ck.dev.crowdedkingdoms.com", "tier": "dev"}, f"dev's origin is dev's: {origin}")
+        # Another tier's is refused, whatever is passed.
+        for origin, host, tier in (("https://ck.test.crowdedkingdoms.com", "ck.test.crowdedkingdoms.com", "test"), ("https://ck.prod.crowdedkingdoms.com", "ck.prod.crowdedkingdoms.com", "prod"),
+                                   ("https://ck.crowdedkingdoms.com/graphql", "ck.crowdedkingdoms.com", "prod")):
+            for allow, local in ((False, False), (True, True), (True, False)):
+                words = refused(mesh.place_origin, origin, "the file", allow, local)
+                check(f"points the servers at {host}, which is the Application API of {tier}" in words and "No flag changes this" in words and "builds a mesh for dev only" in words,
+                      f"{tier}'s origin is refused (override {allow}, local plan {local}): {words}")
+        # No origin, and what is no address: refused, with what to check.
+        words = refused(mesh.place_origin, None, "the file")
+        check("the file has no CROWDY_API_ORIGIN" in words and "dev's is https://ck.dev.crowdedkingdoms.com" in words, f"no origin: {words}")
+        for origin in ("ck.dev.crowdedkingdoms.com", "ftp://ck.dev.crowdedkingdoms.com", "https://someone:STANDIN-PASSWORD-77@ck.dev.crowdedkingdoms.com", dev + "?tier=prod", "https://ck.dev.crowdedkingdoms.com\\@ck.prod.crowdedkingdoms.com",
+                       "https://", "not an address"):
+            words = refused(mesh.place_origin, origin, "the file", True, True)
+            check("is not an address of the form https://host" in words and "STANDIN" not in words and "someone" not in words, f"what is not a plain address is not placed, and is not shown: {origin}: {words}")
+        # An address of the platform that the table does not have, and any other host: refused whatever is passed.
+        for origin, kind in (("https://api.crowdedkingdoms.com", "an address of Crowded Kingdoms that this tooling cannot place on a tier"), ("https://crowdedkingdoms.com", "an address of Crowded Kingdoms"),
+                             ("https://ck.dev.crowdedkingdoms.com.example.net", "which this tooling cannot place on a tier"), ("https://10.0.0.7:3000", "which this tooling cannot place on a tier"),
+                             ("https://100.101.102.103", "which this tooling cannot place on a tier")):
+            words = refused(mesh.place_origin, origin, "the file", True, True)
+            check(kind in words and "No flag changes this" in words, f"{origin} is refused whatever is passed: {words}")
+        # A CK on this machine: on no tier, and taken only when asked for by name, for a local plan.
+        for origin in ("http://127.0.0.1:3000", "http://localhost:3000/graphql", "http://[::1]:3000"):
+            check("this machine's own address" in refused(mesh.place_origin, origin, "the file") and "payload --allow-loopback-origin" in seen[-1], f"a loopback origin is refused by default: {seen[-1]}")
+            check("is for a local plan" in refused(mesh.place_origin, origin, "the file", True, False), "and with the flag on a plan with machines")
+            placed = mesh.place_origin(origin, "the file", True, True)
+            check(placed["tier"] is None and placed["loopback"] is True, f"with the flag, on a local plan, it is taken as no tier's: {placed}")
+        # The jar's own statement of the same addresses.
+        jar = real_jar(tmp / "new.jar")
+        equal(mesh.jar_hosts(jar), {"ck.dev.crowdedkingdoms.com", "ck.test.crowdedkingdoms.com", "ck.prod.crowdedkingdoms.com"}, "the hosts a jar's config names for its environments")
+        equal(mesh.jar_hosts(fake_jar(tmp / "stand-in.jar", fleet_config=True, fake_fleet=True)), set(), "a jar that cannot be read names none")
+        equal(mesh.place_origin(dev, "the file", jar=mesh.jar_hosts(jar))["tier"], "dev", "a jar that names the table's addresses agrees with it")
+        moved = real_jar(tmp / "moved.jar", origins=("https://api.dev.example.net", "https://ck.test.crowdedkingdoms.com", "https://ck.prod.crowdedkingdoms.com"))
+        words = refused(mesh.place_origin, dev, "the file", False, False, mesh.jar_hosts(moved))
+        check("api.dev.example.net" in words and "One of the two is out of date" in words and "does not have api.dev.example.net" in words, f"a jar whose own address for an environment the table lacks: refused, the table is stale: {words}")
+
+        # `secrets-tier`, the check before a machine is made: it needs no run folder.
+        code, said = run("secrets-tier", "--secrets-env", str(secrets(tmp)))
+        check(code is None and "is dev's (ck.dev.crowdedkingdoms.com): a payload for dev may be built from it" in said, f"dev's file passes: {code} {said}")
+        for origin, words in (("https://ck.test.crowdedkingdoms.com", "the Application API of test"), ("https://ck.prod.crowdedkingdoms.com", "the Application API of prod"),
+                              (None, "has no CROWDY_API_ORIGIN"), ("http://127.0.0.1:3000", "a mesh on machines cannot use it"), ("https://example.net", "cannot place on a tier")):
+            code, said = run("secrets-tier", "--secrets-env", str(secrets(tmp, origin=origin)))
+            check(str(code).startswith("secrets-tier: REFUSED: ") and words in str(code), f"secrets-tier refuses {origin}: {code}")
+        code, said = run("secrets-tier", "--secrets-env", str(secrets(tmp, after="STANDIN-MALFORMED-55 no equals sign\n")))
+        check("line 6 is not KEY=value" in str(code) and "STANDIN" not in str(code), f"and a malformed line, by its number: {code}")
+
+        # `payload` on live CK.
+        local, _ = local_mesh(tmp)
+        (tmp / "api.jar").write_bytes(b"api")
+        (tmp / "launch.jar").write_bytes(b"launch")
+        base = ["payload", "--run", str(local), "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"), "--bots", "5", "--mod-jar", str(jar)]
+        code, said = run(*base, "--secrets-env", str(secrets(tmp)))
+        check(code is None and "payload: the servers talk to the Application API at ck.dev.crowdedkingdoms.com, dev's, the tier this payload is for" in said, f"dev's file: the payload is built, and says where the servers talk to: {code} {said}")
+        record = mesh.run_record(local)
+        equal((record["origin"], record["environment"], record["fake"]), ({"host": "ck.dev.crowdedkingdoms.com", "tier": "dev"}, "dev", False), "run.json names the host and the tier")
+        env = local / "payload" / "crowdy.env"
+        equal((env.read_bytes(), env.stat().st_mode & 0o777), (secrets(tmp).read_bytes(), 0o600), "the servers' crowdy.env is the secrets file as it is, mode 600")
+        for name in ("run.json", "settings.json", "runs.jsonl"):
+            (local / name).unlink()
+        shutil.rmtree(local / "payload")
+        (local / "payload.tar").unlink()
+        for origin, more, words in (("https://ck.test.crowdedkingdoms.com", [], "the Application API of test"), ("https://ck.prod.crowdedkingdoms.com", [], "the Application API of prod"),
+                                    ("https://ck.test.crowdedkingdoms.com", ["--allow-loopback-origin"], "No flag changes this"),
+                                    ("https://ck.prod.crowdedkingdoms.com", ["--allow-loopback-origin", "--force-session-mode"], "No flag changes this"),
+                                    ("https://ck.crowdedkingdoms.com", ["--allow-loopback-origin"], "the Application API of prod"),
+                                    (None, [], "has no CROWDY_API_ORIGIN"), ("https://example.net", ["--allow-loopback-origin"], "cannot place on a tier"), ("http://127.0.0.1:3000", [], "payload --allow-loopback-origin")):
+            code, said = run(*base, "--secrets-env", str(secrets(tmp, origin=origin)), *more)
+            check(str(code).startswith("payload: REFUSED: ") and words in str(code), f"payload refuses {origin} {more}: {code}")
+            check(not any((local / name).exists() for name in ("run.json", "settings.json", "runs.jsonl", "payload", "payload.tar")), f"and nothing is written for it: {origin} {more}")
+        code, said = run(*base, "--secrets-env", str(secrets(tmp, after="STANDIN-MALFORMED-55 no equals sign\n")))
+        check(str(code).startswith("payload: REFUSED: ") and "line 6 is not KEY=value" in str(code) and "STANDIN" not in str(code) and not (local / "payload").exists(),
+              f"a malformed line refuses the payload, and the line is not shown: {code}")
+        code, said = run(*base[:-1], str(moved), "--secrets-env", str(secrets(tmp)))
+        check(str(code).startswith("payload: REFUSED: the jar's own config names the API of its environments at") and not (local / "payload").exists(), f"a jar and a table that differ refuse the payload: {code}")
+        code, said = run(*base, "--secrets-env", str(tmp / "missing.env"))
+        check("the secrets file cannot be read" in str(code), f"a secrets file that is not there: {code}")
+        short = tmp / "short.env"
+        short.write_text(f"CROWDY_API_ORIGIN={dev}\nCROWDY_ORG_TOKEN=STANDIN-TOKEN-9d2e\nCROWDY_ID_PEPPER=\n")
+        code, said = run(*base, "--secrets-env", str(short))
+        check(str(code).endswith("has no CROWDY_ID_PEPPER") and "STANDIN" not in str(code), f"a key with no value is said to be missing, as before: {code}")
+        # A CK on this machine, for a local plan, by its own flag.
+        code, said = run(*base, "--secrets-env", str(secrets(tmp, origin="http://127.0.0.1:3000")), "--allow-loopback-origin")
+        check(code is None and "at 127.0.0.1, this machine's own address and no tier's (--allow-loopback-origin)" in said, f"a loopback origin with the flag, on a local plan: {code} {said}")
+        equal(mesh.run_record(local)["origin"], {"host": "127.0.0.1", "tier": None, "loopback": True}, "and run.json says it is no tier's")
+        # The in-memory CK is as it was: no secrets file, no tier, and a secrets file passed beside --fake is not read.
+        code, said = run(*base, "--fake")
+        check(code is None and "in-memory CK" in said and "Application API at" not in said, f"--fake needs no secrets file and names no origin: {code} {said}")
+        equal(mesh.run_record(local)["origin"], {"inMemory": True}, "run.json says the CK is in memory")
+        code, said = run(*base, "--fake", "--secrets-env", str(secrets(tmp, origin="https://ck.prod.crowdedkingdoms.com")))
+        check(code is None and "STANDIN" not in (local / "payload" / "crowdy.env").read_text() and "CROWDY_ORG_TOKEN" not in (local / "payload" / "crowdy.env").read_text(),
+              "with --fake a secrets file is neither read nor copied: the servers get the run's own sealing secret alone")
+        kept = "".join((local / name).read_text() for name in ("run.json", "settings.json", "runs.jsonl"))
+
+        # The recipe asks before a machine is made, and again before the servers start.
+        if shutil.which("bash"):
+            marker = tmp / "node-ran"
+            (tmp / "bin").mkdir()
+            (tmp / "bin" / "node").write_text(f"#!/bin/sh\ntouch {marker}\n")
+            (tmp / "bin" / "node").chmod(0o755)
+            recipe = HERE.parent / "mesh-2026-12-02" / "env.sh"
+
+            def recipe_run(secrets_file, call):
+                env = dict(os.environ, PATH=f"{tmp / 'bin'}:{os.environ['PATH']}", OUT=str(tmp / "out"), JAR=str(jar), MOD_CHECKOUT=str(tmp), DIST=str(tmp), SECRETS=str(secrets_file),
+                           COUNTRY_DB=str(tmp / "c.mmdb"), OVH_ENV=str(tmp / "ovh.env"), SSH_PUBKEY=str(tmp / "key.pub"), VERS="true", SIZE="9")
+                (tmp / "out").mkdir(exist_ok=True)
+                result = subprocess.run(["bash", "-c", f'source "{recipe}"; {call}; echo "returned $?"'], env=env, capture_output=True, text=True, timeout=120)
+                seen.extend([result.stdout, result.stderr])
+                return result.stdout + result.stderr
+
+            said = recipe_run(secrets(tmp, origin="https://ck.prod.crowdedkingdoms.com"), "vms_up 1 1")
+            check("secrets-tier: REFUSED" in said and "returned 1" in said and not marker.exists(), f"vms_up with production's file: refused, and no machine is asked for: {said}")
+            said = recipe_run(secrets(tmp, origin="https://ck.prod.crowdedkingdoms.com"), "up_mesh")
+            check("secrets-tier: REFUSED" in said and "returned 1" in said and "up:" not in said, f"up_mesh with production's file: refused before a server is started: {said}")
+            said = recipe_run(secrets(tmp), "vms_up 1 1")
+            check("is dev's (ck.dev.crowdedkingdoms.com)" in said and marker.exists(), f"vms_up with dev's file goes on to the machines: {said}")
+        else:
+            print("     (the recipe's check is not run without bash)")
+
+    # `switches`: the origin each server's log names, against the payload.
+    head = "[12:00:00] [main/INFO]: Loading Minecraft 26.3 with Fabric Loader 0.19.5"
+    at = "[12:00:03] [Server thread/INFO]: Crowded Kingdoms server: app 116176140200192 at {}, identities from {}"
+    live, memory = "org-managed players (org token)", "the in-memory test identity"
+    built = {"fake": False, "origin": {"host": "ck.dev.crowdedkingdoms.com", "tier": "dev"}}
+    logs = {sid: "\n".join([head, at.format(dev, live)]) for sid in ("out", "s0000", "s0001")}
+    lines, problems = mesh.origin_findings(built, logs)
+    check(problems == [] and lines == ["API origin, as the servers' logs name it: ck.dev.crowdedkingdoms.com (dev) on 3, of 3 servers; the payload was built for ck.dev.crowdedkingdoms.com"],
+          f"every server names dev's API: {lines} {problems}")
+    lines, problems = mesh.origin_findings(built, dict(logs, s0000="\n".join([head, at.format("https://ck.prod.crowdedkingdoms.com", live)]), s0001=head, s0002=None))
+    check("s0000: its log names the API at ck.prod.crowdedkingdoms.com, prod's, and the payload was built for ck.dev.crowdedkingdoms.com" in problems
+          and "s0001: its log does not name the API it talks to: it has not taken part in the shared world since its start" in problems and len(problems) == 2,
+          f"a server on another tier's API, and one that names none; a log that was not read is the other checks' to name: {problems}")
+    check("ck.prod.crowdedkingdoms.com (prod) on 1" in lines[0], f"and the line counts them by host: {lines}")
+    lines, problems = mesh.origin_findings({}, dict(logs, s0000="\n".join([head, at.format("https://ck.test.crowdedkingdoms.com", live)]), s0001=head))
+    equal(problems, ["s0000: its log names the API at ck.test.crowdedkingdoms.com, which is test's: this tooling builds a mesh for dev only"],
+          "a run folder from before the guard: another tier's API is still named; a server that names none is not")
+    equal(mesh.origin_findings({}, {"s0000": head, "s0001": head}), ([], []), "a run folder from before, whose logs name nothing: nothing to say")
+    lines, problems = mesh.origin_findings(built, dict(logs, s0000="\n".join([head, at.format(dev, memory)])))
+    equal(problems, ["s0000: says its identities are the in-memory CK's, and the payload is for live CK"], "a server on the in-memory CK under a payload for live CK")
+    fake = {"fake": True, "origin": {"inMemory": True}}
+    lines, problems = mesh.origin_findings(fake, {sid: "\n".join([head, at.format(dev, memory)]) for sid in ("out", "s0000")})
+    check(problems == [] and lines[0].startswith("API origin: the payload is for the in-memory CK, which is on no tier: 2 of 2 servers say their identities are the in-memory CK's"),
+          f"an in-memory mesh: the address its logs name is not talked to: {lines} {problems}")
+    lines, problems = mesh.origin_findings(fake, {"s0000": "\n".join([head, at.format("https://ck.prod.crowdedkingdoms.com", live)])})
+    equal(problems, ["s0000: the payload is for the in-memory CK, and its log says its identities are from org-managed players (org token) at ck.prod.crowdedkingdoms.com"],
+          "a server of an in-memory payload that talks to a live API")
+    with tempfile.TemporaryDirectory() as tmp:
+        local, _ = local_mesh(tmp, logs={sid: "\n".join([head, at.format(dev, live), meter()]) for sid in ("out", "s0000", "s0001")})
+        (local / "run.json").write_text(json.dumps(dict(built, blocks={}, config={})))
+        code, said = run("switches", "--run", str(local))
+        check(code is None and "switches: API origin, as the servers' logs name it: ck.dev.crowdedkingdoms.com (dev) on 3, of 3 servers" in said, f"switches on a local mesh's logs: {code} {said}")
+        (local / "local" / "s0001" / "server.log").write_text("\n".join([head, at.format("https://ck.prod.crowdedkingdoms.com", live), meter()]) + "\n")
+        code, said = run("switches", "--run", str(local), "--json")
+        check(code == 1 and "switches: NOT AS ASKED: s0001: its log names the API at ck.prod.crowdedkingdoms.com, prod's" in said and '"apiOrigin": {"host": "ck.dev.crowdedkingdoms.com"' in said,
+              f"a server on production's API: named, and the exit is 1: {code} {said}")
+
+    # No value of the stand-in secrets file but its origin is in anything that was printed, raised or kept.
+    everything = "\n".join(seen) + kept
+    for key, value in values.items():
+        check(value not in everything, f"{key}'s value was printed or kept")
+    check("STANDIN" not in everything and len(seen) > 60, f"and nothing else of the stand-ins either, in {len(seen)} outputs")
 
 
 def test_hosts():
@@ -2626,6 +2863,7 @@ SECTIONS = {
 }
 # (Added here and not in the line above it: that line is beside one another open change edits.)
 SECTIONS["holdlog"].append(test_unsaved_record)
+SECTIONS["mesh"].append(test_tier_guard)
 
 
 def main(argv=None):
