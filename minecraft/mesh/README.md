@@ -63,7 +63,7 @@ Read "The rules" first. A run starts when its owner says so and says what it may
 | --- | --- |
 | The jar | The mod's server jar as its CI built it (the `jar` job's artifact), its sha256 checked. One jar on every server. The second mesh ran `integration/mesh-load-r5` at 1ddaed1; the mod's `dev` holds all of it since 2026-12-03 |
 | The stage files | `tools/mesh-stages` and `tools/seam-rounds.py` of the jar's own branch (`stages_fetch <branch>`) |
-| The secrets file | `CROWDY_API_ORIGIN`, `CROWDY_APP_ID`, `CROWDY_ORG_TOKEN` (scopes `players:mint`, `players:manage`, `fleet:session`), `CROWDY_ID_PEPPER`, `CROWDY_CLUSTER_SECRET`. Mode 600, outside git |
+| The secrets file | `CROWDY_API_ORIGIN` (dev's: a payload is refused for any other), `CROWDY_APP_ID`, `CROWDY_ORG_TOKEN` (scopes `players:mint`, `players:manage`, `fleet:session`), `CROWDY_ID_PEPPER`, `CROWDY_CLUSTER_SECRET`. Each line `KEY=value` with no `export`, as the mod reads it. Mode 600, outside git |
 | The organization | Managed players and fleet sessions enabled, sign-ins a minute well over the join's 480, room for the new players |
 | A versions command | Prints the tier's versions and service start times, and one line `api-instance <name> <status> ...` for every API instance the tier has |
 | Names nobody has played with | A returning player starts where its record says, not where it joins. `payload --bots N` whitelists `<prefix>1` to `<prefix>N`: join a range no run has used |
@@ -72,6 +72,14 @@ Read "The rules" first. A run starts when its owner says so and says what it may
 
 **Read the tier first, and change nothing.**
 
+- **The secrets file is dev's: `mesh.py secrets-tier --secrets-env $SECRETS`** (`tier_check` in the recipe, which
+  `vms_up` and `up_mesh` run first, so a wrong file is found before a machine is made). The payload writes dev's
+  rules into every server (online-mode off, load accounts), and which tier's API the servers talk to is decided
+  by the file's `CROWDY_API_ORIGIN` alone. So `secrets-tier` and `payload` both refuse a file whose origin is
+  test's or production's whatever is passed, one with no origin, one with a line that is not `KEY=value` (named
+  by its number, never shown), and one whose origin they cannot place. It is the one value read from the file.
+  The tiers' addresses are a table in `mesh.py` (`TIER_HOSTS`) with where each was read, checked at every payload
+  against the addresses the jar's own config names. "Another tier", below.
 - The tier is on. Its versions, with every API instance.
 - `execCallAsPolicy(appId) { requiresPass }` is false. With it on, every hub call a server makes for a player is
   refused.
@@ -492,6 +500,11 @@ each server's folder and otherwise over Tailscale SSH, and changes nothing:
   (`--flag=-Dcrowdedkingdoms.server.refuseTooBigTakes=false` wins over the file); and a server that runs another
   `environment` than the payload wrote, which is one that could not read its config. The config holds no secret
   (the mod keeps its tokens in the environment file); only the keys named here are kept.
+- **The API each server's log names** (`Crowded Kingdoms server: app ... at <origin>, identities from ...`, which
+  the mod writes as it takes part in the shared world). One line: which hosts, on how many servers, and the
+  host the payload was built for (`run.json`'s `origin`). Named as not as asked: a server whose log names
+  another host, another tier's among them; one that names none, which has not taken part; on a payload for the
+  in-memory CK, a server whose identities come from anywhere else.
 
 `--json` adds what each server said.
 
@@ -500,13 +513,35 @@ each server's folder and otherwise over Tailscale SSH, and changes nothing:
 talk to is decided by the secrets file, whose `CROWDY_API_ORIGIN` and `CROWDY_APP_ID` the mod takes before the
 environment's own. The mod's `environment` then decides the rules: on `dev` a server with online-mode off takes
 part in the shared world and load accounts are honoured; on `test` only with `testOfflineMode`; on production
-never, since every player there is verified by Minecraft. So a secrets file of another tier with this payload
-would run dev's rules against that tier, and nothing here would say so: `payload` does not look at the origin,
-and `run.json` does not name it. A mesh as this builds it (offline-mode servers, bots that are load accounts)
-cannot run on production by the mod's own rules, and on test it would need `environment` `test` and
-`testOfflineMode`, which `--config-json` refuses on purpose. Before a mesh on test is ever wanted: a flag that
-names the tier, a payload that refuses a secrets file whose origin is another tier's, and the origin in
-`run.json`. Not built.
+never, since every player there is verified by Minecraft. A secrets file of another tier with this payload would
+run dev's rules against that tier. So, since 2026-12-07, a payload is built only from a secrets file whose
+origin is dev's:
+
+- **What is read.** `CROWDY_API_ORIGIN`, the address, and nothing else of the file: it is read a line at a time
+  as the mod reads it, only that line's value is kept, and of the three keys a server cannot start without only
+  whether they have a value. The file itself is copied to the servers' `crowdy.env`, mode 600, as before. An
+  error names a line by its number and never shows it. The refusal names the origin's host and nothing else.
+- **What dev's origin is.** `TIER_HOSTS` in `mesh.py`: the hosts the mod itself uses for `dev`, `test` and
+  `prod` when its environment file names none (`config/ServerConfig.java`, `defaultEnvironments`, read at
+  `d7dbf23e` on 2026-12-07), which the platform's own table of its tiers has too, and production's bare name.
+  Each payload reads the same addresses out of the jar it ships and is refused when the jar and the table
+  differ, so a table gone stale is found at the payload.
+- **What is refused.** Test's and production's origin, whatever is passed. An address of the platform's domain
+  that the table does not have, and any other host, whatever is passed. No origin. An origin that is not a plain
+  `https://host` address. A line that is not `KEY=value`; an origin line the mod would not read (`export`
+  before the key); two origin lines that differ.
+- **The one override: `payload --allow-loopback-origin`.** For a CK run on this machine, which is on no tier:
+  it takes `localhost` or a loopback address, on a local plan only, and no other address. The in-memory CK
+  (`--fake`) has no secrets file and no tier, and is as it was.
+- **Where it is asked.** `mesh.py secrets-tier --secrets-env FILE` before a machine is made (the recipe's
+  `vms_up`) and before the servers start (`up_mesh`); `payload` itself, before it writes anything; and after a
+  start `switches` reads the API each server's log names. `run.json` keeps the host and the tier (`origin`).
+
+A mesh as this builds it (offline-mode servers, bots that are load accounts) cannot run on production by the
+mod's own rules, and on test it would need `environment` `test` and `testOfflineMode`, which `--config-json`
+refuses on purpose. A mesh on test would be a change to this guard, made on purpose, with the tier named.
+`managed_players.py` reads the same file's origin and token by itself and has no such guard yet: it counts or
+deletes players wherever its secrets file points.
 
 **Bots the sign-in line holds, and a full world.** A CrowdyCraft server signs a player in to CK while they log
 in. Since Application API v2.99.0 a sign-in CK cannot take yet stands in a line, and the server turns the joining
