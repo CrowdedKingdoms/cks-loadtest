@@ -8,6 +8,7 @@ The driver is scenario.py's ssh and Reach. The command passes the pair's own log
 python minecraft/regression/regression.py
 python minecraft/regression/regression.py hotbar --west <west-host> --east <east-host> --player SeamWest1126
 python minecraft/regression/regression.py blocks --west <west-host> --east <east-host> --player SeamBlock1207
+python minecraft/regression/regression.py ride --west <west-host> --east <east-host> --player SeamRide1207
 python minecraft/regression/regression.py all --west <west-host> --east <east-host> --player SeamWest1126
 ```
 
@@ -54,4 +55,21 @@ Cleanup runs only after those reads succeed. The west server runs `console setbl
 ```bash
 python minecraft/regression/regression.py blocks --west <west-host> --east <east-host>
 python minecraft/regression/regression.py blocks --west <west-host> --east <east-host> --player SeamBlock1207
+```
+
+## ride
+
+One Seam player rides a horse from the west server to the east server. The line is block x = 2000. Their saved place is x = 1900, y = 100, z = -30, so logging in does not hand them across. A brand-new player has record version 0, so that relocate is ignored and they log in at world spawn (about x = -4.5, z = 8.5). That is still west of the line. When the login is not near x = 1900 and z = -30, `tp` puts them at x = 1990, z = -30, and the run requires that stand before `mount`. The client step is `client <name> 25565` inside the west server. The headless client stays in that process.
+
+`mount <name> minecraft:horse saddle tame` creates the horse at the player's feet and seats them. `fly` then rides them (0.2158 blocks a tick) to x = 2012. The dev scenarios name the type `minecraft:horse`. No blocks are placed, and the run does not send `forceload`.
+
+On this pair the cross is a relay handoff. The west log must show `Crowded Kingdoms cluster: <name> (riding a minecraft:horse) crossed into` and `handed on` and `by the relay`, and `Headless client <name> reached 2012`. The east log must show `Crowded Kingdoms cluster: <name> plays on` with `(transferred` and `with the vehicle they rode`. After the handoff, `things minecraft:horse` on each server must show that horse's UUID with `riders: <name>` only on the east. The same UUID must not still be on the west.
+
+The run fails if the west log shows `Headless client <name>: disconnected:` during the ride, or either log shows `<name> moved too quickly!` or `<name> moved wrongly!`, or `could not get on the`, or they arrive on foot (the east line lacks the vehicle, or a log says `arrive on foot`), or the horse UUID is still on the west. The player's `quit` is sent after those checks.
+
+`--player` defaults to SeamRide1207 when neither `--player` nor `SEAM_PLAYER` is set. `all` still needs a player, because it also runs hotbar, move, and blocks.
+
+```bash
+python minecraft/regression/regression.py ride --west <west-host> --east <east-host>
+python minecraft/regression/regression.py ride --west test-mc-p5-4 --east test-mc-p5-5 --player SeamRide1207
 ```
