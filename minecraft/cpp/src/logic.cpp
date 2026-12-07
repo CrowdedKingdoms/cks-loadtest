@@ -240,6 +240,14 @@ ToldAway readToldAway(const std::string& text) {
     out.what = Told::TooMuchWaiting;
     return out;
   }
+  if (text.find("Your game from before is still being saved on this server") != std::string::npos) {
+    out.what = Told::EarlierSaving;
+    return out;
+  }
+  if (text.find("Another game of yours is still joining this server") != std::string::npos) {
+    out.what = Told::StillJoining;
+    return out;
+  }
   if (text.find("The shared world is busy") != std::string::npos) out.what = Told::Busy;
   return out;
 }
@@ -391,6 +399,8 @@ std::string formatStats(const FleetStats& s) {
   field("full_stopped", s.fullStopped);
   field("full_waiting", s.fullWaiting);
   field("told_too_much_waiting", s.toldTooMuchWaiting);
+  field("told_earlier_saving", s.toldEarlierSaving);
+  field("told_still_joining", s.toldStillJoining);
   field("told_too_big", s.toldTooBig);
   field("told_too_much", s.toldTooMuch);
   field("told_take_refused", s.toldTakeRefused);
