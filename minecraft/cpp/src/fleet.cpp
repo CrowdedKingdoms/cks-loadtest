@@ -39,6 +39,7 @@ struct Cmd {
     ActivityFlow,
     ActivityPoints,
     ConnectRetries,
+    FullRetry,
     Hazards,
     Rise
   };
@@ -275,6 +276,9 @@ struct Fleet::Worker {
           break;
         case Cmd::Kind::ConnectRetries:
           shared.connectRetries = static_cast<int>(cmd.a);
+          break;
+        case Cmd::Kind::FullRetry:
+          shared.fullRetrySeconds = static_cast<int>(cmd.a);
           break;
         case Cmd::Kind::Hazards:
           shared.hazardsOn = cmd.on;
@@ -573,6 +577,14 @@ void Fleet::setConnectRetries(int most) {
   }
 }
 
+void Fleet::setFullRetry(int seconds) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::FullRetry);
+    cmd.a = seconds;
+    w->push(std::move(cmd));
+  }
+}
+
 void Fleet::setHazards(bool on) {
   for (auto& w : workers_) {
     Cmd cmd = cmdOf(Cmd::Kind::Hazards);
@@ -652,6 +664,21 @@ FleetStats Fleet::stats() {
   s.respawns = c.respawns.load(std::memory_order_relaxed);
   s.crossings = c.crossings.load(std::memory_order_relaxed);
   s.connectRetries = c.connectRetries.load(std::memory_order_relaxed);
+  s.lineTold = c.lineTold.load(std::memory_order_relaxed);
+  s.lineWaiting = static_cast<uint64_t>(std::max<int64_t>(0, c.lineWaiting.load(std::memory_order_relaxed)));
+  s.lineIn = c.lineIn.load(std::memory_order_relaxed);
+  s.lineWaitedSeconds = c.lineWaitedSeconds.load(std::memory_order_relaxed);
+  s.lineWaitedSecondsMax = c.lineWaitedSecondsMax.load(std::memory_order_relaxed);
+  s.busyTold = c.busyTold.load(std::memory_order_relaxed);
+  s.fullTold = c.fullTold.load(std::memory_order_relaxed);
+  s.fullStopped = c.fullStopped.load(std::memory_order_relaxed);
+  s.fullWaiting = static_cast<uint64_t>(std::max<int64_t>(0, c.fullWaiting.load(std::memory_order_relaxed)));
+  s.toldTooBig = c.toldTooBig.load(std::memory_order_relaxed);
+  s.toldTooMuch = c.toldTooMuch.load(std::memory_order_relaxed);
+  s.toldTakeRefused = c.toldTakeRefused.load(std::memory_order_relaxed);
+  s.toldUnsaved = c.toldUnsaved.load(std::memory_order_relaxed);
+  s.toldSavedAgain = c.toldSavedAgain.load(std::memory_order_relaxed);
+  s.actRefusedTold = c.actRefusedTold.load(std::memory_order_relaxed);
   s.stuckNow = static_cast<uint64_t>(std::max<int64_t>(0, c.stuckNow.load(std::memory_order_relaxed)));
   s.stuckTotal = c.stuckTotal.load(std::memory_order_relaxed);
   for (size_t kind = 0; kind < static_cast<size_t>(kHazKinds); kind++) s.hazAvoided[kind] = c.hazAvoided[kind].load(std::memory_order_relaxed);

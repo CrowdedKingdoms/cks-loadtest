@@ -46,6 +46,8 @@ class Fleet {
   void setActivityFlow(double share);
   // How many times a bot that has never been in the world connects again. 0: it ends.
   void setConnectRetries(int most);
+  // A bot told the shared world is full joins again after so many seconds. 0: it stops, and is counted as told.
+  void setFullRetry(int seconds);
   // Whether walking bots keep off lava, fire, long drops and the rest.
   void setHazards(bool on);
   // With hazards on: how many blocks up a walking bot goes in one step. 0: any height.

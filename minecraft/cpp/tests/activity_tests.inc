@@ -1174,6 +1174,133 @@ static void testItemsRole() {
 
 // 400 bots, each on a world with blocks, an inventory and a cow, every role in use at the
 // highest rate: the tick pass stays under the tick.
+// The system chat packet: a text component, then whether it goes above the hotbar. `styled` sends the words as a
+// compound with a colour, as a server's chat line is; else as a literal.
+static void sendSystemChat(Peer& p, const std::string& words, bool overlay, bool styled = false) {
+  Buf b;
+  auto str = [&](const std::string& s) {
+    b.wU16(static_cast<uint16_t>(s.size()));
+    b.wRaw(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+  };
+  if (styled) {
+    b.wU8(10);
+    b.wU8(8);
+    str("text");
+    str(words);
+    b.wU8(8);
+    str("color");
+    str("yellow");
+    b.wU8(0);
+  } else {
+    b.wU8(8);
+    str(words);
+  }
+  b.wBool(overlay);
+  sendPacket(p, pid(CbPlay::SYSTEM_CHAT), b);
+}
+
+// What a CrowdyCraft server tells a player whose record is not saved, word for word (its cluster/UnsavedRecord).
+static void testToldInPlayWords() {
+  check(readToldInPlay("You carry too much to save: 1,184 KB, and the limit is 1,024 KB. Written books weigh the most. Until your things are saved, "
+                       "you can't use chests, place blocks, pick anything up, or cross to another server, and nobody can pick up what you throw. "
+                       "Throw things down until the chat says your things are saved. Once they are saved, anyone can pick up what you threw.") == ToldPlay::TooBig,
+        "told in play: the record is too big");
+  check(readToldInPlay("You carry too much. Throw things down first.") == ToldPlay::TooMuch, "told in play: stopped, too much");
+  check(readToldInPlay("You carry too much. Get off, or throw things down first.") == ToldPlay::TooMuch, "told in play: stopped, too much, riding");
+  check(readToldInPlay("You carry too much to pick that up. Throw things down first.") == ToldPlay::TakeRefused, "told in play: a thing left lying");
+  check(readToldInPlay("You carry too much to pick that up. Get off, or throw things down first.") == ToldPlay::TakeRefused, "told in play: a thing left lying, riding");
+  check(readToldInPlay("Your things could not be saved just now, so nothing moved. Try again in a moment.") == ToldPlay::Unsaved, "told in play: not saved just now");
+  check(readToldInPlay("Your things are saved again.") == ToldPlay::SavedAgain, "told in play: saved again");
+  for (const char* other : {"", "Load2 joined the game", "multiplayer.player.joined", "This opens your ender chest only while you carry too much to save. Use an ender chest block.",
+                            "<Load2> You carry too much. Throw things down first.", "The shared world is full right now."}) {
+    check(readToldInPlay(other) == ToldPlay::Other, std::string("told in play: none of them: ") + other);
+  }
+}
+
+// A bot the server stops because its record is not saved: the refusal is counted as refused, as before, and
+// as one the bot was told about; a refusal with no words before it is not. What it is told is counted by kind.
+static void testToldInPlay() {
+  int port = 0;
+  int lst = listenEphemeral(port);
+  Fleet fleet(1);
+  fleet.start();
+  fleet.setActivityRate(600);
+  uint16_t dirt = stateOf("dirt");
+  ChunkPlan plan;
+  plan.top = dirt;
+  ActionPeer a;
+  joinFlat(fleet, port, lst, a, "Heavy1", plan, {{itemOf("cobblestone"), 2}});
+  Counts before = countsNow();
+  Counters& c = counters();
+  uint64_t tooBig0 = c.toldTooBig.load(), tooMuch0 = c.toldTooMuch.load(), take0 = c.toldTakeRefused.load(), unsaved0 = c.toldUnsaved.load(),
+           again0 = c.toldSavedAgain.load(), told0 = c.actRefusedTold.load();
+  fleet.setActivity(parseActivity("blocks=1"));
+
+  // 1. A dig the server refuses and says nothing about: refused, and not one the bot was told about.
+  Sent s;
+  check(nextAction(a, {pid(SbPlay::PLAYER_ACTION), pid(SbPlay::USE_ITEM_ON)}, kPatienceMs, s) && s.id == pid(SbPlay::PLAYER_ACTION), "told in play: no dig");
+  Reader start(s.body.data(), s.body.size());
+  start.var();
+  BlockPos dug = unpackBlockPos(start.i64());
+  sendAck(a.p, 1);
+  check(nextAction(a, {pid(SbPlay::PLAYER_ACTION)}, kPatienceMs, s), "told in play: no stop for the dig");
+  sendBlock(a.p, dug, dirt);
+  sendAck(a.p, 2);
+  waitFor([&] { return countsNow().refused[1] - before.refused[1] == 1; }, kPatienceMs, "told in play: a dig refused with no words");
+  check(c.actRefusedTold.load() == told0, "told in play: a refusal with no words counted as told");
+
+  // 2. The record is found too big: the chat line, as the server styles it. Nothing is stopped by it.
+  sendSystemChat(a.p, "You carry too much to save: 1,184 KB, and the limit is 1,024 KB. Written books weigh the most. Until your things are saved, "
+                      "you can't use chests, place blocks, pick anything up, or cross to another server, and nobody can pick up what you throw. "
+                      "Throw things down until the chat says your things are saved. Once they are saved, anyone can pick up what you threw.", false, true);
+  waitFor([&] { return c.toldTooBig.load() - tooBig0 == 1; }, kPatienceMs, "told in play: the chat line that the record is too big");
+
+  // 3. A build the server does not make, with the words above the hotbar: refused, and told.
+  for (int tries = 0; tries < 4; tries++) {
+    check(nextAction(a, {pid(SbPlay::PLAYER_ACTION), pid(SbPlay::USE_ITEM_ON)}, kPatienceMs, s), "told in play: no action after the chat line");
+    if (s.id == pid(SbPlay::USE_ITEM_ON)) break;
+    // A dig comes first when the turn is a dig's: let it be, and settle it as made.
+    Reader dig(s.body.data(), s.body.size());
+    uint32_t action = dig.var();
+    BlockPos at = unpackBlockPos(dig.i64());
+    dig.u8();
+    uint32_t seq = dig.var();
+    if (action == static_cast<uint32_t>(kActionStopDestroy)) sendBlock(a.p, at, 0);
+    sendAck(a.p, static_cast<int>(seq));
+  }
+  check(s.id == pid(SbPlay::USE_ITEM_ON), "told in play: the bot does not build");
+  Reader use(s.body.data(), s.body.size());
+  use.var();
+  BlockPos on = unpackBlockPos(use.i64());
+  use.var();
+  use.f32();
+  use.f32();
+  use.f32();
+  use.u8();
+  use.u8();
+  uint32_t useSeq = use.var();
+  uint64_t refusedBefore = countsNow().refused[1];
+  sendSystemChat(a.p, "You carry too much. Throw things down first.", true);
+  sendBlock(a.p, BlockPos{on.x, on.y + 1, on.z}, 0);
+  sendAck(a.p, static_cast<int>(useSeq));
+  waitFor([&] { return countsNow().refused[1] - refusedBefore == 1; }, kPatienceMs, "told in play: the build refused");
+  waitFor([&] { return c.actRefusedTold.load() - told0 == 1; }, kPatienceMs, "told in play: the refused build counted as told");
+  check(c.toldTooMuch.load() - tooMuch0 == 1, "told in play: the words above the hotbar counted");
+
+  // 4. The other words, and words that are none of them.
+  sendSystemChat(a.p, "You carry too much to pick that up. Throw things down first.", true);
+  sendSystemChat(a.p, "Your things could not be saved just now, so nothing moved. Try again in a moment.", true);
+  sendSystemChat(a.p, "Load2 joined the game", false, true);
+  sendSystemChat(a.p, "Your things are saved again.", false, true);
+  waitFor([&] { return c.toldSavedAgain.load() - again0 == 1; }, kPatienceMs, "told in play: saved again");
+  check(c.toldTakeRefused.load() - take0 == 1 && c.toldUnsaved.load() - unsaved0 == 1 && c.toldTooBig.load() - tooBig0 == 1 && c.toldTooMuch.load() - tooMuch0 == 1,
+        "told in play: each kind counted once: " + formatStats(fleet.stats()));
+  fleet.stopAll();
+  fleet.stop();
+  ::close(a.p.fd);
+  ::close(lst);
+}
+
 static void testFourHundredActive() {
   const int kBots = 400;
   int port = 0;

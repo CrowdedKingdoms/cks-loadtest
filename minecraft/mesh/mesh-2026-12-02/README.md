@@ -28,4 +28,6 @@ machine, at every look and after the stop.
 
 `seamdir.py` and `extras.py` were run again from here on the run's kept logs and gave the run's own figures. The
 functions of `env.sh` are the run's with its paths taken out; the file was sourced after that change and not run
-against machines.
+against machines. Two things were added on 2026-12-06 for the next mesh, and neither ran in this one:
+`PAYLOAD_EXTRA`, more flags for `payload_mesh` (empty unless set, which is the payload this run had), and the
+`mesh.py switches` line in `up_mesh`.
