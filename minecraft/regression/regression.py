@@ -163,7 +163,7 @@ def main(argv=None):
     if ADDRESS.search(args.west) or ADDRESS.search(args.east):
         print("pass tailscale host names, not addresses", file=sys.stderr)
         return 2
-    if not args.player.lower().startswith("seam"):
+    if re.fullmatch(r"Seam[A-Za-z0-9_]{1,12}", args.player) is None:
         print("use an existing Seam test player (--player or SEAM_PLAYER)", file=sys.stderr)
         return 2
     print(f"pair west={args.west} east={args.east} player={args.player}", flush=True)

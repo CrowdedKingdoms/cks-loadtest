@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 
-from scenario import Reach
+from scenario import Reach, isolate_steps
 
 # hotbar.0 through hotbar.8, one each. The replacement is not one of these.
 FILLED = (
@@ -72,6 +72,10 @@ def run(session):
     connected = False
     print("filled:", ", ".join(f"hotbar.{index}={item}" for index, item in enumerate(FILLED)), flush=True)
     print(f"replacement: hotbar.{CHANGED}={REPLACEMENT}", flush=True)
+    # An earlier run's unread steps would hold this run up or play into it. Clear the west file before the first step.
+    problem = isolate_steps(session.reach, [session.west])
+    if problem:
+        raise session.Failure(_redact(problem))
     try:
         # Drop a client left from an earlier run, then answer the age gate before this login. The saved place is on
         # this side of the line: a login whose place is on the east is transferred at once, and that is not the
@@ -79,8 +83,9 @@ def run(session):
         session.step(f"quit {name}")
         session.step(f"age {name} 1990-04")
         session.step(f"relocate {name} 1900 100 {STAND_Z}")
-        session.step(f"client {name} {PORT}")
+        # Set before the client step is sent, so a login that times out inside that step is still quit.
         connected = True
+        session.step(f"client {name} {PORT}")
         session.wait(lambda text: f"Headless client {name}: playing on " in text, 60, f"{name} did not finish logging in")
         # clear needs the player online, so it follows the login.
         session.step(f"console clear {name}")
@@ -279,6 +284,10 @@ class _East:
         self.Failure = session.Failure
         self.reach = Reach(session.reach.run, {}, log=EAST_LOG, steps=EAST_STEPS)
         self.server = session.east
+        # Clear the east file before its first step, so the last run's unread steps are not still in it.
+        problem = isolate_steps(self.reach, [self.server])
+        if problem:
+            raise self.Failure(_redact(problem))
         try:
             self.offset = self.reach.log_size(self.server)
         except RuntimeError as error:
