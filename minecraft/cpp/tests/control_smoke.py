@@ -35,8 +35,8 @@ STATS_KEYS = [
      for what in ("sent", "ok", "refused")] + [
     "act_skipped_no_item", "act_skipped_no_target", "act_items_picked", "act_escapes",
     "connect_retries", "line_told", "line_waiting", "line_in", "line_waited_s", "line_waited_s_max",
-    "busy_told", "full_told", "full_stopped", "full_waiting",
-    "told_too_big", "told_too_much", "told_take_refused", "told_unsaved", "told_saved_again", "act_refused_told",
+    "busy_told", "full_told", "full_stopped", "full_waiting", "told_too_much_waiting",
+    "told_too_big", "told_too_much", "told_take_refused", "told_unsaved", "told_saved_again", "told_still_crossing", "told_stop_unknown", "act_refused_told",
     "stuck_now", "stuck_total",
 ] + ["haz_avoided_%s" % kind
      for kind in ("lava", "fire", "magma", "cactus", "berry", "powder_snow", "drop", "water", "rise")] + [

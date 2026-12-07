@@ -61,6 +61,11 @@ SIGN_IN_REFUSED = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*Crowded Kingdoms refused (
 # A joining player told the shared world is full: the app at its compute ceiling (the mod's PR 127), or the
 # organization at its player limit.
 TOLD_FULL = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*\]: (\S+) \([^)]*\) lost connection: The shared world is full")
+# A player disconnected by the server that holds their connection while it moves them to the next server, because
+# their game left more waiting than it holds (the mod's PR 136): for one player, or for all the players it is
+# moving at once, when theirs was the most.
+TOO_MUCH_WAITING = re.compile(r"^\[(\d\d:\d\d:\d\d)\].*Crowded Kingdoms cluster: while (\S+) was switched to \S+, (\d+) packets of their game waited, (\d+) bytes "
+                              r"as they came, and the next was \d+ bytes: more than is held for (one player|all players)")
 # A server begins to miss the p95 line at about this many players (the full mesh of 2026-12-01: 7.6% of the lines at
 # 80 to 84 players, 22.9% at 85 or more, 2 of 26,060 under 70).
 MANY_PLAYERS = 80
@@ -269,6 +274,20 @@ def turned_away(text, start="00:00:00", end="99:99:99"):
     return out
 
 
+def too_much_waiting(text, start="00:00:00", end="99:99:99"):
+    """What a server's log says of players it disconnected for what their game left waiting while it moved them to the
+    next server: {"one": {name: times, their own bound}, "all": {name: times, the bound for all players}, "bytes":
+    [the bytes that had waited, one a time]}."""
+    out = {"one": collections.Counter(), "all": collections.Counter(), "bytes": []}
+    for line in text.splitlines():
+        if "was switched to" in line and "more than is held for" in line:
+            found = TOO_MUCH_WAITING.match(line)
+            if found and start <= found.group(1) <= end:
+                out["one" if found.group(5) == "one player" else "all"][found.group(2)] += 1
+                out["bytes"].append(int(found.group(4)))
+    return out
+
+
 # A player whose record CK does not have as it is now (cks-minecraft-mod PR 122), by the server's own lines: the
 # record found too big (said once as the state begins), a give that waited too long for a save, no save for want of
 # a session; and what came back to them out of containers and was taken back out of the world as it began.
@@ -361,6 +380,7 @@ def read_window(grid, folder, start, end):
                "switches": mesh.switch_said(mesh.since_start(text)),
                "switchesInWindow": mesh.switch_said("\n".join(line for line in text.splitlines() if "as itself" in line and start <= line[1:9] <= end)),
                "turnedAway": turned_away(text, start, end),
+               "tooMuchWaiting": too_much_waiting(text, start, end),
                "unsaved": unsaved_players(text, start, end),
                "tokenExpired": sum(1 for line in text.splitlines() if "app token expired" in line and start <= line[1:9] <= end),
                "lookupsFailed": sum(1 for line in text.splitlines() if "Could not resolve hostname" in line and start <= line[1:9] <= end)}
@@ -779,6 +799,21 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None, record=Non
     out.append(f"- **joins told the shared world is full: {sum(full.values()):,} of {len(full):,} player(s)**"
                + (f", one player at the most {most_often(full)}" if full else "") + " (the app at its compute ceiling, or the organization at its player limit; "
                "`hubs full` below counts the calls)")
+    # Players a server disconnected for what their game left waiting while it moved them to the next server (the
+    # relay's bound, the mod's PR 136). A bot's own traffic does that, not the mesh: it should read 0, and the load
+    # clients count the same as `told_too_much_waiting`.
+    one, every = collections.Counter(), collections.Counter()
+    waited = []
+    for r in everyone.values():
+        much = r.get("tooMuchWaiting") or {"one": {}, "all": {}, "bytes": []}
+        one.update(much["one"])
+        every.update(much["all"])
+        waited += much["bytes"]
+    out.append(f"- **players disconnected for what their game left waiting while a server moved them on: {sum(one.values()) + sum(every.values()):,} time(s), "
+               f"{len(set(one) | set(every)):,} player(s)** (past their own bound {sum(one.values()):,}, past the bound for all players and theirs the most "
+               f"{sum(every.values()):,}"
+               + (f"; {max(waited):,} bytes had waited at the most; one player at the most {most_often(one + every)}" if waited else "")
+               + "; should read 0: it is the player's own game that sent too much, `told_too_much_waiting` in the load clients' `stats`)")
     # The hubs' calls (hubs[...], since each server started): a hub that could not start, and the app's compute ceiling,
     # at which a player is told the world is full (the mod's PR 127).
     hub_keys = ("hubs.calls", "hubs.told", "hubs.unanswered", "hubs.startFailed", "hubs.full")

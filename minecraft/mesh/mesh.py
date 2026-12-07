@@ -3384,7 +3384,11 @@ def told_line(bots):
     return (f"CK's sign-in line: {show(bots.get('line_waiting', 0))} waiting now, told to wait {show(bots['line_told'])} time(s); {show(got_in)} got in after waiting"
             + (f", {show(round(bots.get('line_waited_s', 0) / got_in, 1))} s on average and {show(bots.get('line_waited_s_max', 0))} s at the longest" if got_in else "")
             + f"; told the world is busy {show(bots.get('busy_told', 0))} time(s); told the world is full {show(bots.get('full_told', 0))} time(s) "
-            f"({show(bots.get('full_stopped', 0))} stopped, {show(bots.get('full_waiting', 0))} waiting to try again)")
+            f"({show(bots.get('full_stopped', 0))} stopped, {show(bots.get('full_waiting', 0))} waiting to try again)"
+            # In play (the load client of 2026-12-07): a bot whose own traffic went over what a server holds for a
+            # player it is moving to the next server is disconnected with words, and joins again as a player would.
+            + (f"; told in play that their game sent more than a server holds for a player it is moving on {show(bots['told_too_much_waiting'])} time(s) (each joins again)"
+               if "told_too_much_waiting" in bots else ""))
 
 
 def unsaved_bots_line(bots):
@@ -3398,7 +3402,14 @@ def unsaved_bots_line(bots):
     return (f"told their record is too big to save {show(bots.get('told_too_big', 0))} time(s); told something was stopped because they carry too much "
             f"{show(bots.get('told_too_much', 0))}, because their things could not be saved just now {show(bots['told_unsaved'])}; told a pick-up was left lying "
             f"{show(bots.get('told_take_refused', 0))}; told their things are saved again {show(bots.get('told_saved_again', 0))}; actions the rule stopped "
-            f"{show(bots.get('act_refused_told', 0))} of {show(refused)} refused (all 0 while the bots carry little and CK takes their saves)")
+            f"{show(bots.get('act_refused_told', 0))} of {show(refused)} refused (all 0 while the bots carry little and CK takes their saves)"
+            # A bot a server had taken on and not yet claimed in CK was stopped in something (the mod's PR 135): it
+            # crossed and acted in the same half second, as the bots do; the action is refused once and made again.
+            + (f"; told they were still crossing, so nothing moved {show(bots['told_still_crossing'])}" if "told_still_crossing" in bots else "")
+            # A stop said in words the load client was not taught is counted, so that a new line of the mod's is seen.
+            + ((f"; TOLD SOMETHING WAS STOPPED IN WORDS THE LOAD CLIENT DOES NOT KNOW {show(bots['told_stop_unknown'])} time(s): a new line of the mod's, teach the client "
+                "(`readToldInPlay`); its journal has the words" if bots["told_stop_unknown"] else "; told of a stop in words the load client does not know 0")
+               if "told_stop_unknown" in bots else ""))
 
 
 def closed_bots(run, mesh):

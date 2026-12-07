@@ -551,11 +551,14 @@ static void testStatsFormat() {
   s.fullTold = 87;
   s.fullStopped = 88;
   s.fullWaiting = 89;
+  s.toldTooMuchWaiting = 90;
   s.toldTooBig = 91;
   s.toldTooMuch = 92;
   s.toldTakeRefused = 93;
   s.toldUnsaved = 94;
   s.toldSavedAgain = 95;
+  s.toldStillCrossing = 98;
+  s.toldStopUnknown = 97;
   s.actRefusedTold = 96;
   s.stuckNow = 52;
   s.stuckTotal = 53;
@@ -571,8 +574,8 @@ static void testStatsFormat() {
                      "act_items_sent=15 act_items_ok=25 act_items_refused=35 "
                      "act_skipped_no_item=41 act_skipped_no_target=42 act_items_picked=43 act_escapes=44 "
                      "connect_retries=51 line_told=81 line_waiting=82 line_in=83 line_waited_s=84 line_waited_s_max=85 "
-                     "busy_told=86 full_told=87 full_stopped=88 full_waiting=89 "
-                     "told_too_big=91 told_too_much=92 told_take_refused=93 told_unsaved=94 told_saved_again=95 act_refused_told=96 "
+                     "busy_told=86 full_told=87 full_stopped=88 full_waiting=89 told_too_much_waiting=90 "
+                     "told_too_big=91 told_too_much=92 told_take_refused=93 told_unsaved=94 told_saved_again=95 told_still_crossing=98 told_stop_unknown=97 act_refused_told=96 "
                      "stuck_now=52 stuck_total=53 "
                      "haz_avoided_lava=61 haz_avoided_fire=62 haz_avoided_magma=63 haz_avoided_cactus=64 haz_avoided_berry=65 "
                      "haz_avoided_powder_snow=66 haz_avoided_drop=67 haz_avoided_water=68 haz_avoided_rise=70 haz_retreats=69";
@@ -592,7 +595,7 @@ static void testStatsFormat() {
     check(value == "0", "formatStats: a value that is not a number: " + value);
     fields++;
   }
-  check(fields == 13 + 15 + 4 + 3 + 9 + 6 + 10, "formatStats: " + std::to_string(fields) + " fields");
+  check(fields == 13 + 15 + 4 + 3 + 10 + 8 + 10, "formatStats: " + std::to_string(fields) + " fields");
   for (int role = 0; role < kRoles; role++) {
     check(std::string(roleName(static_cast<Role>(role))) == kRoleNames[role], "role names");
   }
@@ -1731,8 +1734,11 @@ static void testToldAwayWords() {
   check(told.what == Told::Busy && told.waitSeconds == 0, "told: busy, no place named");
   for (const char* other : {"", "You are not white-listed on this server!", "Could not read your place in the shared world. Try again in a moment.",
                             "Server closed", "Join again in about 40 seconds"}) {
-    check(readToldAway(other).what == Told::Other, std::string("told: not one of the three: ") + other);
+    check(readToldAway(other).what == Told::Other, std::string("told: not one of them: ") + other);
   }
+  // In play: the relay's words to a player whose game sent more than it holds while it moved them on.
+  check(readToldAway("Your game sent more than this server holds for a player it is moving to the next server. Join again to carry on.").what == Told::TooMuchWaiting,
+        "told: more than a server holds for a player it is moving on");
   // Never sooner than told, and at most five seconds later.
   check(lineWaitTicks(40, 0.0) == 800 && lineWaitTicks(40, 0.999999) < 800 + kLineLateTicks + 1 && lineWaitTicks(40, 0.5) == 850, "told: the wait in ticks");
   check(lineWaitTicks(0, 0.0) == 20, "told: a wait of nothing is still a second");
@@ -1941,9 +1947,30 @@ static void testToldAway() {
   ::close(busy.fd);
   check(fleet.stats().busyTold == 1 && c.connectRetries.load() == retries0 + 1, "told: busy counted: " + formatStats(fleet.stats()));
 
+  // In play, told its game sent more than a server holds for a player it is moving to the next server (the relay's
+  // bound, cks-minecraft-mod PR 136): counted as told, and the bot joins again after a moment, as a player would.
+  // A rejoin, not a failure, and no connect retry.
+  uint64_t rejoinsBefore = c.rejoins.load();
+  uint64_t retriesBefore = c.connectRetries.load();
+  const std::string much = "Your game sent more than this server holds for a player it is moving to the next server. Join again to carry on.";
+  Buf words;
+  words.wU8(8);
+  words.wU16(static_cast<uint16_t>(much.size()));
+  words.wRaw(reinterpret_cast<const uint8_t*>(much.data()), much.size());
+  sendPacket(room, pid(CbPlay::DISCONNECT), words);
+  waitFor([&] { return journalCount("Full2 told its game sent more than a server holds for a player it is moving on: joins again") == 1; }, kPatienceMs,
+          "told: too much waiting, said in the journal");
+  ::close(room.fd);
+  stats = fleet.stats();
+  check(stats.toldTooMuchWaiting == 1 && stats.closed == 1 && c.rejoins.load() == rejoinsBefore + 1 && c.connectRetries.load() == retriesBefore,
+        "told: too much waiting is counted, is a rejoin and no failure: " + formatStats(stats));
+  Peer rejoined;
+  rejoined.fd = acceptWithin(lst, kPatienceMs);
+  if (rejoined.fd < 0) fail("told: the bot told it sent too much did not join again");
+
   fleet.stop();
   ::close(third.fd);
-  ::close(room.fd);
+  ::close(rejoined.fd);
   ::close(lst);
 }
 

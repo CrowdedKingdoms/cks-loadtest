@@ -1516,6 +1516,11 @@ def test_look():
                     "told the world is full 7 time(s) (7 stopped, 0 waiting to try again)", "a look says how many bots wait in the line, how long the wait was, and how many were told full")
     check("got in after waiting;" in mesh.told_line(dict(told, line_in=0)), "nobody in yet: no average of nothing")
     equal(mesh.told_line(bots), "", "a load client from before has no such counts, and the look has no such line")
+    # Told in play that their game sent more than a server holds for a player it is moving on (the load client of 2026-12-07, the mod's PR 136).
+    check(mesh.told_line(dict(told, told_too_much_waiting=3)).endswith("(7 stopped, 0 waiting to try again); told in play that their game sent more than a server holds for a "
+                                                                       "player it is moving on 3 time(s) (each joins again)"),
+          f"a look says how many bots were told their game sent too much while crossing: {mesh.told_line(dict(told, told_too_much_waiting=3))}")
+    check("moving on" not in mesh.told_line(told), "a load client from before that has no such words in the line")
     # What the bots were told in play of a record that is not saved (the load client of 2026-12-07).
     unsaved = dict(told, act_blocks_refused=14, act_items_refused=22, act_items_picked=9, told_too_big=1, told_too_much=11, told_take_refused=2, told_unsaved=12, told_saved_again=0, act_refused_told=18)
     lines = mesh.look_lines(dict(first, bots=unsaved), {})
@@ -1523,6 +1528,12 @@ def test_look():
                     "their things could not be saved just now 12; told a pick-up was left lying 2; told their things are saved again 0; actions the rule stopped 18 of 36 refused "
                     "(all 0 while the bots carry little and CK takes their saves)", "a look says what the bots were told of the rule, and how many refused actions it stopped")
     equal((mesh.unsaved_bots_line(told), len(mesh.look_lines(dict(first, bots=told), {}))), ("", len(lines) - 1), "a load client from before that has no such line")
+    # A stop said in words the load client does not know (a new line of the mod's) is counted and said loudly.
+    check(mesh.unsaved_bots_line(dict(unsaved, told_stop_unknown=0)).endswith("; told of a stop in words the load client does not know 0"), "no unknown stop: said as 0")
+    check("; told they were still crossing, so nothing moved 31; told of a stop in words the load client does not know 0" in mesh.unsaved_bots_line(dict(unsaved, told_still_crossing=31, told_stop_unknown=0)),
+          "a look says how many bots were stopped while still crossing (the mod's PR 135)")
+    check("TOLD SOMETHING WAS STOPPED IN WORDS THE LOAD CLIENT DOES NOT KNOW 4 time(s): a new line of the mod's, teach the client" in mesh.unsaved_bots_line(dict(unsaved, told_stop_unknown=4)),
+          "an unknown stop is not passed over: the look says to teach the client")
     gone = dict(later, api={"api-1": "ReadyForClients", "api-2": "Offline"})
     check(any("CHANGED since the first look (t0): went: api-2" in line for line in mesh.look_lines(gone, {"first": first, "last": later})), "and one that went")
     same = dict(later, seconds=360.0, api=first["api"])
@@ -1641,6 +1652,20 @@ def test_holdlog():
                      "[12:00:07] [Server thread/INFO]: Load10 (0992312c-c078-3fb3-907d-03a0edcf65ef) lost connection: The shared world is full right now. There is room when other players leave. Join again later.",
                      away("11:59:00", "Load4", 9, 20)]
             got = holdlog.turned_away("\n".join(joins), "12:00:00", "12:00:59")
+            # Players a server disconnected for what their game left waiting while it moved them on (the mod's PR 136).
+            relay = ["[12:00:09] [Netty Epoll Server IO #3/WARN]: Crowded Kingdoms cluster: while Load11 was switched to s0001, 5 packets of their game waited, 1025020 bytes as they "
+                     "came, and the next was 205004 bytes: more than is held for one player (4000 packets, 1048576 bytes; 16777216 bytes for all players). They are disconnected, "
+                     "and what waited is let go",
+                     "[12:00:11] [Netty Epoll Server IO #1/WARN]: Crowded Kingdoms cluster: while Load12 was switched to s0001, 6 packets of their game waited, 1028110 bytes as they "
+                     "came, and the next was 0 bytes: more than is held for all players, and theirs was the most (4000 packets, 1048576 bytes; 16777216 bytes for all players). "
+                     "They are disconnected, and what waited is let go",
+                     "[11:58:00] [Netty Epoll Server IO #1/WARN]: Crowded Kingdoms cluster: while Load13 was switched to s0001, 1 packets of their game waited, 10 bytes as they "
+                     "came, and the next was 9000000 bytes: more than is held for one player (4000 packets, 1048576 bytes; 16777216 bytes for all players). They are disconnected, "
+                     "and what waited is let go"]
+            much = holdlog.too_much_waiting("\n".join(relay), "12:00:00", "12:00:59")
+            equal((dict(much["one"]), dict(much["all"]), much["bytes"]), ({"Load11": 1}, {"Load12": 1}, [1025020, 1028110]),
+                  "a server's own lines of players it disconnected for what their game left waiting while it moved them on; one outside the window is not counted")
+            joins = joins + relay
             equal((dict(got["held"]), dict(got["lined"]), sorted(got["waits"]), got["ahead"], dict(got["busy"]), dict(got["full"])),
                   ({"Load5": 1}, {"Load6": 1, "Load7": 3}, [54, 58, 60, 60], 601, {"Load8": 1}, {"Load10": 2}),
                   "a server's own lines of joins it could not take at once: held, turned away with a place, busy, full; another refusal and a line outside the window are neither")
@@ -1693,6 +1718,8 @@ def test_holdlog():
                   "(a player who waits as told is turned away once or twice); turned away busy with no place 1 of 1 player(s)" in text3,
                   f"the joins the sign-in line held, in the report: {text3[text3.find('- joins CK'):][:500]}")
             check("**joins told the shared world is full: 2 of 1 player(s)**, one player at the most 2 time(s) (Load10)" in text3, "and the joins told the world is full")
+            check("**players disconnected for what their game left waiting while a server moved them on: 2 time(s), 2 player(s)** (past their own bound 1, past the bound for "
+                  "all players and theirs the most 1; 1,028,110 bytes had waited at the most" in text3, f"and the players the relay disconnected for what waited\n{text3[-1500:]}")
             check("hub calls (startFailed: a hub that could not start; full: the app's compute ceiling, where a player is told the world is full; both should read 0): "
                   "calls 15, told 0, unanswered 0, startFailed 0, full 2; servers with a start that failed or the ceiling met: s0000" in text3, f"the hubs' calls: {text3[text3.find('- hub calls'):][:300]}")
             check("stacks players threw (`feat4`): shared 28, kept on their own server's ground because the region was full (`dropKept`) 4, refused 0" in text3, "thrown stacks, and those a full region left where they fell")

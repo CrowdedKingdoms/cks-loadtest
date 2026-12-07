@@ -287,6 +287,8 @@ A CrowdyCraft server (cks-minecraft-mod) signs a player in to Crowded Kingdoms w
 
 A login the server holds while a short wait in the line passes (18 s at the most) is waited out: the bot has no timeout of its own there, and the game's is 30 s.
 
+**Told in play to join again.** A server that is moving a player to the next server holds what their game sends meanwhile, up to a megabyte and 4,000 packets, and disconnects a game that sends more with `Your game sent more than this server holds for a player it is moving to the next server. Join again to carry on.` (cks-minecraft-mod PR 136). It comes as a disconnect in the play state. A bot that reads it sent that much itself: it is counted (`told_too_much_waiting`), says `Load1 told its game sent more than a server holds for a player it is moving on: joins again`, and joins again after a moment as it does after any lost connection, which is what a player would do. It is a rejoin, not a connect retry and not a failure. A run whose bots carry and do what the recipe gives them reads 0.
+
 The lines: `Load1 told to wait in the sign-in line (420 ahead): joins again in 40 s, told 1 time(s)`, `Load1 in the world 43 s after it was first told to wait in the sign-in line (told 1 time(s))`, `Load1 told the shared world is full: it stops`, `Load1 told the shared world is full: joins again in 600 s`. A bot that is away has no socket, and `stats` counts it as `connecting`.
 
 The words are read as the mod writes them on its `dev` of 2026-12-06 (`session/LineMessage`, `hubs/WorldFull`). If they change there, the bot reads them as any other disconnect again, which is what it did before: a connect retry. `protocol_test` holds them to the letter.
@@ -304,8 +306,10 @@ Since 2026-12-07 (cks-minecraft-mod PR 122) a CrowdyCraft server lets a player w
 | `Your things could not be saved just now, so nothing moved. Try again in a moment.` (above the hotbar) | Something was stopped because a save was not taken for another reason, or must wait a moment for one: every two seconds at the most. Also a plain stack the player threw that is put back in the hand because the save it waits for was not taken: each time | `told_unsaved`. `Load1 told its things could not be saved just now, so nothing moved` |
 | `You carry too much to pick that up. Throw things down first.` (above the hotbar) | A thing on the ground was left lying because the record would be too big with it. The player is saved and is stopped in nothing else. Every two seconds at the most | `told_take_refused`. `Load1 told it carries too much to pick that up` |
 | `Your things are saved again.` (chat) | A save is taken after the record was too big | `told_saved_again`. `Load1 told its things are saved again` |
+| `You are still crossing to this server, so nothing moved. Try again in a moment.` (above the hotbar) | A server has taken the player on and has not yet claimed them in CK (half a second or so after a crossing by the game's own transfer or the relay); what their game does in that time waits, and is stopped if the claim takes longer (cks-minecraft-mod PR 135) | `told_still_crossing`. `Load1 told it is still crossing to this server, so nothing moved`. It counts as a stop for `act_refused_told` |
+| Any other words that say `..., so nothing moved.` | A stop the client has not been taught: a new line of the mod's | `told_stop_unknown`. `Load1 told something was stopped, in words this client does not know: ` and the first 80 characters. It counts as a stop for `act_refused_told`. Teach the client the line (`readToldInPlay`) and give it its own count |
 
-An action that settles `refused` when the server said one of the two stops (`told_too_much`, `told_unsaved`) while it was under way, or up to two seconds before it began, is counted in `act_refused_told` as well. It is still in `act_<role>_refused`: `sent` is `ok` plus `refused` plus the ones under way, as before. So `act_<role>_refused` less `act_refused_told` is what the server refused without saying this.
+An action that settles `refused` when the server said one of its stops (`told_too_much`, `told_unsaved`, `told_still_crossing`, or one in words the client does not know) while it was under way, or up to two seconds before it began, is counted in `act_refused_told` as well. It is still in `act_<role>_refused`: `sent` is `ok` plus `refused` plus the ones under way, as before. So `act_<role>_refused` less `act_refused_told` is what the server refused without saying this.
 
 What each role meets while its bot's record is not saved, by the mod's own table (`docs/items-across-a-line.md`, "What is stopped, what is held and what goes on"):
 
@@ -587,11 +591,14 @@ The first seven are how many bots are in each phase now.
 | `busy_told` | Times a bot was told the shared world is busy, with no place named. Each is also a connect retry or a rejoin. |
 | `full_told` | Times a bot was told the shared world is full. |
 | `full_stopped` / `full_waiting` | Bots that stopped because of it (they are among `closed`) / bots away now, to join again later (`full-retry`). |
+| `told_too_much_waiting` | Times a bot in play was told its game sent more than a server holds for a player it is moving to the next server, and was disconnected. Each is also a rejoin. 0 on a run whose bots do what the recipe gives them. |
 | `told_too_big` | Times a server told a bot in play that its record is too big to save ("Told in play"). |
 | `told_too_much` / `told_unsaved` | Times a server told a bot it stopped something: because the bot carries too much / because its things could not be saved just now. Every two seconds a bot at the most. |
 | `told_take_refused` | Times a server told a bot it left a thing lying because the bot's record would be too big with it. |
 | `told_saved_again` | Times a server told a bot its things are saved again. |
-| `act_refused_told` | Actions among `act_<role>_refused` that the server stopped and said so (`told_too_much`, `told_unsaved`): stopped by the rule for a record that is not saved, not failed. |
+| `told_still_crossing` | Times a server told a bot something was stopped because the bot was still crossing to it: taken on, and not yet claimed in CK. |
+| `told_stop_unknown` | Times a server told a bot something was stopped in words this client does not know. Above 0, the mod has a line the client must be taught. |
+| `act_refused_told` | Actions among `act_<role>_refused` that the server stopped and said so (`told_too_much`, `told_unsaved`, `told_still_crossing`, `told_stop_unknown`): stopped by a rule the server named, not failed. |
 | `stuck_now` | Bots the server is holding in one place at this moment ("Held in one place"). A run that measures can wait for 0. |
 | `stuck_total` | Times a bot came to be held, since the process started. |
 | `haz_avoided_<kind>` | Times a bot came up to something and did not step on: `lava`, `fire`, `magma`, `cactus`, `berry`, `powder_snow`, `drop`, `water`, `rise` ("Hazards"). One for each time it comes up to it, not one a tick. |

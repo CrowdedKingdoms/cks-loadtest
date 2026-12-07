@@ -236,6 +236,10 @@ ToldAway readToldAway(const std::string& text) {
     out.what = Told::Full;
     return out;
   }
+  if (text.find("Your game sent more than this server holds for a player it is moving to the next server") != std::string::npos) {
+    out.what = Told::TooMuchWaiting;
+    return out;
+  }
   if (text.find("The shared world is busy") != std::string::npos) out.what = Told::Busy;
   return out;
 }
@@ -247,6 +251,9 @@ ToldPlay readToldInPlay(const std::string& text) {
   if (begins("You carry too much.")) return ToldPlay::TooMuch;
   if (begins("Your things could not be saved just now")) return ToldPlay::Unsaved;
   if (begins("Your things are saved again")) return ToldPlay::SavedAgain;
+  if (begins("You are still crossing to this server")) return ToldPlay::StillCrossing;
+  // A stop in words this client was not taught: counted, so that it is seen.
+  if (text.find(", so nothing moved.") != std::string::npos && text.rfind("<", 0) != 0) return ToldPlay::StopUnknown;
   return ToldPlay::Other;
 }
 
@@ -383,11 +390,14 @@ std::string formatStats(const FleetStats& s) {
   field("full_told", s.fullTold);
   field("full_stopped", s.fullStopped);
   field("full_waiting", s.fullWaiting);
+  field("told_too_much_waiting", s.toldTooMuchWaiting);
   field("told_too_big", s.toldTooBig);
   field("told_too_much", s.toldTooMuch);
   field("told_take_refused", s.toldTakeRefused);
   field("told_unsaved", s.toldUnsaved);
   field("told_saved_again", s.toldSavedAgain);
+  field("told_still_crossing", s.toldStillCrossing);
+  field("told_stop_unknown", s.toldStopUnknown);
   field("act_refused_told", s.actRefusedTold);
   field("stuck_now", s.stuckNow);
   field("stuck_total", s.stuckTotal);

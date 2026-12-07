@@ -192,7 +192,7 @@ take within five seconds gives nothing more until a save is taken.
 | The gate | `things stopped (unsavedStops)`, `items that came back`, `swaps not made`, `records encoded` | All four read 0 on a mesh whose records CK takes. Stopped above 0: players were stopped, and the next line names them. Encoded above 0: some player carries more than 65 KB in stacks that hold more than their kind, which no bot does |
 | The players | `players the servers' own lines name as unsaved`: record too big; a give that waited too long for a save; no save for want of a session | Too big: nobody, on a mesh of bots. A give that waited: CK was slow to take saves, and those players were stopped meanwhile. No session: not on fleet sessions |
 | The cost | `packets ... asked` with the time each took and the time a tick on the server where it was most; `pick-ups asked about` | What the rule costs every player's packets whether or not anyone is stopped. In the mod's own runs a packet's asking took 17 to 23 millionths of a second and a pick-up's 15 to 25. Read it against the tick: the packets' asking is in the time the packets take (`packetUs`, a part of `busy` and not of the tick's own time), the pick-ups' asking is inside the tick |
-| The bots | `look` and `watch --with-bots` have one line of what the bots were told (the load clients' `told_too_big`, `told_too_much`, `told_unsaved`, `told_take_refused`, `told_saved_again`, `act_refused_told`) | What the bots themselves read on their screens. `act_refused_told` are the actions the rule stopped, among the refused; the rest of the refused failed for another reason |
+| The bots | `look` and `watch --with-bots` have one line of what the bots were told (the load clients' `told_too_big`, `told_too_much`, `told_unsaved`, `told_take_refused`, `told_saved_again`, `told_still_crossing`, `told_stop_unknown`, `act_refused_told`) | What the bots themselves read on their screens. `act_refused_told` are the actions the rule stopped, among the refused; the rest of the refused failed for another reason |
 | Not counted | A pick-up left lying because the record would be too big has no key in the meter; nor has a player who used up their share of the server's thread for the asking (five thousandths of a second a second); nor has a thrown stack that is put back because its save was not taken, which the bots are told about in the same words | The bots' own counts are the only count of the first and the last |
 
 What is known open on the mod's `dev` and could show in a mesh's numbers or its world. Each is the mod's own
@@ -564,6 +564,13 @@ second, so a ramp to 3,000 can meet the line. Now (`minecraft/cpp/CK-MC-LOAD.md`
   were told busy, how many were told full. `holdlog.py` has the servers' side of it under "Fleet sessions and
   sign-ins": joins held at login, joins turned away with a place (and how many players were turned away more
   than twice, which bots that wait as told are not), joins told the world is full.
+- **A bot told in play to join again.** A server that is moving a player to the next server holds what their
+  game sends meanwhile, up to a megabyte, and disconnects a game that sends more, with words (the mod's PR 136).
+  A bot that reads them is counted (`told_too_much_waiting`, at the end of that same line of `look` and `watch
+  --with-bots`) and joins again after a moment, as a player would. `holdlog.py` has the servers' side under the
+  joins: players disconnected for what their game left waiting, past their own bound or past the bound for all
+  players. Both read 0 on a run whose bots do what the recipe gives them; above 0, the bots' own traffic was
+  more than a player's.
 
 **A look.** `mesh.py look --run $RUN --versions-cmd <command>` prints in a dozen lines what a join or a hold needs
 looked at: how many play; how evenly they stand (least, middle, most, and every server more than half again over
