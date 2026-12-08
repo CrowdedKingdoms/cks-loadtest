@@ -46,7 +46,8 @@ struct Cmd {
     SecondRate,
     RejoinAt,
     HandoffMargin,
-    GiveUpShare
+    GiveUpShare,
+    CarriedIgnore
   };
   Kind kind = Kind::StopAll;
   BotSpec spec;
@@ -64,6 +65,8 @@ struct Cmd {
   ActivitySpec activity;
   Role role = Role::Idle;
   std::vector<BlockPos> points;
+  // CarriedIgnore: the items.
+  std::vector<int32_t> items;
 };
 
 Cmd cmdOf(Cmd::Kind kind) {
@@ -306,6 +309,9 @@ struct Fleet::Worker {
           break;
         case Cmd::Kind::GiveUpShare:
           shared.giveUpShare = cmd.a;
+          break;
+        case Cmd::Kind::CarriedIgnore:
+          shared.carriedIgnore = std::move(cmd.items);
           break;
       }
     }
@@ -653,6 +659,14 @@ void Fleet::setHandoffMargin(double blocks) {
   for (auto& w : workers_) {
     Cmd cmd = cmdOf(Cmd::Kind::HandoffMargin);
     cmd.a = blocks;
+    w->push(std::move(cmd));
+  }
+}
+
+void Fleet::setCarriedIgnore(const std::vector<int32_t>& items) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::CarriedIgnore);
+    cmd.items = items;
     w->push(std::move(cmd));
   }
 }

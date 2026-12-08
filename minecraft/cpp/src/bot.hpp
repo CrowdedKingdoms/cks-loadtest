@@ -94,6 +94,9 @@ struct Shared {
   double secondPerMinute = 0;
   // `giveup-share`: the share of the bots that leave whose first join is given up before it is in the world.
   double giveUpShare = 0;
+  // `carried-ignore`: items left out when what a bot carries is compared across a leave (gen::kItems indexes,
+  // sorted): a server that gives its load accounts a kit tops it up as they join, so those counts differ honestly.
+  std::vector<int32_t> carriedIgnore;
   // `handoff-margin`: how many blocks past a line of the grid a server hands a player on (HomeTracker).
   double handoffMargin = kDefaultHandoffMargin;
   // `rejoin-at`: the address a bot that left joins again at, and a second window joins at: the one players are

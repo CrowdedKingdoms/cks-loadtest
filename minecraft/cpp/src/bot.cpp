@@ -2138,6 +2138,10 @@ void Bot::checkCarried() {
     return;
   }
   std::map<int32_t, int64_t> now = carriedNow();
+  for (int32_t item : shared_->carriedIgnore) {
+    carriedThen_.erase(item);
+    now.erase(item);
+  }
   switch (compareCarried(carriedThen_, now, carriedUnderWay_)) {
     case Carried::Same:
       c.carriedSame.fetch_add(1, std::memory_order_relaxed);

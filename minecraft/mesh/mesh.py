@@ -3593,7 +3593,7 @@ def cmd_bots(args):
             # How many blocks up a walking bot goes in one step (0: any height, the walk as it was): with none the
             # ground lets a bot up everywhere and down only by short drops, and the bots end on the high ground.
             first_lines.append(f"rise {args.rise:g}" if args.rise else "rise off")
-        if args.rejoin_rate is not None or args.second_rate is not None or args.giveup_share is not None:
+        if args.rejoin_rate is not None or args.second_rate is not None or args.giveup_share is not None or args.carried_ignore:
             # Bots that leave and join again, and second windows of an account whose game plays (the load client of
             # 2026-12-08). Both join at the address players are given, the mesh's default server, which sends each
             # to the server that has them; --rejoin-at joined keeps them on the server the bot was added to.
@@ -3608,6 +3608,8 @@ def cmd_bots(args):
                 first_lines.append(f"second-rate {args.second_rate:g}" if args.second_rate else "second-rate off")
             if args.giveup_share is not None:
                 first_lines.append(f"giveup-share {args.giveup_share:g}")
+            if args.carried_ignore:
+                first_lines.append(f"carried-ignore {args.carried_ignore}")
         if args.full_retry is not None:
             # A bot told the shared world is full stops and is counted as told (the load client's own rule, and what
             # this sends as `off`); with a time it joins again that many seconds later, as a player who comes back.
@@ -4014,6 +4016,9 @@ def main(argv=None):
     p.add_argument("--giveup-share", type=float,
                    help="the load client's `giveup-share`: the share (0 to 1) of the bots that leave whose first join is given up before it is in the world, "
                         "as a player who closes the game while it joins; they join again half a second to two seconds later. With --rejoin-rate")
+    p.add_argument("--carried-ignore",
+                   help="the load client's `carried-ignore`: items (a,b,c or `off`) left out when what a bot carries is compared across a leave: "
+                        "the items of the payload's kit, which a server tops up as a load account joins")
     p.add_argument("--rejoin-at", choices=("default", "joined"), default="default",
                    help="where a bot that left joins again and a second window joins: `default`, the mesh's default server, as a player's game does; "
                         "`joined`, the server the bot was added to")

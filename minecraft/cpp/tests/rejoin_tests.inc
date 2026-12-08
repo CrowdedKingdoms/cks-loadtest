@@ -74,7 +74,8 @@ static void testLeaveLogic() {
                     "second-rate 0.02\nsecond-rate off\nsecond-rate fast\n"
                     "rejoin-at 127.0.0.1 25565\nrejoin-at off\nrejoin-at 127.0.0.1\nrejoin-at 127.0.0.1 0\nrejoin-at 127.0.0.1 70000\n"
                     "handoff-margin 8\nhandoff-margin 0\nhandoff-margin 65\n"
-                    "giveup-share 0.25\ngiveup-share 0\ngiveup-share 1.5\ngiveup-share\n";
+                    "giveup-share 0.25\ngiveup-share 0\ngiveup-share 1.5\ngiveup-share\n"
+                    "carried-ignore cobblestone,minecraft:water_bucket\ncarried-ignore off\ncarried-ignore cobblestone,nosuchthing\n";
   std::string out;
   handler.feed(buf, out);
   std::vector<std::string> replies = takeLines(out);
@@ -83,7 +84,8 @@ static void testLeaveLogic() {
                                    "ok", "ok", "err bad number fast",
                                    "ok", "ok", "err rejoin-at needs host port, or off", "err rejoin-at port is 1 to 65535", "err rejoin-at port is 1 to 65535",
                                    "ok", "ok", "err handoff-margin is 0 to 64 blocks",
-                                   "ok", "ok", "err giveup-share is 0 to 1", "err giveup-share needs a share, 0 to 1"};
+                                   "ok", "ok", "err giveup-share is 0 to 1", "err giveup-share needs a share, 0 to 1",
+                                   "ok items=2", "ok items=0", "err carried-ignore: no item called nosuchthing"};
   check(replies.size() == want.size(), "leave: control replies, got " + std::to_string(replies.size()));
   for (size_t i = 0; i < want.size() && i < replies.size(); i++) {
     check(replies[i] == want[i], "leave: control reply " + std::to_string(i) + " is '" + replies[i] + "', want '" + want[i] + "'");
@@ -439,6 +441,33 @@ static void testGiveUpAndCarried() {
   check(journalCount(line) == 1, "giveup: the line: " + line);
   s = fleet.stats();
   check(s.carriedSame - before.carriedSame == 1 && s.rejoinGivenUp - before.rejoinGivenUp == 1 && s.rejoinIn - before.rejoinIn == 2, "giveup: the counts at the end: " + formatStats(s));
+
+  // The server's kit is topped up as a load account joins: with its items left out, cobblestone back at 64 is no
+  // difference, and an emerald fewer still is one.
+  fleet.setCarriedIgnore({cobble});
+  fleet.setRejoinRate(60);
+  check(closedByBot(last.fd, kPatienceMs), "giveup: the bot did not leave a third time");
+  ::close(last.fd);
+  last.fd = acceptWithin(lstB, kPatienceMs);
+  if (last.fd < 0) fail("giveup: the bot did not join again a third time");
+  last.acc.clear();
+  last.compression = -1;
+  JoinOptions fourth;
+  joinWorld(last, fourth);
+  sendInventory(last, {{cobble, 12}, {emerald, 15}});
+  waitFor([&] { return fleet.stats().carriedSame - before.carriedSame == 2; }, kPatienceMs, "giveup: a kit item left out is no difference");
+  check(closedByBot(last.fd, kPatienceMs), "giveup: the bot did not leave a fourth time");
+  ::close(last.fd);
+  last.fd = acceptWithin(lstB, kPatienceMs);
+  if (last.fd < 0) fail("giveup: the bot did not join again a fourth time");
+  fleet.setRejoinRate(0);
+  last.acc.clear();
+  last.compression = -1;
+  JoinOptions fifth;
+  joinWorld(last, fifth);
+  sendInventory(last, {{cobble, 64}, {emerald, 14}});
+  waitFor([&] { return fleet.stats().carriedDiffers - before.carriedDiffers == 2; }, kPatienceMs, "giveup: an emerald fewer is still a difference");
+  check(journalCount("Gu1 carries otherwise than when it left (standing): emerald 15 to 14") == 1, "giveup: the line names only what is compared");
 
   fleet.stop();
   ::close(last.fd);
