@@ -241,6 +241,8 @@ static void testSecondWindow() {
   joinWorld(a, first);
   check(flown(a, 3) >= 3, "second: the bot did not play on A");
 
+  // Every bot has a role here: a second window has none all the same, and does nothing.
+  fleet.setActivity(parseActivity("items=1"));
   fleet.setSecondRate(60);
   // The first window: turned away. The first game plays on.
   Peer one;
@@ -331,6 +333,7 @@ static void testSecondWindow() {
             s.toldEarlierSaving == before.toldEarlierSaving,
         "second: the fleet's own counts: " + formatStats(s));
   check(journalHasPrefix("Sw1#2 in the world: closes in "), "second: the window in the world, under its own name");
+  check(journalCount("Sw1 role items") == 1 && !journalHasPrefix("Sw1#2 role ") && !journalHasPrefix("Sw1#2 act "), "second: a window has no role and does nothing");
   check(journalCount("Sw1 goes back to its first window: joins again in 1 s") == 2, "second: the way back");
 
   fleet.stop();

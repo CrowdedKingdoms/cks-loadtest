@@ -308,6 +308,8 @@ void Bot::clearActivityState() {
 void Bot::syncRole() {
   if (actGen_ == shared_->activityGen) return;
   actGen_ = shared_->activityGen;
+  // A second window does nothing: it has no role, whatever its account's first game has.
+  if (spec_.second) return;
   Role next = roleFor(spec_.name, shared_->activity);
   if (next == role_) return;
   abortAct();
