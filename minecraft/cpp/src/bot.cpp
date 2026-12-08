@@ -311,6 +311,16 @@ void Bot::turnedAway(const std::string& state, const std::string& said) {
     counters().toldTooMuchWaiting.fetch_add(1, std::memory_order_relaxed);
     say(spec_.name + " told its game sent more than a server holds for a player it is moving on: joins again");
   }
+  if (told.what == Told::EarlierSaving) {
+    // The server was still saving the game this bot had there before (the bot joined again before the server was
+    // done with it). A player reads the words and joins again: so does the bot, after a moment.
+    counters().toldEarlierSaving.fetch_add(1, std::memory_order_relaxed);
+    say(spec_.name + " told a game of its from before is still being saved there: joins again");
+  }
+  if (told.what == Told::StillJoining) {
+    counters().toldStillJoining.fetch_add(1, std::memory_order_relaxed);
+    say(spec_.name + " told another game of its is still joining there: joins again");
+  }
   lost(why);
 }
 

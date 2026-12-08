@@ -1521,6 +1521,11 @@ def test_look():
                                                                        "player it is moving on 3 time(s) (each joins again)"),
           f"a look says how many bots were told their game sent too much while crossing: {mesh.told_line(dict(told, told_too_much_waiting=3))}")
     check("moving on" not in mesh.told_line(told), "a load client from before that has no such words in the line")
+    # Told at a join that another game of theirs is there (the load client of 2026-12-07, the mod's PRs 141 and 144).
+    check(mesh.told_line(dict(told, told_earlier_saving=2, told_still_joining=1)).endswith(
+        "; told at a join that a game of theirs from before was still being saved 2 time(s), that another was still joining 1 time(s) (each joins again)"),
+          f"a look says how many bots were told another game of theirs was there: {mesh.told_line(dict(told, told_earlier_saving=2, told_still_joining=1))}")
+    check("still being saved" not in mesh.told_line(told), "a load client from before has no such words in the line")
     # What the bots were told in play of a record that is not saved (the load client of 2026-12-07).
     unsaved = dict(told, act_blocks_refused=14, act_items_refused=22, act_items_picked=9, told_too_big=1, told_too_much=11, told_take_refused=2, told_unsaved=12, told_saved_again=0, act_refused_told=18)
     lines = mesh.look_lines(dict(first, bots=unsaved), {})

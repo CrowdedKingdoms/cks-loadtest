@@ -564,6 +564,11 @@ second, so a ramp to 3,000 can meet the line. Now (`minecraft/cpp/CK-MC-LOAD.md`
   were told busy, how many were told full. `holdlog.py` has the servers' side of it under "Fleet sessions and
   sign-ins": joins held at login, joins turned away with a place (and how many players were turned away more
   than twice, which bots that wait as told are not), joins told the world is full.
+- **A bot told at a join that another game of its is there.** A server lets one game of a player in at a time,
+  and turns a login away with words when a game of theirs from before is still being saved there, or another
+  login of theirs is still joining (the mod's PRs 141 and 144). A bot that joins again before the server is done
+  with its last connection reads them: each is counted (`told_earlier_saving`, `told_still_joining`, at the end
+  of that same line of `look` and `watch --with-bots`), and the bot joins again after a moment.
 - **A bot told in play to join again.** A server that is moving a player to the next server holds what their
   game sends meanwhile, up to a megabyte, and disconnects a game that sends more, with words (the mod's PR 136).
   A bot that reads them is counted (`told_too_much_waiting`, at the end of that same line of `look` and `watch

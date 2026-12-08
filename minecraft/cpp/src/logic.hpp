@@ -134,7 +134,15 @@ int rejoinDelayTicks(int attempt, double unit);
 // with "Your game sent more than this server holds for a player it is moving to the next server. Join again to
 // carry on." (cks-minecraft-mod PR 136). The bot's own traffic went over that bound. A player reads it and joins
 // again; so does the bot, after a moment, as after any lost connection, and it is counted as told.
-enum class Told : uint8_t { Other = 0, Line = 1, Busy = 2, Full = 3, TooMuchWaiting = 4 };
+//
+// EarlierSaving and StillJoining are said at a join to a player who has another game on that server (cks-minecraft-mod
+// PRs 141 and 144, its dev of 2026-12-07). "Your game from before is still being saved on this server. Join again in a
+// moment.": a game of theirs was in the server's world as this one came, was ended, and its record was not saved and
+// let go within fifteen seconds. "Another game of yours is still joining this server. Join again in a moment.":
+// another login of theirs was under way and did not end within fifteen seconds. A bot gets them when it joins again
+// before the server is done with its last connection. A player reads them and joins again; so does the bot, after a
+// moment, as after any join that did not get in, and each is counted under its own name.
+enum class Told : uint8_t { Other = 0, Line = 1, Busy = 2, Full = 3, TooMuchWaiting = 4, EarlierSaving = 5, StillJoining = 6 };
 
 struct ToldAway {
   Told what = Told::Other;
@@ -274,6 +282,10 @@ struct FleetStats {
   // Times a bot in play was told its game sent more than a server holds for a player it is moving to the next
   // server, and was disconnected. Each is also a rejoin.
   uint64_t toldTooMuchWaiting = 0;
+  // Times a joining bot was told a game of its from before is still being saved on that server, and that another
+  // game of its is still joining it. Each joins again after a moment.
+  uint64_t toldEarlierSaving = 0;
+  uint64_t toldStillJoining = 0;
   // A record that is not saved: times a bot was told its record is too big to save; that something was stopped
   // because it carries too much; that a thing was left lying because the record would be too big with it; that
   // something was stopped because a save was not taken for another reason; that its things are saved again; and

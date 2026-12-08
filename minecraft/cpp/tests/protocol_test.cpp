@@ -552,6 +552,8 @@ static void testStatsFormat() {
   s.fullStopped = 88;
   s.fullWaiting = 89;
   s.toldTooMuchWaiting = 90;
+  s.toldEarlierSaving = 99;
+  s.toldStillJoining = 100;
   s.toldTooBig = 91;
   s.toldTooMuch = 92;
   s.toldTakeRefused = 93;
@@ -574,7 +576,7 @@ static void testStatsFormat() {
                      "act_items_sent=15 act_items_ok=25 act_items_refused=35 "
                      "act_skipped_no_item=41 act_skipped_no_target=42 act_items_picked=43 act_escapes=44 "
                      "connect_retries=51 line_told=81 line_waiting=82 line_in=83 line_waited_s=84 line_waited_s_max=85 "
-                     "busy_told=86 full_told=87 full_stopped=88 full_waiting=89 told_too_much_waiting=90 "
+                     "busy_told=86 full_told=87 full_stopped=88 full_waiting=89 told_too_much_waiting=90 told_earlier_saving=99 told_still_joining=100 "
                      "told_too_big=91 told_too_much=92 told_take_refused=93 told_unsaved=94 told_saved_again=95 told_still_crossing=98 told_stop_unknown=97 act_refused_told=96 "
                      "stuck_now=52 stuck_total=53 "
                      "haz_avoided_lava=61 haz_avoided_fire=62 haz_avoided_magma=63 haz_avoided_cactus=64 haz_avoided_berry=65 "
@@ -595,7 +597,7 @@ static void testStatsFormat() {
     check(value == "0", "formatStats: a value that is not a number: " + value);
     fields++;
   }
-  check(fields == 13 + 15 + 4 + 3 + 10 + 8 + 10, "formatStats: " + std::to_string(fields) + " fields");
+  check(fields == 13 + 15 + 4 + 3 + 10 + 8 + 10 + 2, "formatStats: " + std::to_string(fields) + " fields");
   for (int role = 0; role < kRoles; role++) {
     check(std::string(roleName(static_cast<Role>(role))) == kRoleNames[role], "role names");
   }
@@ -1739,6 +1741,11 @@ static void testToldAwayWords() {
   // In play: the relay's words to a player whose game sent more than it holds while it moved them on.
   check(readToldAway("Your game sent more than this server holds for a player it is moving to the next server. Join again to carry on.").what == Told::TooMuchWaiting,
         "told: more than a server holds for a player it is moving on");
+  // At a join: another game of the player's on that server (cks-minecraft-mod PRs 141 and 144).
+  check(readToldAway("Your game from before is still being saved on this server. Join again in a moment.").what == Told::EarlierSaving,
+        "told: a game from before is still being saved");
+  check(readToldAway("{\"text\":\"Another game of yours is still joining this server. Join again in a moment.\"}").what == Told::StillJoining,
+        "told: another game is still joining");
   // Never sooner than told, and at most five seconds later.
   check(lineWaitTicks(40, 0.0) == 800 && lineWaitTicks(40, 0.999999) < 800 + kLineLateTicks + 1 && lineWaitTicks(40, 0.5) == 850, "told: the wait in ticks");
   check(lineWaitTicks(0, 0.0) == 20, "told: a wait of nothing is still a second");
@@ -1967,6 +1974,35 @@ static void testToldAway() {
   Peer rejoined;
   rejoined.fd = acceptWithin(lst, kPatienceMs);
   if (rejoined.fd < 0) fail("told: the bot told it sent too much did not join again");
+
+  // Told at a join that a game of its from before is still being saved there, and that another is still joining
+  // (cks-minecraft-mod PRs 141 and 144): each counted under its own name, and the bot joins again after a moment.
+  // (Busy1 and Full2 are joining again as well as the new bot: whichever connects is the one told.)
+  add("Twice1");
+  auto toldEither = [&](const std::string& what) {
+    return journalCount("Twice1 " + what) + journalCount("Busy1 " + what) + journalCount("Full2 " + what);
+  };
+  Peer saving;
+  saving.fd = acceptWithin(lst, kPatienceMs);
+  if (saving.fd < 0) fail("told: nobody joined to be told its game is still being saved");
+  turnAway(saving, "Your game from before is still being saved on this server. Join again in a moment.");
+  waitFor([&] { return toldEither("told a game of its from before is still being saved there: joins again") == 1; }, kPatienceMs,
+          "told: still being saved, said in the journal");
+  ::close(saving.fd);
+  Peer joining;
+  joining.fd = acceptWithin(lst, kPatienceMs);
+  if (joining.fd < 0) fail("told: nobody joined to be told another game is still joining");
+  turnAway(joining, "Another game of yours is still joining this server. Join again in a moment.");
+  waitFor([&] { return toldEither("told another game of its is still joining there: joins again") == 1; }, kPatienceMs,
+          "told: still joining, said in the journal");
+  ::close(joining.fd);
+  check(fleet.stats().toldEarlierSaving == 1 && fleet.stats().toldStillJoining == 1,
+        "told: each counted under its own name: " + formatStats(fleet.stats()));
+  // And whoever was told joins again: a connection comes.
+  Peer onceMore;
+  onceMore.fd = acceptWithin(lst, kPatienceMs);
+  if (onceMore.fd < 0) fail("told: nobody joined again after the two were told");
+  ::close(onceMore.fd);
 
   fleet.stop();
   ::close(third.fd);

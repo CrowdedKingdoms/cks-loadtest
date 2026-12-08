@@ -118,6 +118,9 @@ struct Counters {
   std::atomic<int64_t> fullWaiting{0};
   // Times a bot in play was told its game sent more than a server holds for a player it is moving on.
   std::atomic<uint64_t> toldTooMuchWaiting{0};
+  // Times a joining bot was told a game of its from before is still being saved, and that another is still joining.
+  std::atomic<uint64_t> toldEarlierSaving{0};
+  std::atomic<uint64_t> toldStillJoining{0};
   // What a server told bots in play about a record that is not saved (ToldPlay), by kind, and the actions that
   // settled refused after the bot was told that something was stopped.
   std::atomic<uint64_t> toldTooBig{0};

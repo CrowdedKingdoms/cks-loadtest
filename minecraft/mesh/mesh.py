@@ -3388,7 +3388,12 @@ def told_line(bots):
             # In play (the load client of 2026-12-07): a bot whose own traffic went over what a server holds for a
             # player it is moving to the next server is disconnected with words, and joins again as a player would.
             + (f"; told in play that their game sent more than a server holds for a player it is moving on {show(bots['told_too_much_waiting'])} time(s) (each joins again)"
-               if "told_too_much_waiting" in bots else ""))
+               if "told_too_much_waiting" in bots else "")
+            # At a join (the load client of 2026-12-07, the mod's PRs 141 and 144): a bot that joined again before the
+            # server was done with its last connection is told so, and joins again after a moment.
+            + (f"; told at a join that a game of theirs from before was still being saved {show(bots['told_earlier_saving'])} time(s), "
+               f"that another was still joining {show(bots.get('told_still_joining', 0))} time(s) (each joins again)"
+               if "told_earlier_saving" in bots else ""))
 
 
 def unsaved_bots_line(bots):
