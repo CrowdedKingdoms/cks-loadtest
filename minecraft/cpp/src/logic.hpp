@@ -142,7 +142,11 @@ int rejoinDelayTicks(int attempt, double unit);
 // another login of theirs was under way and did not end within fifteen seconds. A bot gets them when it joins again
 // before the server is done with its last connection. A player reads them and joins again; so does the bot, after a
 // moment, as after any join that did not get in, and each is counted under its own name.
-enum class Told : uint8_t { Other = 0, Line = 1, Busy = 2, Full = 3, TooMuchWaiting = 4, EarlierSaving = 5, StillJoining = 6 };
+//
+// OtherLogin is said in play to a game whose player logged in again: the game's own "You logged in from another
+// location" (it comes as the key multiplayer.disconnect.duplicate_login). A CrowdyCraft server ends the game that
+// was there, saves it, and lets the newer one in (cks-minecraft-mod PRs 141 and 144).
+enum class Told : uint8_t { Other = 0, Line = 1, Busy = 2, Full = 3, TooMuchWaiting = 4, EarlierSaving = 5, StillJoining = 6, OtherLogin = 7 };
 
 struct ToldAway {
   Told what = Told::Other;
@@ -206,6 +210,47 @@ inline constexpr int kLineLateTicks = 100;
 
 // The ticks a bot told to stay away `toldSeconds` waits. `unit` is in [0, 1).
 int lineWaitTicks(int toldSeconds, double unit);
+
+// ----- leaving and joining again (`rejoin-rate`), and a second window (`second-rate`) -----
+//
+// A player leaves and joins again all the time, and a server has work to do at each: the leaving game's record is
+// saved and let go, and the game that joins waits for that. A bot never left unless its connection was lost. With
+// `rejoin-rate` a bot in play closes its connection now and then, as a game that is closed does (nothing is said
+// first), and joins again: at once, after one second or after five, a third of the times each. A third of the
+// times it leaves while it stands, a third within a second of walking over a line of the grid (the server on
+// the other side is taking it on, or has just), and a third in the tick after it set a block or a fluid down or
+// threw something: what it gave the world a moment before must be there, once, when it is back.
+
+enum class LeaveMoment : uint8_t { Standing = 0, Crossing = 1, SetDown = 2, SecondWindow = 3 };
+inline constexpr const char* kLeaveMomentNames[4] = {"standing", "after a crossing", "after it set something down", "its second window"};
+// The ticks a bot stays away: at once, one second, five seconds.
+inline constexpr int kLeaveAwayTicks[3] = {0, 20, 100};
+
+struct LeavePlan {
+  LeaveMoment moment = LeaveMoment::Standing;
+  int awayTicks = 0;
+};
+
+// What a bot's next leave is: `unitMoment` and `unitAway` are in [0, 1), a third each.
+LeavePlan leavePlan(double unitMoment, double unitAway);
+// The ticks to a bot's next leave (or second window) at `perMinute` a bot a minute: half to one and a half times
+// the mean. `first`: the one after the rate was set, a tenth to one and a half, so that bots given a rate together
+// do not all go at the same time. `unit` is in [0, 1).
+int leaveIntervalTicks(double perMinute, double unit, bool first);
+// A bot that waits for a crossing leaves this many ticks after it, at the most.
+inline constexpr int kLeaveCrossingWithinTicks = 20;
+// A bot that waits for a crossing, or to set something down, and has none in this long leaves standing.
+inline constexpr int kLeaveWaitTicks = 900;
+// A second window that got into the world stays this long, and up to as long again, before it is closed.
+inline constexpr int kSecondStayTicks = 40;
+// A second window that is neither in the world nor turned away after this long is given up.
+inline constexpr int kSecondGiveUpSeconds = 60;
+// The first game joins again this long after its second window closed.
+inline constexpr int kSecondBackTicks = 20;
+// The upper edges, in milliseconds, of the counts of how long a join took: up to 1 s, 2 s, 5 s, 15 s, 30 s, longer.
+inline constexpr int kJoinTimeEdgesMs[5] = {1000, 2000, 5000, 15000, 30000};
+inline constexpr const char* kJoinTimeNames[6] = {"le_1s", "le_2s", "le_5s", "le_15s", "le_30s", "gt_30s"};
+int joinTimeBucket(int64_t ms);
 
 // The mesh as a grid of square cells, one per server. Cell (0, 0) starts at the origin.
 struct Grid {
@@ -310,6 +355,47 @@ struct FleetStats {
   // By kind: none (never counted), lava, fire, magma, cactus, berry, powder_snow, drop, water, rise.
   std::array<uint64_t, 10> hazAvoided{};
   uint64_t hazRetreats = 0;
+  // `rejoin-rate`: times a bot left to join again, by the moment it left at (standing, after a crossing, after it
+  // set something down); bots back in play after it; bots away now; bots that never got back; times a bot that
+  // had left was turned away with words before it was back.
+  uint64_t rejoinAsked = 0;
+  std::array<uint64_t, 3> rejoinMoment{};
+  uint64_t rejoinIn = 0;
+  uint64_t rejoinAway = 0;
+  uint64_t rejoinFailed = 0;
+  uint64_t rejoinTold = 0;
+  // For the bots back in play: the milliseconds from the close to being in play, added up and the longest; the
+  // same from the moment the bot began to join again (the close plus the time it chose to stay away); and how
+  // many of those joins took up to 1 s, 2 s, 5 s, 15 s, 30 s, longer.
+  uint64_t rejoinBackMs = 0;
+  uint64_t rejoinBackMsMax = 0;
+  uint64_t rejoinJoinMs = 0;
+  uint64_t rejoinJoinMsMax = 0;
+  std::array<uint64_t, 6> rejoinJoinTime{};
+  // Times a game was told its player logged in from another place; times a bot was disconnected with words
+  // this client does not know.
+  uint64_t toldOtherLogin = 0;
+  uint64_t toldAwayOther = 0;
+  // `second-rate`: second windows opened; that got into the world; that were turned away because a game from
+  // before is still being saved, because another is still joining, with other words; that were lost with
+  // nothing said, or given up; that were in the world and were ended.
+  uint64_t secondAsked = 0;
+  uint64_t secondPlayed = 0;
+  uint64_t secondToldEarlierSaving = 0;
+  uint64_t secondToldStillJoining = 0;
+  uint64_t secondToldOther = 0;
+  uint64_t secondLost = 0;
+  uint64_t secondEnded = 0;
+  // The first game of a bot with a second window: ended while the second was open; played on throughout; back in
+  // play after the second closed, and never back. And the two faults: the second got into the world and the
+  // first was never ended (two games of one account at once); the first was ended and the second never got into
+  // the world (neither played).
+  uint64_t secondFirstEnded = 0;
+  uint64_t secondFirstPlayedOn = 0;
+  uint64_t secondFirstBack = 0;
+  uint64_t secondFirstFailed = 0;
+  uint64_t secondBothPlayed = 0;
+  uint64_t secondNeitherPlayed = 0;
 };
 
 // The hazard names in the `stats` keys, by kind (game.hpp's Haz).

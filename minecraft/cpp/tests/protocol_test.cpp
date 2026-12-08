@@ -567,6 +567,32 @@ static void testStatsFormat() {
   s.stuckTotal = 53;
   s.hazAvoided = {0, 61, 62, 63, 64, 65, 66, 67, 68, 70};
   s.hazRetreats = 69;
+  s.rejoinAsked = 110;
+  s.rejoinMoment = {111, 112, 113};
+  s.rejoinIn = 114;
+  s.rejoinAway = 115;
+  s.rejoinFailed = 116;
+  s.rejoinTold = 117;
+  s.rejoinBackMs = 118;
+  s.rejoinBackMsMax = 119;
+  s.rejoinJoinMs = 120;
+  s.rejoinJoinMsMax = 121;
+  s.rejoinJoinTime = {122, 123, 124, 125, 126, 127};
+  s.toldOtherLogin = 128;
+  s.toldAwayOther = 129;
+  s.secondAsked = 130;
+  s.secondPlayed = 131;
+  s.secondToldEarlierSaving = 132;
+  s.secondToldStillJoining = 133;
+  s.secondToldOther = 134;
+  s.secondLost = 135;
+  s.secondEnded = 136;
+  s.secondFirstEnded = 137;
+  s.secondFirstPlayedOn = 138;
+  s.secondFirstBack = 139;
+  s.secondFirstFailed = 140;
+  s.secondBothPlayed = 141;
+  s.secondNeitherPlayed = 142;
   std::string got = formatStats(s);
   std::string want = "ok total=400 connecting=3 login=2 config=1 play=390 placed=388 closed=4 transfers=17 rejoins=5 "
                      "deaths=9 respawns=8 crossings=1234 tick_ms_max=6 "
@@ -581,7 +607,14 @@ static void testStatsFormat() {
                      "told_too_big=91 told_too_much=92 told_take_refused=93 told_unsaved=94 told_saved_again=95 told_still_crossing=98 told_outside_box=101 told_stop_unknown=97 act_refused_told=96 "
                      "stuck_now=52 stuck_total=53 "
                      "haz_avoided_lava=61 haz_avoided_fire=62 haz_avoided_magma=63 haz_avoided_cactus=64 haz_avoided_berry=65 "
-                     "haz_avoided_powder_snow=66 haz_avoided_drop=67 haz_avoided_water=68 haz_avoided_rise=70 haz_retreats=69";
+                     "haz_avoided_powder_snow=66 haz_avoided_drop=67 haz_avoided_water=68 haz_avoided_rise=70 haz_retreats=69 "
+                     "rejoin_asked=110 rejoin_standing=111 rejoin_after_crossing=112 rejoin_after_set_down=113 rejoin_in=114 rejoin_away=115 "
+                     "rejoin_failed=116 rejoin_told=117 rejoin_back_ms=118 rejoin_back_ms_max=119 rejoin_join_ms=120 rejoin_join_ms_max=121 "
+                     "rejoin_join_le_1s=122 rejoin_join_le_2s=123 rejoin_join_le_5s=124 rejoin_join_le_15s=125 rejoin_join_le_30s=126 rejoin_join_gt_30s=127 "
+                     "told_other_login=128 told_away_other=129 "
+                     "second_asked=130 second_played=131 second_told_earlier_saving=132 second_told_still_joining=133 second_told_other=134 "
+                     "second_lost=135 second_ended=136 second_first_ended=137 second_first_played_on=138 second_first_back=139 "
+                     "second_first_failed=140 second_both_played=141 second_neither_played=142";
   check(got == want, "formatStats: " + got);
   // A flat list of key=number, so a tool that sums the generators needs no change per key.
   std::string zeros = formatStats(FleetStats{});
@@ -598,7 +631,7 @@ static void testStatsFormat() {
     check(value == "0", "formatStats: a value that is not a number: " + value);
     fields++;
   }
-  check(fields == 13 + 15 + 4 + 3 + 10 + 9 + 10 + 2, "formatStats: " + std::to_string(fields) + " fields");
+  check(fields == 13 + 15 + 4 + 3 + 10 + 9 + 10 + 2 + 20 + 13, "formatStats: " + std::to_string(fields) + " fields");
   for (int role = 0; role < kRoles; role++) {
     check(std::string(roleName(static_cast<Role>(role))) == kRoleNames[role], "role names");
   }
@@ -2151,6 +2184,7 @@ static void testBasics() {
 
 #include "activity_tests.inc"
 #include "hazard_tests.inc"
+#include "rejoin_tests.inc"
 
 int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
@@ -2164,7 +2198,7 @@ int main(int argc, char** argv) {
   Journal::get().open(kJournalPath);
 
   // With no argument every section runs. One argument names the only section to run:
-  // unit, basics, ground, activity, hazards, survival, rejoin, told, closed or mass.
+  // unit, basics, ground, activity, hazards, survival, rejoin, leave, told, closed or mass.
   std::string only = argc > 1 ? argv[1] : "";
   auto wanted = [&](const char* section) { return only.empty() || only == section; };
 
@@ -2180,6 +2214,7 @@ int main(int argc, char** argv) {
     testRejoinBackoff();
     testToldAwayWords();
     testToldInPlayWords();
+    testLeaveLogic();
     testGrid();
     testRespawnPacket();
     testStatusCadence();
@@ -2229,6 +2264,13 @@ int main(int argc, char** argv) {
     testFourHundredActive();
     testFourHundred();
     std::cout << "protocol_test: after 400 bots VmRSS_kB=" << selfRssKb() << "\n";
+  }
+  // After the others: `told` reads the process's counts of what joining bots were told as they stand, and a bot
+  // that left is told the same words here.
+  if (wanted("leave")) {
+    testLeaveAndJoinAgain();
+    testSecondWindow();
+    std::cout << "protocol_test: leaving and joining again, a second window ok\n";
   }
 
   Journal::get().stop();

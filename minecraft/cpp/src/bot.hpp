@@ -19,6 +19,16 @@ namespace ckmc {
 
 class LogSink;
 
+// A bot's second window and the bot that opened it: what each needs to know of the other. One worker owns both.
+struct SecondLink {
+  // The second window's connection has not ended.
+  bool open = true;
+  // It got into the world.
+  bool placed = false;
+  // The first game's connection ended while the second was open.
+  bool firstEnded = false;
+};
+
 struct BotSpec {
   std::string name;
   std::string host;
@@ -32,6 +42,9 @@ struct BotSpec {
   double clearance = 8.0;
   int maxSeconds = 180;
   std::string logPath;
+  // Set: this is a second window of the account `name`, opened by the bot of that name while it plays
+  // (`second-rate`). It stands, does nothing, and ends for good when it is turned away, lost or closed.
+  std::shared_ptr<SecondLink> second;
 };
 
 inline constexpr double kDefaultActionsPerMinute = 12.0;
@@ -74,6 +87,14 @@ struct Shared {
   bool hazardsOn = true;
   // `rise`: with hazards on, how many blocks up a walking bot goes in one step. 0: any height.
   double maxRise = kNoRiseLimit;
+  // `rejoin-rate`: times a bot a minute leaves and joins again. 0: never.
+  double rejoinPerMinute = 0;
+  // `second-rate`: times a bot a minute opens a second window of its account. 0: never.
+  double secondPerMinute = 0;
+  // `rejoin-at`: the address a bot that left joins again at, and a second window joins at: the one players are
+  // given, whose server sends each to the server that has them. Port 0: where the bot was added.
+  std::string rejoinHost;
+  int rejoinPort = 0;
 };
 
 enum class BotPhase : uint8_t { Connecting = 0, Login = 1, Config = 2, Play = 3, Closed = 4 };
@@ -138,6 +159,33 @@ struct Counters {
   // Steps a bot did not take, by what was there (Haz), and steps back after it was hurt.
   std::array<std::atomic<uint64_t>, kHazKinds> hazAvoided{};
   std::atomic<uint64_t> hazRetreats{0};
+  // `rejoin-rate` and `second-rate`: as FleetStats has them.
+  std::atomic<uint64_t> rejoinAsked{0};
+  std::array<std::atomic<uint64_t>, 3> rejoinMoment{};
+  std::atomic<uint64_t> rejoinIn{0};
+  std::atomic<int64_t> rejoinAway{0};
+  std::atomic<uint64_t> rejoinFailed{0};
+  std::atomic<uint64_t> rejoinTold{0};
+  std::atomic<uint64_t> rejoinBackMs{0};
+  std::atomic<uint64_t> rejoinBackMsMax{0};
+  std::atomic<uint64_t> rejoinJoinMs{0};
+  std::atomic<uint64_t> rejoinJoinMsMax{0};
+  std::array<std::atomic<uint64_t>, 6> rejoinJoinTime{};
+  std::atomic<uint64_t> toldOtherLogin{0};
+  std::atomic<uint64_t> toldAwayOther{0};
+  std::atomic<uint64_t> secondAsked{0};
+  std::atomic<uint64_t> secondPlayed{0};
+  std::atomic<uint64_t> secondToldEarlierSaving{0};
+  std::atomic<uint64_t> secondToldStillJoining{0};
+  std::atomic<uint64_t> secondToldOther{0};
+  std::atomic<uint64_t> secondLost{0};
+  std::atomic<uint64_t> secondEnded{0};
+  std::atomic<uint64_t> secondFirstEnded{0};
+  std::atomic<uint64_t> secondFirstPlayedOn{0};
+  std::atomic<uint64_t> secondFirstBack{0};
+  std::atomic<uint64_t> secondFirstFailed{0};
+  std::atomic<uint64_t> secondBothPlayed{0};
+  std::atomic<uint64_t> secondNeitherPlayed{0};
 };
 
 Counters& counters();
@@ -177,6 +225,10 @@ class Bot {
 
   void setRally(double x, double z, double radius);
   void clearRally();
+
+  // The bot wants a second window opened (`second-rate`): the spec of the bot to make for it, once. The worker
+  // asks after each tick and makes that bot.
+  bool takeSecond(BotSpec& out);
 
  private:
   enum class Phase { Login, Config, Play };
@@ -263,6 +315,7 @@ class Bot {
   uint32_t cellGen_ = 0;
   int crossings_ = 0;
   int lastCrossLogTick_ = -1000000;
+  int lastCrossTick_ = -1000000;
 
   int hold_ = 0;
   int pauseSide_ = 0;
@@ -394,6 +447,52 @@ class Bot {
   double stuckHeading_ = 0;
   bool stuckRejoined_ = false;
   int connectRetries_ = 0;
+
+  // ----- leaving and joining again, and a second window (logic.hpp) -----
+
+  // The rate the next leave was drawn for, and the tick it is due (-1: none).
+  double leaveRate_ = 0;
+  int leaveNextTick_ = -1;
+  // A leave is due and waits for its moment: which, since when, and for a crossing the tick to go at (-1: the
+  // bot has not crossed yet).
+  bool leaveArmed_ = false;
+  LeavePlan leavePlan_{};
+  int leaveArmedTick_ = 0;
+  int leaveAtTick_ = -1;
+  // The tick the bot last set a block or a fluid down or threw something, and what and where.
+  int setDownTick_ = -1000000;
+  std::string setDownWhat_;
+  // The bot left (or its second window ended its game) and is not back in play: how it left, how long it chose
+  // to stay away, when it closed and when it began to join again, and how often it was turned away since.
+  bool away_ = false;
+  LeaveMoment awayMoment_ = LeaveMoment::Standing;
+  int awayTicks_ = 0;
+  bool joinBegan_ = false;
+  int awayTold_ = 0;
+  int64_t wentAtMs_ = 0;
+  int64_t joinAtMs_ = 0;
+  // The first game's side of a second window: the link, whether the worker has yet to make the window, and
+  // whether this game's connection ended while the window was open (it joins again when the window has closed).
+  std::shared_ptr<SecondLink> second_;
+  bool secondWanted_ = false;
+  bool endedBySecond_ = false;
+  double secondRate_ = 0;
+  int secondNextTick_ = -1;
+  // A second window: the tick it closes, once it is in the world (-1: not yet).
+  int secondCloseTick_ = -1;
+
+  // Runs the leaves and the second windows of a bot in play.
+  void tickLeave();
+  void leaveNow(LeaveMoment moment, int awayTicks);
+  // Connects to the address a bot that left joins again at.
+  void joinAgain();
+  // The bot is in play again after it left.
+  void backInPlay();
+  // The bot ended while it was away.
+  void endedAway(const std::string& why, bool failed);
+  const std::string& joinHost() const;
+  int joinPort() const;
+
   double progressX_ = 0;
   bool progressSet_ = false;
   float yaw_ = -90.f;

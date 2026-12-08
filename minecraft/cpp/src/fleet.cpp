@@ -41,7 +41,10 @@ struct Cmd {
     ConnectRetries,
     FullRetry,
     Hazards,
-    Rise
+    Rise,
+    RejoinRate,
+    SecondRate,
+    RejoinAt
   };
   Kind kind = Kind::StopAll;
   BotSpec spec;
@@ -286,6 +289,16 @@ struct Fleet::Worker {
         case Cmd::Kind::Rise:
           shared.maxRise = cmd.a;
           break;
+        case Cmd::Kind::RejoinRate:
+          shared.rejoinPerMinute = cmd.a;
+          break;
+        case Cmd::Kind::SecondRate:
+          shared.secondPerMinute = cmd.a;
+          break;
+        case Cmd::Kind::RejoinAt:
+          shared.rejoinHost = cmd.name;
+          shared.rejoinPort = static_cast<int>(cmd.a);
+          break;
       }
     }
   }
@@ -296,11 +309,22 @@ struct Fleet::Worker {
       drain();
       auto now = std::chrono::steady_clock::now();
       if (now >= next) {
+        // The second windows the bots asked for in this pass (`second-rate`): made after it, since making one adds
+        // to the list the pass walks.
+        std::vector<BotSpec> seconds;
         for (auto& b : bots) {
           if (!b || b->dead) continue;
           int before = b->fd;
           b->tick();
           rearm(*b, before);
+          BotSpec second;
+          if (b->takeSecond(second)) seconds.push_back(std::move(second));
+        }
+        for (auto& spec : seconds) {
+          // No view: a second window is not one of the fleet's bots in `stats` or `list`. Its counts are its own.
+          auto bot = std::make_unique<Bot>(std::move(spec), &shared, nullptr);
+          if (bot->start()) arm(*bot);
+          bots.push_back(std::move(bot));
         }
         reap();
         auto spent = std::chrono::steady_clock::now() - now;
@@ -601,6 +625,31 @@ void Fleet::setRise(double blocks) {
   }
 }
 
+void Fleet::setRejoinRate(double perMinute) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::RejoinRate);
+    cmd.a = perMinute;
+    w->push(std::move(cmd));
+  }
+}
+
+void Fleet::setSecondRate(double perMinute) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::SecondRate);
+    cmd.a = perMinute;
+    w->push(std::move(cmd));
+  }
+}
+
+void Fleet::setRejoinAt(const std::string& host, int port) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::RejoinAt);
+    cmd.name = host;
+    cmd.a = port;
+    w->push(std::move(cmd));
+  }
+}
+
 size_t Fleet::rally(double x, double z, double radius, long count) {
   auto picked = std::make_shared<std::vector<uint64_t>>();
   {
@@ -689,6 +738,32 @@ FleetStats Fleet::stats() {
   s.stuckTotal = c.stuckTotal.load(std::memory_order_relaxed);
   for (size_t kind = 0; kind < static_cast<size_t>(kHazKinds); kind++) s.hazAvoided[kind] = c.hazAvoided[kind].load(std::memory_order_relaxed);
   s.hazRetreats = c.hazRetreats.load(std::memory_order_relaxed);
+  s.rejoinAsked = c.rejoinAsked.load(std::memory_order_relaxed);
+  for (size_t i = 0; i < 3; i++) s.rejoinMoment[i] = c.rejoinMoment[i].load(std::memory_order_relaxed);
+  s.rejoinIn = c.rejoinIn.load(std::memory_order_relaxed);
+  s.rejoinAway = static_cast<uint64_t>(std::max<int64_t>(0, c.rejoinAway.load(std::memory_order_relaxed)));
+  s.rejoinFailed = c.rejoinFailed.load(std::memory_order_relaxed);
+  s.rejoinTold = c.rejoinTold.load(std::memory_order_relaxed);
+  s.rejoinBackMs = c.rejoinBackMs.load(std::memory_order_relaxed);
+  s.rejoinBackMsMax = c.rejoinBackMsMax.load(std::memory_order_relaxed);
+  s.rejoinJoinMs = c.rejoinJoinMs.load(std::memory_order_relaxed);
+  s.rejoinJoinMsMax = c.rejoinJoinMsMax.load(std::memory_order_relaxed);
+  for (size_t i = 0; i < 6; i++) s.rejoinJoinTime[i] = c.rejoinJoinTime[i].load(std::memory_order_relaxed);
+  s.toldOtherLogin = c.toldOtherLogin.load(std::memory_order_relaxed);
+  s.toldAwayOther = c.toldAwayOther.load(std::memory_order_relaxed);
+  s.secondAsked = c.secondAsked.load(std::memory_order_relaxed);
+  s.secondPlayed = c.secondPlayed.load(std::memory_order_relaxed);
+  s.secondToldEarlierSaving = c.secondToldEarlierSaving.load(std::memory_order_relaxed);
+  s.secondToldStillJoining = c.secondToldStillJoining.load(std::memory_order_relaxed);
+  s.secondToldOther = c.secondToldOther.load(std::memory_order_relaxed);
+  s.secondLost = c.secondLost.load(std::memory_order_relaxed);
+  s.secondEnded = c.secondEnded.load(std::memory_order_relaxed);
+  s.secondFirstEnded = c.secondFirstEnded.load(std::memory_order_relaxed);
+  s.secondFirstPlayedOn = c.secondFirstPlayedOn.load(std::memory_order_relaxed);
+  s.secondFirstBack = c.secondFirstBack.load(std::memory_order_relaxed);
+  s.secondFirstFailed = c.secondFirstFailed.load(std::memory_order_relaxed);
+  s.secondBothPlayed = c.secondBothPlayed.load(std::memory_order_relaxed);
+  s.secondNeitherPlayed = c.secondNeitherPlayed.load(std::memory_order_relaxed);
   ActivityCounters& a = activityCounters();
   for (size_t role = 0; role < static_cast<size_t>(kRoles); role++) {
     s.actSent[role] = a.sent[role].load(std::memory_order_relaxed);

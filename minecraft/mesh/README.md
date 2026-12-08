@@ -576,6 +576,19 @@ second, so a ramp to 3,000 can meet the line. Now (`minecraft/cpp/CK-MC-LOAD.md`
   joins: players disconnected for what their game left waiting, past their own bound or past the bound for all
   players. Both read 0 on a run whose bots do what the recipe gives them; above 0, the bots' own traffic was
   more than a player's.
+- **Bots that leave and join again, and second windows.** Until 2026-12-08 no bot ever left, so a run put none
+  of a server's work at a leaving and a joining under load: the record saved and let go, the next login's wait
+  for it, the claim taken again after a late release. `bots --rejoin-rate N` has each bot close its connection
+  and join again N times a minute: at once, after a second or after five; standing, within a second of a
+  crossing, or in the tick after it set something down. `bots --second-rate N` has each bot open a second window
+  of its own account N times a minute, as a player with two windows. Both join at the mesh's default server, as
+  a player's game does (`--rejoin-at joined`: the server the bot was added to). Both are off unless set, and
+  `botctl rejoin-rate N|off` and `botctl second-rate N|off` change them in a run. `look` and `watch --with-bots`
+  have one more line when either was used: how many left and by which moment, how many are back, away now or
+  never got back, the time from the close to play and of the join itself, and for the windows what each one and
+  its first game were told. A second window that got into the world while the first game was never ended is two
+  games of one account at once: it is counted apart and said loudly. `minecraft/cpp/CK-MC-LOAD.md`, "Leaving
+  and joining again, and a second window".
 
 **A look.** `mesh.py look --run $RUN --versions-cmd <command>` prints in a dozen lines what a join or a hold needs
 looked at: how many play; how evenly they stand (least, middle, most, and every server more than half again over

@@ -1953,6 +1953,8 @@ def print_watch(one, args):
             print("-- bots turned away with words: " + told_line(one["bots"]))
         if unsaved_bots_line(one["bots"]):
             print("-- bots told of a record that is not saved: " + unsaved_bots_line(one["bots"]))
+        if rejoin_line(one["bots"]):
+            print("-- bots that " + rejoin_line(one["bots"]))
 
 
 def read_versions(command):
@@ -2339,6 +2341,8 @@ def look_lines(now, before):
             lines.append(told_line(bots))
         if unsaved_bots_line(bots):
             lines.append("a record that is not saved, as the bots were told: " + unsaved_bots_line(bots))
+        if rejoin_line(bots):
+            lines.append("leaving and joining again: bots " + rejoin_line(bots))
     counts = sorted(now["players"].items(), key=lambda item: item[1])
     if counts:
         values = [count for _, count in counts]
@@ -3420,6 +3424,45 @@ def unsaved_bots_line(bots):
                if "told_stop_unknown" in bots else ""))
 
 
+def rejoin_line(bots):
+    """What the load clients' `stats` say of bots that left and joined again (`rejoin-rate`) and of second windows
+    of an account whose game plays (`second-rate`), on one line. "" for load clients from before 2026-12-08, and
+    when no bot ever left and no window was opened."""
+    asked, windows = bots.get("rejoin_asked", 0), bots.get("second_asked", 0)
+    if "rejoin_asked" not in bots or not (asked or windows or bots.get("told_other_login") or bots.get("told_away_other")):
+        return ""
+    back = bots.get("rejoin_in", 0)
+    half, seen, within = (back + 1) // 2, 0, "more than 30 s"
+    for key, words in (("le_1s", "1 s"), ("le_2s", "2 s"), ("le_5s", "5 s"), ("le_15s", "15 s"), ("le_30s", "30 s")):
+        seen += bots.get(f"rejoin_join_{key}", 0)
+        if back and seen >= half:
+            within = words
+            break
+    line = (f"left and joined again {show(asked)} time(s) ({show(bots.get('rejoin_standing', 0))} standing, {show(bots.get('rejoin_after_crossing', 0))} within a second "
+            f"of a crossing, {show(bots.get('rejoin_after_set_down', 0))} in the tick after setting something down); back in play {show(back)}, away now "
+            f"{show(bots.get('rejoin_away', 0))}, "
+            + (f"NEVER GOT BACK {show(bots['rejoin_failed'])} (a failure: each one's last line is in the load client's journal)" if bots.get("rejoin_failed") else "never got back 0")
+            + f"; turned away with words on the way {show(bots.get('rejoin_told', 0))} time(s)"
+            + (f"; from the close to play {show(round(bots.get('rejoin_back_ms', 0) / back / 1000, 2))} s on average and {show(round(bots.get('rejoin_back_ms_max', 0) / 1000, 2))} s "
+               f"at the longest (the time a bot chose to stay away is in it); the join itself {show(round(bots.get('rejoin_join_ms', 0) / back / 1000, 2))} s on average, "
+               f"half of them within {within}, {show(round(bots.get('rejoin_join_ms_max', 0) / 1000, 2))} s at the longest" if back else "")
+            + f"; a game told its player logged in from another place {show(bots.get('told_other_login', 0))} time(s)"
+            + (f"; DISCONNECTED WITH WORDS THE LOAD CLIENT DOES NOT KNOW {show(bots['told_away_other'])} time(s) (its journal has them)" if bots.get("told_away_other")
+               else "; disconnected with words the load client does not know 0"))
+    if windows:
+        line += (f". Second windows of an account whose game plays {show(windows)}: in the world {show(bots.get('second_played', 0))}; turned away because a game from before "
+                 f"was still being saved {show(bots.get('second_told_earlier_saving', 0))}, because another was still joining {show(bots.get('second_told_still_joining', 0))}, "
+                 f"with other words {show(bots.get('second_told_other', 0))}; lost or given up {show(bots.get('second_lost', 0))}; ended while in the world "
+                 f"{show(bots.get('second_ended', 0))}. The first game: ended {show(bots.get('second_first_ended', 0))}, played on {show(bots.get('second_first_played_on', 0))}, "
+                 f"back in play afterwards {show(bots.get('second_first_back', 0))}, "
+                 + (f"NEVER BACK {show(bots['second_first_failed'])}" if bots.get("second_first_failed") else "never back 0")
+                 + (f"; BOTH GAMES OF ONE ACCOUNT IN THE WORLD AT ONCE {show(bots['second_both_played'])} time(s): a fault of the server's" if bots.get("second_both_played")
+                    else "; both games in the world at once 0")
+                 + (f"; THE FIRST ENDED AND THE SECOND NEVER LET IN (NEITHER PLAYED) {show(bots['second_neither_played'])} time(s): a fault of the server's"
+                    if bots.get("second_neither_played") else "; neither in the world 0"))
+    return line
+
+
 def closed_bots(run, mesh):
     """{name: [reasons]} of the bots every load client lists as closed (ended, not retried), `stopped` ones left out."""
     gens = generators(run, mesh)
@@ -3543,6 +3586,16 @@ def cmd_bots(args):
             # How many blocks up a walking bot goes in one step (0: any height, the walk as it was): with none the
             # ground lets a bot up everywhere and down only by short drops, and the bots end on the high ground.
             first_lines.append(f"rise {args.rise:g}" if args.rise else "rise off")
+        if args.rejoin_rate is not None or args.second_rate is not None:
+            # Bots that leave and join again, and second windows of an account whose game plays (the load client of
+            # 2026-12-08). Both join at the address players are given, the mesh's default server, which sends each
+            # to the server that has them; --rejoin-at joined keeps them on the server the bot was added to.
+            front = next((s for s in mesh["servers"] if s.get("default")), None)
+            first_lines.append(f"rejoin-at {front['host']} {front['port']}" if front and args.rejoin_at == "default" else "rejoin-at off")
+            if args.rejoin_rate is not None:
+                first_lines.append(f"rejoin-rate {args.rejoin_rate:g}" if args.rejoin_rate else "rejoin-rate off")
+            if args.second_rate is not None:
+                first_lines.append(f"second-rate {args.second_rate:g}" if args.second_rate else "second-rate off")
         if args.full_retry is not None:
             # A bot told the shared world is full stops and is counted as told (the load client's own rule, and what
             # this sends as `off`); with a time it joins again that many seconds later, as a player who comes back.
@@ -3938,6 +3991,17 @@ def main(argv=None):
     p.add_argument("--full-retry", type=int,
                    help="the load client's `full-retry`: a bot told the shared world is full joins again so many seconds later (30 to 3600); "
                         "0, or without the flag, it stops and is counted as told full (the load client's own default)")
+    p.add_argument("--rejoin-rate", type=float,
+                   help="the load client's `rejoin-rate`: times a bot a minute closes its connection and joins again (0.01 to 60; 0 or without the flag: never). "
+                        "A third at once, a third after one second, a third after five; a third while standing, a third within a second of a crossing, a third "
+                        "in the tick after setting a block or a fluid down or throwing something. For every bot of the load client, now and later; "
+                        "`botctl rejoin-rate N|off` changes it in a run")
+    p.add_argument("--second-rate", type=float,
+                   help="the load client's `second-rate`: times a bot a minute opens a second connection of its account while its game plays, as a player "
+                        "with two windows (0.01 to 60; 0 or without the flag: never)")
+    p.add_argument("--rejoin-at", choices=("default", "joined"), default="default",
+                   help="where a bot that left joins again and a second window joins: `default`, the mesh's default server, as a player's game does; "
+                        "`joined`, the server the bot was added to")
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--check-seconds", type=float, default=5.0, help="how long after the last wave to ask which of the bots are closed already")
     p.add_argument("--ground", action="store_true", help="the bots walk: no altitude and no clearance (a payload made with --ground)")

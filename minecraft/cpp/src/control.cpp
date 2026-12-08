@@ -260,6 +260,25 @@ std::string ControlHandler::execute(const std::string& line, bool& quit) {
       fleet_.setRise(blocks);
       return "ok";
     }
+    if (cmd == "rejoin-rate" || cmd == "second-rate") {
+      if (tok.size() != 2) throw std::runtime_error(cmd + " needs times a bot a minute, 0.01 to 60, or off");
+      double rate = tok[1] == "off" ? 0.0 : parseNumber(tok[1]);
+      if (tok[1] != "off" && (rate < 0.01 || rate > 60.0)) throw std::runtime_error(cmd + " is 0.01 to 60 a minute, or off");
+      if (cmd == "rejoin-rate") fleet_.setRejoinRate(rate);
+      else fleet_.setSecondRate(rate);
+      return "ok";
+    }
+    if (cmd == "rejoin-at") {
+      if (tok.size() == 2 && tok[1] == "off") {
+        fleet_.setRejoinAt("", 0);
+        return "ok";
+      }
+      if (tok.size() != 3) throw std::runtime_error("rejoin-at needs host port, or off");
+      long port = parseWhole(tok[2]);
+      if (port < 1 || port > 65535) throw std::runtime_error("rejoin-at port is 1 to 65535");
+      fleet_.setRejoinAt(tok[1], static_cast<int>(port));
+      return "ok";
+    }
     if (cmd == "grid") {
       if (tok.size() == 2 && tok[1] == "off") {
         fleet_.setGrid(Grid{});

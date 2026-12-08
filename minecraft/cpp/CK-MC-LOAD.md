@@ -262,7 +262,7 @@ A bot that loses its connection while dead is still dead when it rejoins. It ask
 
 A bot that has been placed at least once logs in again when it loses its connection. Lost means: the socket closed, a socket error, a failed send or receive, a frame that cannot be read, a disconnect packet in login, configuration or play, a rejoin that could not connect, or more than 1 MB the server has not taken.
 
-- The rejoin goes to the host and port of the bot's `add` line, not to the last transfer target. It is a fresh login: handshake state 2, no cookies.
+- The rejoin goes to the host and port of the bot's `add` line, not to the last transfer target. It is a fresh login: handshake state 2, no cookies. (A bot that left by itself joins again at the `rejoin-at` address, and so do its tries after it is turned away there: "Leaving and joining again, and a second window".)
 - The bot waits first: 2 s, 4 s, 8 s, 16 s, then 30 s for every later attempt. Each wait is drawn within 25% either way.
 - The log line is `Load1 rejoin N after: <reason>`, written when the connection is lost. `N` is the attempt, from 1.
 - 120 s (2,400 ticks) of play on one connection, counted from its first position, sets the attempt count back to 0.
@@ -294,6 +294,34 @@ A login the server holds while a short wait in the line passes (18 s at the most
 The lines: `Load1 told to wait in the sign-in line (420 ahead): joins again in 40 s, told 1 time(s)`, `Load1 in the world 43 s after it was first told to wait in the sign-in line (told 1 time(s))`, `Load1 told the shared world is full: it stops`, `Load1 told the shared world is full: joins again in 600 s`. A bot that is away has no socket, and `stats` counts it as `connecting`.
 
 The words are read as the mod writes them on its `dev` of 2026-12-06 (`session/LineMessage`, `hubs/WorldFull`). If they change there, the bot reads them as any other disconnect again, which is what it did before: a connect retry. `protocol_test` holds them to the letter.
+
+## Leaving and joining again, and a second window
+
+A player leaves and joins again all the time, and a server has work to do each time: the leaving game's record is saved and let go, and the game that joins waits for that. Until 2026-12-08 a bot never left unless its connection was lost, so a run exercised none of it.
+
+**`rejoin-rate N`** (times a bot a minute, 0.01 to 60; `off`, which it is unless set). A bot in play closes its connection now and then and joins again. It closes as a game that is shut does: the connection goes and nothing is said first. The time to a bot's next leave is half to one and a half times `1 / N` minutes.
+
+- **How long it stays away.** At once, one second or five seconds, a third of the times each. "At once" is in the same tick: the new connection is opened before the server has heard that the old one closed.
+- **When it leaves.** A third of the times while it stands with nothing under way. A third within a second of walking over a line of the crossing grid, when the server on the other side is taking it on or has just done so. A third in the tick after it set a block or a fluid down or threw something, so that what it gave the world a moment before must be there once when it is back. A bot that waits 45 s for a crossing or for something to set down leaves standing, and so does a bot with no grid or with a role that sets nothing down (`mobs`, idle).
+- **Where it joins again.** At the address `rejoin-at host port` names, which is the one players are given: its server sends each player to the server that has them. Without `rejoin-at` (or after `rejoin-at off`) it joins again where it was added. It is a fresh login: handshake state 2, no cookies.
+- **Turned away on the way.** A server that is not done with the bot's last game turns it away with words ("Turned away with words"). The bot reads them and joins again as it does after any join that did not get in, and the whole is one rejoin: the times below run from the close to play.
+- **What was under way.** An action whose answer had not come when the bot left is counted neither as done nor as refused.
+- **A bot that never gets back** ends after its ten tries like any other and is counted as `rejoin_failed`. Its last line says why.
+
+The lines: `Load1 leaves (standing): joins again in 5 s`, `Load1 leaves (after a crossing): joins again at once`, `Load1 leaves (after it set something down: place 1987 64 -55): joins again in 1 s`, `Load1 in play again 6952 ms after it left (standing, away 5 s), 1949 ms after it began to join, turned away 1 time(s) on the way`, `Load1 never got back after it left (standing): <reason>`.
+
+**`second-rate N`** (the same range; `off` unless set). A bot in play opens a second connection of its own account, as a player with two windows does. The second window joins at the `rejoin-at` address, stands, does nothing, and is closed two to four seconds after it is in the world, or as soon as it is turned away. It is no bot of the fleet's: `stats` and `list` do not count it among the bots, and its lines carry the name with `#2` (`Load1#2 ...`).
+
+What a CrowdyCraft server does with it is the game's own rule: the newer login wins. The game that was there is ended with `You logged in from another location` (it comes as the key `multiplayer.disconnect.duplicate_login`), its record is saved, and the second is let in; when that takes longer than fifteen seconds the second is turned away with the words of "Told at a join that another game of the player's is there". The bot counts whichever happens:
+
+- The second window: in the world (`second_played`), turned away (`second_told_earlier_saving`, `second_told_still_joining`, `second_told_other`), lost with nothing said or given up after 60 s (`second_lost`), ended while it was in the world (`second_ended`).
+- The first game: ended while the window was open (`second_first_ended`), or played on throughout (`second_first_played_on`). A first game that was ended does not join again while its window is open, since that would put its own window out. It joins again one second after the window closed, at the `rejoin-at` address, and is counted when it is back in play (`second_first_back`) or when it never gets back (`second_first_failed`).
+- **Both in the world at once** (`second_both_played`): the window got into the world and the first game was never ended. That is a fault of the server's, and it is counted apart so that it is seen.
+- **Neither in the world** (`second_neither_played`): the first game was ended for the window and the window was then turned away or lost. The server ended a game and let none in: the other fault, counted apart too. The first game still joins again a second after the window is gone.
+
+The lines: `Load1 opens a second window`, `Load1#2 in the world: closes in 2.6 s`, `Load1#2 turned away: config disconnect <words>`, `Load1 ended while its second window was open: play disconnect multiplayer.disconnect.duplicate_login`, `Load1 goes back to its first window: joins again in 1 s`, `Load1 in play again 1000 ms after its second window closed`, `Load1 played on: its second window did not get into the world`, `Load1 played on while its second window was in the world: two games of one account at once`, `Load1 was ended for its second window, and the window never got into the world: neither played`.
+
+A bot does not leave while it has a second window, and opens no window while a leave waits for its moment.
 
 ## Told in play: a record that is not saved
 
@@ -393,6 +421,7 @@ These are the lines to count.
 | `Load1 no position after respawn, flying on` | 3 s passed after a `RESPAWN` with no position. |
 | `Load1 crossed c12->c13` | The bot's grid cell changed on one connection. |
 | `Load1 max runtime (~180s)` | `--max-seconds` ran out. The bot stops. There is no `closed:` line. |
+| `Load1 leaves (...): joins again ...`, `Load1 in play again N ms after it left (...)`, `Load1 never got back after it left (...): <reason>`, `Load1 opens a second window`, `Load1#2 ...` | "Leaving and joining again, and a second window". |
 | `Load1 closed: ...` | The bot ended and will not retry. Reasons include `encryption requested`, and what lost the connection last (`connect 127.0.0.1`, `connect failed`, `resolve host`, `login disconnect ...`, `config disconnect`, `connection closed`, `socket error`) followed by `(connect retries used: 10)` or `(10 rejoins used)`. |
 
 A bot ended by `stop` or `stop-all` prints no line. `list closed` shows it as `Load1:stopped`.
@@ -440,7 +469,7 @@ Packet ids are already in `include/PacketIds.hpp` for protocol 777 (Minecraft 26
 
 Both have to pass before any bot touches a mesh. Neither needs a Minecraft server. `ctest` runs both.
 
-`protocol_test` prints `protocol_test: ok`. It takes about two and a half minutes. With one argument it runs one section: `unit`, `basics`, `ground`, `activity`, `hazards`, `survival`, `rejoin`, `told`, `closed` or `mass`.
+`protocol_test` prints `protocol_test: ok`. It takes about three minutes. With one argument it runs one section: `unit`, `basics`, `ground`, `activity`, `hazards`, `survival`, `rejoin`, `leave`, `told`, `closed` or `mass`.
 
 | Section | What it checks |
 | --- | --- |
@@ -451,6 +480,7 @@ Both have to pass before any bot touches a mesh. Neither needs a Minecraft serve
 | `hazards` | The look at the ground, with no socket: each harmful block is seen in its column and not in the next; the step beside it is refused from two columns off, straight and across a corner, and so is every step nearer; steps along it, away from it and out of it are taken; lava three blocks down counts and four does not; a drop of six is refused, of three is not, and a walker in the air is not asked; water three deep is waded into near a bank and not 14 blocks from one; a look is kept until a block changes. Then scripted servers. A bot whose cow comes in one write with its join hits it, five bots running (the 400-bot flake). A bot at 4 blocks/s for 12 s in a box with lava, fire, a cactus, magma, berries, powder snow and a pit never has its box over any and never goes down the pit, and with `hazards off` does within 30 s. A damage event that names nobody, and less health with no event, turn the bot back along its path to within half a block of where it was; a mob's blow does not. A bot walled in under a lid is put back at every move into a block: it is found held, turns, hops, digs out through the lid and the east wall and says `free: dig`. A bot put back at every move on open ground goes through the same, asks to be moved, is named by `list stuck`, sends 6 positions or fewer in 4 s of waiting, logs in again, and is freed by a teleport. A bot on a top six blocks up comes down after a minute and not before; on one 16 up it stays. A `stand` bot placed two blocks up comes down and then sends, in 4 s, 3 to 5 positions, 70 to 90 tick ends and nothing else; a wander bot does the same at `speed 0` and walks again after. A bot whose first two connections are closed is in the world on the third, no sooner than 1.4 s and 2.9 s later, with two connect retries and no rejoin counted; with `connect-retries 0` it ends. |
 | `survival` | Against a scripted server: `altitude` climbs 0.4 a tick inside the bot's box; a kill of another player is ignored; health 0 brings one respawn request with action 0 and no moves; the respawn position brings player-loaded, the flying abilities and `respawned`; a bot outside its box flies back; a `RESPAWN` with no death waits for a position; with no position the bot flies on after 3 s; the crossing counter and its line. |
 | `rejoin` | A transfer uses handshake state 3 and keeps a cookie. After the transfer target drops the socket, the bot comes back to the first server no sooner than 1.4 s later, with state 2 and no cookie. A play disconnect is a second rejoin. |
+| `leave` | Against two scripted servers, one the bot is added to and one `rejoin-at` names. With `rejoin-rate` a bot closes its connection by itself, joins again at the second with handshake state 2 and no cookie, is turned away there once with the words for a game still being saved, joins again and is counted as one rejoin with its two times; with the rate off it stays; one that the server then asks for encryption never gets back and is counted as failed. With `second-rate`: a second window turned away and the first game playing on; a window let in while the first is never ended, counted as both in the world at once; a window let in and the first ended with the game's own words, which does not join again until the window has closed and is then counted as back; the first ended and the window then turned away, counted as neither played. The window is not one of the fleet's bots in `stats`. (The draw of the moment and the time away, the interval, the counts of how long a join took and the control lines are in `unit`.) |
 | `told` | A scripted server that turns a bot away in the configuration state: told to wait in the sign-in line twice and then let in, with no retry used and never sooner than told; told the world is full, stopped and not back; `full-retry`; told busy. (The words themselves are in `unit`: the sign-in line's, the full world's, and what a server says in play of a record that is not saved.) |
 | `closed` | 300 bots at a closed port, with no connect retry allowed, all end as closed with a reason, and a capped `list` ends with `...`. |
 | `mass` | 400 bots on two workers, each sent 25 chunks with blocks, an inventory, six cows and six items, every role in use at 600 actions a minute: all placed, every role acts, every one of the mobs bots (about 80) has hit a cow, and the longest tick pass is under 50 ms (3 ms here). Then 400 wander bots with no role, the same limit. `rally` picks the first ten in play. `list` is in add order. |
@@ -548,6 +578,9 @@ quit
 | `rise N` / `rise off` | `ok` | With hazards on, how many blocks up a walking bot goes in one step, 1 to 64, for every bot now and later. Off (any height) unless set. |
 | `altitude y` | `ok` | Every bot now and later flies at feet Y `y`, -2048 to 100000. `altitude off` goes back to the clearance rule. |
 | `grid originX originZ cellBlocks cols rows` | `ok` | Sets the crossing grid. `grid off` removes it. |
+| `rejoin-rate N` / `rejoin-rate off` | `ok` | Times a bot a minute closes its connection and joins again, 0.01 to 60, for every bot now and later ("Leaving and joining again, and a second window"). Off unless set. |
+| `second-rate N` / `second-rate off` | `ok` | Times a bot a minute opens a second window of its account while its game plays, 0.01 to 60. Off unless set. |
+| `rejoin-at host port` / `rejoin-at off` | `ok` | The address a bot that left joins again at, and a second window joins at. Off unless set: where the bot was added. |
 
 The four `activity` commands are in "Activities".
 
@@ -609,6 +642,26 @@ The first seven are how many bots are in each phase now.
 | `stuck_total` | Times a bot came to be held, since the process started. |
 | `haz_avoided_<kind>` | Times a bot came up to something and did not step on: `lava`, `fire`, `magma`, `cactus`, `berry`, `powder_snow`, `drop`, `water`, `rise` ("Hazards"). One for each time it comes up to it, not one a tick. |
 | `haz_retreats` | Times a bot the world hurt walked away or back. |
+| `rejoin_asked` | Times a bot left to join again (`rejoin-rate`), since the process started. |
+| `rejoin_standing`, `rejoin_after_crossing`, `rejoin_after_set_down` | Those, by the moment the bot left at. They add up to `rejoin_asked`. |
+| `rejoin_in` | Bots back in play after they left. |
+| `rejoin_away` | Bots that left and are not back yet, at this moment (a first game whose second window ended it is among them). A run that measures can wait for 0. |
+| `rejoin_failed` | Bots that left and never got back: they ended on the way. A failure. The journal has `never got back after it left` with the reason. |
+| `rejoin_told` | Times a bot that had left was turned away with words before it was back. |
+| `rejoin_back_ms`, `rejoin_back_ms_max` | For the bots back in play: the milliseconds from the close to play, added up and the longest. The time the bot chose to stay away is in it. |
+| `rejoin_join_ms`, `rejoin_join_ms_max` | The same from the moment the bot began to join again. |
+| `rejoin_join_le_1s`, `_le_2s`, `_le_5s`, `_le_15s`, `_le_30s`, `_gt_30s` | How many of those joins took up to 1 s, 2 s, 5 s, 15 s, 30 s, longer. They add up to `rejoin_in`, and the half-way one is the median to that grain; each rejoin's own times are in the journal. |
+| `told_other_login` | Times a game was told its player logged in from another place. With `second-rate` it is the first game of a bot whose second window was let in. Without it, a name is in play twice. |
+| `told_away_other` | Times a bot was disconnected with words this client does not know (not the empty disconnect). Above 0, read the journal: `rejoin N after: ... disconnect <words>`. |
+| `second_asked` | Second windows opened (`second-rate`). |
+| `second_played` | Second windows that got into the world. |
+| `second_told_earlier_saving`, `second_told_still_joining`, `second_told_other` | Second windows turned away: a game from before still being saved, another still joining, any other words. |
+| `second_lost` | Second windows whose connection was lost before they were in the world with nothing said, or that were neither in nor turned away after 60 s. |
+| `second_ended` | Second windows that were in the world and were ended before the bot closed them. |
+| `second_first_ended`, `second_first_played_on` | The first game of a bot with a second window: ended while the window was open, or playing on when it had ended without getting in. |
+| `second_first_back`, `second_first_failed` | First games that were ended and are back in play, and that never got back. |
+| `second_both_played` | Times a second window was in the world and the first game was never ended: two games of one account at once. A fault of the server's. |
+| `second_neither_played` | Times the first game was ended for a second window that then never got into the world: for that while neither played. A fault of the server's. |
 
 The counts are read from atomics while the workers run. Two fields of one reply can be a tick apart.
 

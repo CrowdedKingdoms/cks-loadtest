@@ -52,6 +52,11 @@ class Fleet {
   void setHazards(bool on);
   // With hazards on: how many blocks up a walking bot goes in one step. 0: any height.
   void setRise(double blocks);
+  // `rejoin-rate`, `second-rate`: times a bot a minute leaves and joins again, and opens a second window of its
+  // account. 0: never. `rejoin-at`: the address both join at; port 0: where the bot was added.
+  void setRejoinRate(double perMinute);
+  void setSecondRate(double perMinute);
+  void setRejoinAt(const std::string& host, int port);
   // The block coordinates a role is given. An empty list takes them away.
   void setActivityPoints(Role role, std::vector<BlockPos> points);
   // Sends the first `count` bots in play (in the order they were added; all when count < 0)
