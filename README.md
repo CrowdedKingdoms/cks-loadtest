@@ -584,6 +584,15 @@ removes the players the client made.
 against a tier and what it needs set up first, what it leaves behind, what each number
 in the summary means, and when a run passes.
 
+## New players joining at a rate: `join-ramp`
+
+`join-ramp/join-ramp.mjs` (Node, with CrowdyJS) makes new players arrive at a fixed rate
+and times every step of each join: the managed sign-in, the actor record, the reads, the
+carry on a fleet session and the first hub call. It records what the sign-in line told
+each waiting player, and which Application API instance served or refused each sign-in.
+[docs/JOIN-RAMP.md](docs/JOIN-RAMP.md) says how to run it, how it spreads sign-ins over
+the API's instances and what each way models, its stop rules, and what it writes.
+
 ## Scope
 
 The tool exercises the public GraphQL APIs and the public UDP wire protocol —
@@ -624,6 +633,7 @@ src/
     SelfTest.cpp      --self-test
 tests/                wire, config, stats merge, hot-add, HTTP control; fleet_* for ck-fleet-load
 docs/FLEET-LOAD.md    ck-fleet-load: what it proves, how to run it, the summary
+join-ramp/            join-ramp.mjs: new players joining at a rate (Node); docs/JOIN-RAMP.md
 ```
 
 ## Versioning
