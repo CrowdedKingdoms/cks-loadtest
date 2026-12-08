@@ -312,6 +312,8 @@ The lines: `Load1 leaves (standing): joins again in 5 s`, `Load1 leaves (after a
 
 **`giveup-share S`** (0 to 1; 0 unless set). That share of the bots that leave give their first join up: the bot connects, begins to log in, and closes the connection one to eight ticks later (50 to 400 ms), before it is in the world, as a player who closes the game while it joins. A join through a default server takes about 300 ms on one machine, so joins are given up at every stage: connecting, logging in, configuring, at the server the bot was sent on to. Half a second to two seconds later it joins again, and that join is not given up. A bot that was in the world before its tick came is not counted. The lines: `Load1 gives up its join 152 ms after it began (configuring, at the server it was sent on to): joins again in 900 ms`, and `, gave a join up on the way` at the end of its `in play again` line. Counted as `rejoin_given_up`.
 
+**`leave-at-handing S`** (0 to 1; 0 unless set). At that share of its handings on, a bot that leaves at all (`rejoin-rate`) takes the leave it has coming there and then: within a second of its server handing it on, as a leave "after a crossing", and not at the time it was due. The time of its next leave is drawn afresh once it has left, as after any leave. Without it a leave draws its moment first and a third of them wait for a handing on, up to five minutes; a bot is handed on about once in four minutes, so few are caught (25 of 225 leaves on the local soak of 2026-12-08, with 394 handings on in its twenty minutes). With `leave-at-handing 0.25` a quarter of the handings on are leaves: about a hundred in such a run. Not a bot with a leave already armed, nor one whose second window is open. The line and the counter are those of a leave after a crossing (`rejoin_after_crossing`).
+
 **What a bot carries across a leave.** When a bot leaves (and when a second window ends its game), what the server last said it carries is noted: every item's count, added up over its slots. The first inventory the server sends it when it is back is compared with that.
 
 - **The same** (`carried_same`): nothing differs. No line.
@@ -594,6 +596,7 @@ quit
 | `rejoin-at host port` / `rejoin-at off` | `ok` | The address a bot that left joins again at, and a second window joins at. Off unless set: where the bot was added. |
 | `carried-ignore item,item,...` / `carried-ignore off` | `ok items=N` | The items left out when what a bot carries is compared across a leave: the server's kit for load accounts. Names as the game has them, with or without `minecraft:`. None unless set. |
 | `giveup-share S` | `ok` | The share, 0 to 1, of the bots that leave whose first join is given up before it is in the world. 0 unless set. |
+| `leave-at-handing S` | `ok` | The share, 0 to 1, of a bot's handings on at which it takes the leave it has coming, within a second of being handed on. 0 unless set. |
 | `handoff-margin N` | `ok` | How many blocks past a line of the crossing grid a server hands a player on, 0 to 64: the cluster's `margin_blocks`. 8 unless set. Only the bots that leave after a crossing use it. |
 
 The four `activity` commands are in "Activities".

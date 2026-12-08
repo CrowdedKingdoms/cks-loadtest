@@ -27,7 +27,7 @@ void usage() {
       << "                          activity, activity-rate, activity-flow, activity-points,\n"
       << "                          connect-retries, full-retry, hazards, rise,\n"
       << "                          rejoin-rate, second-rate, rejoin-at, handoff-margin,\n"
-      << "                          giveup-share, carried-ignore\n"
+      << "                          giveup-share, carried-ignore, leave-at-handing\n"
       << "  --threads N             worker threads (default 1)\n"
       << "  --journal PATH          every bot's lines go to PATH, not to stdout\n"
       << "  --bounds minX,minZ,maxX,maxZ   wander turns back at this rectangle\n"

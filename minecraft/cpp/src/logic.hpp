@@ -238,6 +238,12 @@ LeavePlan leavePlan(double unitMoment, double unitAway);
 // the mean. `first`: the one after the rate was set, a tenth to one and a half, so that bots given a rate together
 // do not all go at the same time. `unit` is in [0, 1).
 int leaveIntervalTicks(double perMinute, double unit, bool first);
+// `leave-at-handing`: whether a bot takes the leave it has coming at this handing on, within a second of it, and
+// not at the time it was due. A leave whose moment is drawn first and then waits for a handing on catches few (a
+// bot is handed on about once in four minutes: 25 of 225 leaves on the local soak of 2026-12-08); a bot that takes
+// a share of its handings on leaves there as often as that share. Only a bot that leaves at all (`rejoins`), with
+// no leave armed and no second window open. `unit` is in [0, 1).
+bool takesHandingOn(double share, double unit, bool rejoins, bool armed, bool secondOpen);
 // A bot that waits for a crossing leaves this many ticks after its server handed it on, at the most.
 inline constexpr int kLeaveCrossingWithinTicks = 20;
 // A bot that waits for a crossing and is not handed on in this long (five minutes) leaves standing; one that

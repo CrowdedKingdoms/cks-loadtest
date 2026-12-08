@@ -61,6 +61,8 @@ class Fleet {
   void setHandoffMargin(double blocks);
   // `giveup-share`: the share of the bots that leave whose first join is given up before it is in the world.
   void setGiveUpShare(double share);
+  // `leave-at-handing`: the share of a bot's handings on at which it takes the leave it has coming.
+  void setLeaveAtHanding(double share);
   // `carried-ignore`: the items (gen::kItems indexes) left out when what a bot carries is compared across a leave.
   void setCarriedIgnore(const std::vector<int32_t>& items);
   // The block coordinates a role is given. An empty list takes them away.

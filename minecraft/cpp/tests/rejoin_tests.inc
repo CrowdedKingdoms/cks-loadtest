@@ -7,6 +7,15 @@ static void testLeaveLogic() {
   check(leavePlan(0.34, 0.34).moment == LeaveMoment::Crossing && leavePlan(0.34, 0.34).awayTicks == 20, "leave: after a crossing, one second");
   check(leavePlan(0.99, 0.99).moment == LeaveMoment::SetDown && leavePlan(0.99, 0.99).awayTicks == 100, "leave: after it set something down, five seconds");
   check(leavePlan(1.0, 1.0).moment == LeaveMoment::SetDown && leavePlan(-1.0, -1.0).awayTicks == 0, "leave: the ends are held");
+  check(leavePlan(0.5, 0.0).moment == LeaveMoment::Crossing, "leave: the middle third is after a crossing");
+  // `leave-at-handing`: a share of a bot's handings on, for a bot that leaves at all, with no leave armed and no
+  // second window open.
+  check(!takesHandingOn(0.0, 0.0, true, false, false), "leave at handing: off unless set");
+  check(takesHandingOn(0.25, 0.24, true, false, false) && !takesHandingOn(0.25, 0.25, true, false, false), "leave at handing: that share");
+  check(takesHandingOn(1.0, 0.999, true, false, false), "leave at handing: every one");
+  check(!takesHandingOn(1.0, 0.0, false, false, false), "leave at handing: not a bot that does not leave");
+  check(!takesHandingOn(1.0, 0.0, true, true, false), "leave at handing: not with a leave armed");
+  check(!takesHandingOn(1.0, 0.0, true, false, true), "leave at handing: not with a second window open");
   int moments[3] = {0, 0, 0};
   int aways[3] = {0, 0, 0};
   Rng rng(seedFromName("leave"));
@@ -75,6 +84,7 @@ static void testLeaveLogic() {
                     "rejoin-at 127.0.0.1 25565\nrejoin-at off\nrejoin-at 127.0.0.1\nrejoin-at 127.0.0.1 0\nrejoin-at 127.0.0.1 70000\n"
                     "handoff-margin 8\nhandoff-margin 0\nhandoff-margin 65\n"
                     "giveup-share 0.25\ngiveup-share 0\ngiveup-share 1.5\ngiveup-share\n"
+                    "leave-at-handing 0.25\nleave-at-handing 0\nleave-at-handing 1.5\nleave-at-handing\n"
                     "carried-ignore cobblestone,minecraft:water_bucket\ncarried-ignore off\ncarried-ignore cobblestone,nosuchthing\n";
   std::string out;
   handler.feed(buf, out);
@@ -85,6 +95,7 @@ static void testLeaveLogic() {
                                    "ok", "ok", "err rejoin-at needs host port, or off", "err rejoin-at port is 1 to 65535", "err rejoin-at port is 1 to 65535",
                                    "ok", "ok", "err handoff-margin is 0 to 64 blocks",
                                    "ok", "ok", "err giveup-share is 0 to 1", "err giveup-share needs a share, 0 to 1",
+                                   "ok", "ok", "err leave-at-handing is 0 to 1", "err leave-at-handing needs a share, 0 to 1",
                                    "ok items=2", "ok items=0", "err carried-ignore: no item called nosuchthing"};
   check(replies.size() == want.size(), "leave: control replies, got " + std::to_string(replies.size()));
   for (size_t i = 0; i < want.size() && i < replies.size(); i++) {
