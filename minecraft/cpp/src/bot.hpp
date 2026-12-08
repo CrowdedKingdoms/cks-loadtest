@@ -129,6 +129,7 @@ struct Counters {
   std::atomic<uint64_t> toldUnsaved{0};
   std::atomic<uint64_t> toldSavedAgain{0};
   std::atomic<uint64_t> toldStillCrossing{0};
+  std::atomic<uint64_t> toldOutsideBox{0};
   std::atomic<uint64_t> toldStopUnknown{0};
   std::atomic<uint64_t> actRefusedTold{0};
   // Bots held in one place now, and how many times a bot came to be.
