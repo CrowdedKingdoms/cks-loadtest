@@ -6,6 +6,7 @@
 //        [--hub on|off] [--servers N] [--workers N] [--prefix jr-<run>-] [--hold-s 30]
 //        [--give-up-s 900] [--summary-file F]      (seconds.jsonl and refusals-w<k>.jsonl beside F)
 //        [--spread off|server|player|addresses:K[:seed]] [--lb-cookies v1,v2,..] [--lb-names n1,n2,..]
+//        [--lb-urls -,-,https://<instance 3>/graphql,..]
 //        [--hub-pace 5] [--hub-retries 3] [--hub-retry-ms 2000]
 //        [--stall-signins 100] [--stall-window-s 30] [--stall-waiting 5000]
 //
@@ -31,6 +32,9 @@
 // without help every sign-in lands on one instance. `--lb-cookies` are the balancer's cookie
 // values of the instances in service (the operator reads them off the balancer); with them
 // the run sends each sign-in to the instance its mode chooses. `off` sends no cookie.
+// `--lb-urls` names, for the instances the balancer cannot pin a client to, the instance's
+// own address (`-` for the others): a sign-in for such an instance goes straight to it, as
+// the calls a player makes after its sign-in do. That skips the balancer for those sign-ins.
 //
 // HUB CONNECTIONS ARE PACED (--hub-pace, 5 a second for the whole run) and one that is
 // refused is tried again (--hub-retries): an execution host limits how fast one network
@@ -64,7 +68,7 @@ import { dirname, join } from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  answeredBy, dist, hubSlot, instanceFor, instanceForServer, labelOf, parseSpread, perInstance, pct, stalled,
+  answeredBy, dist, hubSlot, instanceFor, instanceForServer, labelOf, parseSpread, perInstance, pct, routeFor, stalled,
 } from './join-ramp-lib.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -77,7 +81,7 @@ const STEPS = ['signin_call', 'signin_refused', 'signin_wait', 'actor', 'reads',
 const list = (v) => String(v ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 
 function parseArgs(argv) {
-  const a = { hub: 'on', holdS: 30, giveUpS: 900, worker: -1, spreadText: 'off', lbCookies: [], lbNames: [], lbCookieName: 'cks_ga',
+  const a = { hub: 'on', holdS: 30, giveUpS: 900, worker: -1, spreadText: 'off', lbCookies: [], lbNames: [], lbUrls: [], lbCookieName: 'cks_ga',
     hubPace: 5, hubRetries: 3, hubRetryMs: 2000, stallSignIns: 100, stallWindowS: 30, stallWaiting: 5000, setupT0: 0 };
   for (let i = 0; i < argv.length; i += 1) {
     const k = argv[i]; const v = () => argv[++i];
@@ -90,6 +94,7 @@ function parseArgs(argv) {
     else if (k === '--hub-type') a.hubType = v(); else if (k === '--hub-method') a.hubMethod = v();
     else if (k === '--spread') a.spreadText = v(); else if (k === '--lb-cookies') a.lbCookies = list(v());
     else if (k === '--lb-names') a.lbNames = list(v()); else if (k === '--lb-cookie-name') a.lbCookieName = v();
+    else if (k === '--lb-urls') a.lbUrls = list(v()).map((u) => (u === '-' ? null : u));
     else if (k === '--hub-pace') a.hubPace = Number(v()); else if (k === '--hub-retries') a.hubRetries = Number(v());
     else if (k === '--hub-retry-ms') a.hubRetryMs = Number(v());
     else if (k === '--stall-signins') a.stallSignIns = Number(v()); else if (k === '--stall-window-s') a.stallWindowS = Number(v());
@@ -107,6 +112,13 @@ function parseArgs(argv) {
     console.error('this never runs against production: --api must be a dev or test address'); process.exit(2);
   }
   a.estate = host.split('.').slice(1).join('.');
+  for (const u of a.lbUrls) {
+    if (u === null) continue;
+    let ok = false;
+    try { const p = new URL(u); ok = p.protocol === 'https:' && p.hostname.endsWith(`.${a.estate}`); } catch { /* refused below */ }
+    if (!ok) { console.error('--lb-urls: https addresses inside the --api address\'s own environment, or - for none'); process.exit(2); }
+  }
+  if (a.lbUrls.length && a.lbUrls.length !== a.lbCookies.length) { console.error('--lb-urls names one entry for each of --lb-cookies'); process.exit(2); }
   a.servers ??= Math.max(1, Math.ceil(a.players / 200));
   a.workers ??= Math.min(8, Math.max(1, Math.ceil(a.rate / 25)));
   a.workers = Math.min(a.workers, a.servers);
@@ -166,10 +178,12 @@ async function worker(a) {
   // ── the servers this worker holds: a fleet session and a hub connection each ──
   const servers = [];
   const setup = { sessionOpenMs: [], sessionConnectMs: [], hubConnectMs: [], busy: 0, hubRetries: 0, hubRefusals: {} };
-  const cookieOfServer = (index) => { const i = instanceForServer(a.spread, C, index); return i < 0 ? null : a.lbCookies[i]; };
-  async function must(what, query, variables, cookie) {
+  /** Where a call for instance `i` goes: its own address when one was given, else the entry address with its cookie. */
+  const routeTo = (i) => routeFor(i, a.api, a.lbCookies, a.lbUrls);
+  const routeOfServer = (index) => routeTo(instanceForServer(a.spread, C, index));
+  async function must(what, query, variables, route) {
     for (let i = 0; ; i += 1) {
-      const r = await gql(a.api, query, variables, ORG_TOKEN, cookie);
+      const r = await gql(route.url, query, variables, ORG_TOKEN, route.cookie);
       if (r.data) return r;
       if (BUSY.has(r.error.code) && i < 20) { setup.busy += 1; await sleep(Math.min(30_000, r.error.retryAfterMs ?? 1500)); continue; }
       throw new Error(`${what}: ${r.error.code}`);
@@ -182,7 +196,7 @@ async function worker(a) {
     const t = performance.now();
     for (let attempt = 0; ; attempt += 1) {
       // A connect token opens one socket and lasts a minute: a new one for each try.
-      const r = await must('execConnectAsServer', 'mutation($a:BigInt!){ execConnectAsServer(appId:$a){ gatewayUrl token host } }', { a: a.app }, server.cookie);
+      const r = await must('execConnectAsServer', 'mutation($a:BigInt!){ execConnectAsServer(appId:$a){ gatewayUrl token host } }', { a: a.app }, server.route);
       const e = r.data.execConnectAsServer;
       const u = new URL(e.gatewayUrl);
       if (u.protocol !== 'wss:' || !u.hostname.endsWith(`.${a.estate}`)) throw new Error('execConnectAsServer named a gateway outside the tier');
@@ -201,9 +215,9 @@ async function worker(a) {
     setup.hubConnectMs.push(performance.now() - t);
   }
   for (let s = me; s < a.servers; s += W) {
-    const server = { index: s, fleet: null, hub: null, hubHost: null, grant: null, cookie: cookieOfServer(s) };
+    const server = { index: s, fleet: null, hub: null, hubHost: null, grant: null, route: routeOfServer(s) };
     const t = performance.now();
-    const r = await must('openFleetSession', 'mutation($i:OpenFleetSessionInput!){ openFleetSession(input:$i){ token gameTokenId appId expiresAt maxPlayers server{ ip4 ip6 clientPort } } }', { i: { appId: a.app } }, server.cookie);
+    const r = await must('openFleetSession', 'mutation($i:OpenFleetSessionInput!){ openFleetSession(input:$i){ token gameTokenId appId expiresAt maxPlayers server{ ip4 ip6 clientPort } } }', { i: { appId: a.app } }, server.route);
     setup.sessionOpenMs.push(performance.now() - t);
     const g = r.data.openFleetSession; server.grant = g;
     server.fleet = new FleetSession({ session: { token: g.token, gameTokenId: String(g.gameTokenId), appId: String(g.appId), expiresAt: g.expiresAt, maxPlayers: g.maxPlayers, server: g.server } });
@@ -240,8 +254,7 @@ async function worker(a) {
     const deadline = arriveAt + a.giveUpS * 1000;
     const fail = (step, code) => { rec.failedAt = step; rec.code = code; cur().failed += 1; };
     const server = servers[Math.floor(n / W) % servers.length];
-    const to = instanceFor(a.spread, C, server.index, n);
-    const cookie = to < 0 ? null : a.lbCookies[to];
+    const route = routeTo(instanceFor(a.spread, C, server.index, n));
 
     // 1. The sign-in.
     let ticket = null; let minted = null;
@@ -249,7 +262,9 @@ async function worker(a) {
     try {
       for (;;) {
         rec.tries += 1;
-        const r = await gql(a.api, MINT, { i: { appId: a.app, externalId: `${a.prefix}${n}`, ageYears: 30, country: 'US', ...(ticket ? { queueTicket: ticket } : {}) } }, ORG_TOKEN, cookie);
+        const r = await gql(route.url, MINT, { i: { appId: a.app, externalId: `${a.prefix}${n}`, ageYears: 30, country: 'US', ...(ticket ? { queueTicket: ticket } : {}) } }, ORG_TOKEN, route.cookie);
+        // An instance asked at its own address is the one that answered.
+        if (route.known !== null && r.inst === null && r.error?.code !== 'NETWORK' && r.error?.code !== 'CLIENT_TIMEOUT') r.inst = route.known;
         if (r.data) { minted = r.data.mintManagedPlayerToken; lat('signin_call', r.ms); inst(r.inst, true); rec.inst = label(r.inst); break; }
         const e = r.error;
         const placed = e.code === 'PLATFORM_BUSY' && e.queue;
@@ -375,7 +390,7 @@ async function worker(a) {
       s.stats = { hmacFailures: stats.hmacFailures, malformed: stats.malformed, errorsReceived: stats.errorsReceived, unauthorizedReceived: stats.unauthorizedReceived, datagramsSent: stats.datagramsSent, datagramsReceived: stats.datagramsReceived, carried: s.fleet.players().filter((p) => p.carried).length };
       try { s.fleet.close(); } catch { /* closing */ }
       const t = performance.now();
-      const r = await gql(a.api, 'mutation($i:CloseFleetSessionInput!){ closeFleetSession(input:$i) }', { i: { appId: a.app, gameTokenId: String(s.grant.gameTokenId) } }, ORG_TOKEN, s.cookie);
+      const r = await gql(s.route.url, 'mutation($i:CloseFleetSessionInput!){ closeFleetSession(input:$i) }', { i: { appId: a.app, gameTokenId: String(s.grant.gameTokenId) } }, ORG_TOKEN, s.route.cookie);
       closeMs.push({ ms: performance.now() - t, ok: r.data?.closeFleetSession === true, code: r.error?.code ?? null });
     }
     return closeMs;
@@ -389,7 +404,7 @@ async function worker(a) {
       await sleep(300);
       const closed = await teardown();
       process.send({ type: 'done', worker: me, records, carries, setup,
-        servers: servers.map((s) => ({ index: s.index, gameTokenId: String(s.grant.gameTokenId), maxPlayers: s.grant.maxPlayers, hubHost: s.hubHost, instance: s.cookie === null ? null : label(s.cookie), ...s.stats })),
+        servers: servers.map((s) => ({ index: s.index, gameTokenId: String(s.grant.gameTokenId), maxPlayers: s.grant.maxPlayers, hubHost: s.hubHost, instance: (s.route.cookie ?? s.route.known) === null ? null : label(s.route.cookie ?? s.route.known), ...s.stats })),
         closed: { ok: closed.filter((c) => c.ok).length, failed: closed.filter((c) => !c.ok).length } });
       setTimeout(() => process.exit(0), 200);
     }
@@ -407,7 +422,8 @@ async function parent(a) {
   const log = (s) => process.stderr.write(`[join-ramp ${new Date().toISOString().slice(11, 19)}Z] ${s}\n`);
   const instances = a.lbCookies.map((c) => labelOf(c, a.lbCookies, a.lbNames));
   log(`rate ${a.rate}/s, ${a.players} new players (${(a.players / a.rate).toFixed(0)} s of arrivals), ${a.servers} servers, ${a.workers} workers, hub ${a.hub}, prefix ${a.prefix}`);
-  log(`spread ${a.spreadText}${instances.length ? ` over ${instances.join(', ')}` : ' (no cookie: the balancer pins this machine to one instance)'}; hub connections ${a.hubPace > 0 ? `${a.hubPace} a second` : 'unpaced'}, ${a.hubRetries} retries; stall rule ${a.stallWaiting > 0 ? `under ${a.stallSignIns} sign-ins in ${a.stallWindowS} s with over ${a.stallWaiting} waiting` : 'off'}`);
+  const direct = instances.filter((_, i) => a.lbUrls[i]);
+  log(`spread ${a.spreadText}${instances.length ? ` over ${instances.join(', ')}${direct.length ? ` (${direct.join(', ')} at the instance's own address, past the balancer)` : ''}` : ' (no cookie: the balancer pins this machine to one instance)'}; hub connections ${a.hubPace > 0 ? `${a.hubPace} a second` : 'unpaced'}, ${a.hubRetries} retries; stall rule ${a.stallWaiting > 0 ? `under ${a.stallSignIns} sign-ins in ${a.stallWindowS} s with over ${a.stallWaiting} waiting` : 'off'}`);
   const kids = []; const ready = []; const done = []; const allin = new Map(); const secs = new Map();
   let t0 = 0; let fatal = null; let nextSec = 0; let stopping = false;
   const totals = { offered: 0, started: 0, signedIn: 0, joined: 0, failed: 0, refusals: {}, lat: Object.fromEntries(STEPS.map((s) => [s, []])), cpuMs: 0, cpuPeakPct: 0, lagMaxMs: 0, eldP99MaxMs: 0, waitingPeak: 0 };
@@ -528,7 +544,7 @@ async function parent(a) {
   const summary = {
     pass: reasons.length === 0, exit_code: reasons.length ? 1 : 0, fail_reasons: reasons,
     config: { api: a.api, app: a.app, rate: a.rate, players: a.players, hub: a.hub, hubType: a.hub === 'on' ? a.hubType : null, servers: a.servers, workers: a.workers, prefix: a.prefix, holdS: a.holdS, giveUpS: a.giveUpS,
-      spread: a.spreadText, instances, hubPace: a.hubPace, hubRetries: a.hubRetries,
+      spread: a.spreadText, instances, instancesAskedAtTheirOwnAddress: direct, hubPace: a.hubPace, hubRetries: a.hubRetries,
       stallRule: a.stallWaiting > 0 ? { signIns: a.stallSignIns, windowS: a.stallWindowS, waiting: a.stallWaiting } : null },
     timing: { started_at: new Date(started).toISOString(), t0: new Date(t0).toISOString(), setup_s: (t0 - started) / 1000, arrivals_s: a.players / a.rate,
       everyone_signed_in_s: (everyoneSignedIn - t0) / 1000, everyone_in_s: everyoneIn, ended_at: new Date().toISOString() },

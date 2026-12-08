@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   answeredBy, cookieSet, dist, draw, hubSlot, instanceFor, instanceForServer, instanceOfAddress,
-  labelOf, parseSpread, perInstance, stalled,
+  labelOf, parseSpread, perInstance, routeFor, stalled,
 } from './join-ramp-lib.mjs';
 
 test('spread: the four modes parse, anything else is refused', () => {
@@ -62,6 +62,14 @@ test('which instance answered: the cookie the balancer set, else the one sent', 
   assert.equal(labelOf('aaaa', ['aaaa', 'bbbb'], ['api-1', 'api-2']), 'api-1');
   assert.equal(labelOf('cccc', ['aaaa'], ['api-1']), 'cccc');
   assert.equal(labelOf(null, [], []), 'unknown');
+});
+
+test('a call goes to the entry address with a cookie, or to the instance\'s own address', () => {
+  const api = 'https://entry.example/graphql'; const cookies = ['aaaa', 'bbbb', 'cccc']; const urls = [null, null, 'https://three.example/graphql'];
+  assert.deepEqual(routeFor(-1, api, cookies, urls), { url: api, cookie: null, known: null });
+  assert.deepEqual(routeFor(1, api, cookies, urls), { url: api, cookie: 'bbbb', known: null });
+  assert.deepEqual(routeFor(2, api, cookies, urls), { url: 'https://three.example/graphql', cookie: null, known: 'cccc' });
+  assert.deepEqual(routeFor(0, api, cookies, []), { url: api, cookie: 'aaaa', known: null });
 });
 
 test('the stall rule fires only when few sign in while many wait, for the whole window', () => {

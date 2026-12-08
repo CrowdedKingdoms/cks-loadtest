@@ -48,6 +48,7 @@ when the run should use an SDK build other than the one installed here.
 | `--give-up-s` | 900 | How long a player keeps trying |
 | `--spread` | `off` | Which API instance each sign-in is sent to (below) |
 | `--lb-cookies`, `--lb-names` | none | The balancer's cookie value of each instance in service, and a label for each |
+| `--lb-urls` | none | For each of `--lb-cookies`, the instance's own address, or `-` to go through the balancer with the cookie |
 | `--hub-pace` | 5 | Hub connections a second for the whole run; 0 for no pacing |
 | `--hub-retries`, `--hub-retry-ms` | 3, 2000 | How often a refused hub connection is tried again, and how long apart |
 | `--stall-signins`, `--stall-window-s`, `--stall-waiting` | 100, 30, 5000 | The stall rule (below); `--stall-waiting 0` switches it off |
@@ -74,6 +75,11 @@ Two limits of the model. `server` is even by construction, which real addresses 
 promise. And `player` models only where the sign-ins land: the run still signs players in
 with the org token, where a player's own machine would sign in through an SDK with an
 account or an assertion.
+
+When the balancer cannot keep a client on some instance, `--lb-urls` names that instance's
+own address and the run sends its sign-ins straight there, as the calls a player makes
+after its sign-in already go. Those sign-ins do not pass through the balancer, and the
+summary lists the instances asked that way.
 
 The summary says which instance signed each player in and which instance refused each
 try. With a cookie sent, that is the cookie's instance unless the balancer answers with
@@ -120,6 +126,6 @@ the players afterwards with `deleteManagedPlayers`.
 
 ## Tests
 
-`npm test` in `join-ramp/` runs `join-ramp-lib.test.mjs`: the spread modes, which
-instance answered, the stall rule, the pacing and the per-instance figures. They need no
+`npm test` in `join-ramp/` runs `join-ramp-lib.test.mjs`: the spread modes, where a call
+is sent, which instance answered, the stall rule, the pacing and the per-instance figures. They need no
 network.

@@ -72,6 +72,18 @@ export function instanceForServer(spread, instances, server) {
   return spread.mode === 'player' ? -1 : instanceFor(spread, instances, server, 0);
 }
 
+/**
+ * Where a call for instance `i` goes. `i` below 0: the entry address with no cookie (the
+ * balancer decides). An instance with an address of its own in `urls`: that address, no
+ * cookie, and `known` says which instance will have answered. Otherwise the entry address
+ * with the instance's cookie.
+ */
+export function routeFor(i, api, cookies, urls) {
+  if (i < 0) return { url: api, cookie: null, known: null };
+  if (urls[i]) return { url: urls[i], cookie: null, known: cookies[i] };
+  return { url: api, cookie: cookies[i], known: null };
+}
+
 /** The value of the balancer's cookie in a response's Set-Cookie headers, or null. */
 export function cookieSet(setCookies, name) {
   for (const line of setCookies ?? []) {
