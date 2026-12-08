@@ -602,7 +602,7 @@ The first seven are how many bots are in each phase now.
 | `told_take_refused` | Times a server told a bot it left a thing lying because the bot's record would be too big with it. |
 | `told_saved_again` | Times a server told a bot its things are saved again. |
 | `told_still_crossing` | Times a server told a bot something was stopped because the bot was still crossing to it: taken on, and not yet claimed in CK. |
-| `told_outside_box` | Times a server told a bot its build box for load accounts refused what the bot did. Above 0, the payload's box bites where the bots are (the local soak of 2026-12-08: bots on icebergs, 1,698 of 4,233 block actions), and the edits a run sends are fewer than its actions. |
+| `told_outside_box` | Times a server told a bot its build box for load accounts refused what the bot did. Above 0, the payload's box bites where the bots are (the local soak of 2026-12-08: bots on icebergs, 1,698 of 4,243 block actions), and the edits a run sends are fewer than its actions. |
 | `told_stop_unknown` | Times a server told a bot something was stopped in words this client does not know. Above 0, the mod has a line the client must be taught. |
 | `act_refused_told` | Actions among `act_<role>_refused` that the server stopped and said so (`told_too_much`, `told_unsaved`, `told_still_crossing`, `told_outside_box`, `told_stop_unknown`): stopped by a rule the server named, not failed. |
 | `stuck_now` | Bots the server is holding in one place at this moment ("Held in one place"). A run that measures can wait for 0. |
