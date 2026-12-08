@@ -1213,6 +1213,7 @@ static void testToldInPlayWords() {
   check(readToldInPlay("Your things are saved again.") == ToldPlay::SavedAgain, "told in play: saved again");
   // An arrival not yet claimed in CK (cks-minecraft-mod PR 135, merged 2026-12-07): the server's own words.
   check(readToldInPlay("You are still crossing to this server, so nothing moved. Try again in a moment.") == ToldPlay::StillCrossing, "told in play: still crossing");
+  check(readToldInPlay("CrowdyCraft: load accounts build only near the ground, inside the cluster.") == ToldPlay::OutsideBox, "told in play: the build box");
   // A stop in words the client was not taught is counted as one it does not know, not passed over: a new line of
   // the mod's is seen in `stats` and `look`, and is then given its own name here.
   check(readToldInPlay("Something new happened, so nothing moved. Try again in a moment.") == ToldPlay::StopUnknown, "told in play: any stop not known");
@@ -1297,8 +1298,11 @@ static void testToldInPlay() {
   sendSystemChat(a.p, "You carry too much to pick that up. Throw things down first.", true);
   sendSystemChat(a.p, "Your things could not be saved just now, so nothing moved. Try again in a moment.", true);
   sendSystemChat(a.p, "Load2 joined the game", false, true);
+  uint64_t box0 = c.toldOutsideBox.load();
+  sendSystemChat(a.p, "CrowdyCraft: load accounts build only near the ground, inside the cluster.", true);
   sendSystemChat(a.p, "Your things are saved again.", false, true);
   waitFor([&] { return c.toldSavedAgain.load() - again0 == 1; }, kPatienceMs, "told in play: saved again");
+  check(c.toldOutsideBox.load() - box0 == 1, "told in play: the build box's words counted once: " + formatStats(fleet.stats()));
   check(c.toldTakeRefused.load() - take0 == 1 && c.toldUnsaved.load() - unsaved0 == 1 && c.toldTooBig.load() - tooBig0 == 1 && c.toldTooMuch.load() - tooMuch0 == 1,
         "told in play: each kind counted once: " + formatStats(fleet.stats()));
   fleet.stopAll();

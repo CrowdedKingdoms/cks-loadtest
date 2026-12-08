@@ -560,6 +560,7 @@ static void testStatsFormat() {
   s.toldUnsaved = 94;
   s.toldSavedAgain = 95;
   s.toldStillCrossing = 98;
+  s.toldOutsideBox = 101;
   s.toldStopUnknown = 97;
   s.actRefusedTold = 96;
   s.stuckNow = 52;
@@ -577,7 +578,7 @@ static void testStatsFormat() {
                      "act_skipped_no_item=41 act_skipped_no_target=42 act_items_picked=43 act_escapes=44 "
                      "connect_retries=51 line_told=81 line_waiting=82 line_in=83 line_waited_s=84 line_waited_s_max=85 "
                      "busy_told=86 full_told=87 full_stopped=88 full_waiting=89 told_too_much_waiting=90 told_earlier_saving=99 told_still_joining=100 "
-                     "told_too_big=91 told_too_much=92 told_take_refused=93 told_unsaved=94 told_saved_again=95 told_still_crossing=98 told_stop_unknown=97 act_refused_told=96 "
+                     "told_too_big=91 told_too_much=92 told_take_refused=93 told_unsaved=94 told_saved_again=95 told_still_crossing=98 told_outside_box=101 told_stop_unknown=97 act_refused_told=96 "
                      "stuck_now=52 stuck_total=53 "
                      "haz_avoided_lava=61 haz_avoided_fire=62 haz_avoided_magma=63 haz_avoided_cactus=64 haz_avoided_berry=65 "
                      "haz_avoided_powder_snow=66 haz_avoided_drop=67 haz_avoided_water=68 haz_avoided_rise=70 haz_retreats=69";
@@ -597,7 +598,7 @@ static void testStatsFormat() {
     check(value == "0", "formatStats: a value that is not a number: " + value);
     fields++;
   }
-  check(fields == 13 + 15 + 4 + 3 + 10 + 8 + 10 + 2, "formatStats: " + std::to_string(fields) + " fields");
+  check(fields == 13 + 15 + 4 + 3 + 10 + 9 + 10 + 2, "formatStats: " + std::to_string(fields) + " fields");
   for (int role = 0; role < kRoles; role++) {
     check(std::string(roleName(static_cast<Role>(role))) == kRoleNames[role], "role names");
   }

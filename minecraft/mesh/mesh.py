@@ -3411,6 +3411,9 @@ def unsaved_bots_line(bots):
             # A bot a server had taken on and not yet claimed in CK was stopped in something (the mod's PR 135): it
             # crossed and acted in the same half second, as the bots do; the action is refused once and made again.
             + (f"; told they were still crossing, so nothing moved {show(bots['told_still_crossing'])}" if "told_still_crossing" in bots else "")
+            # The server's build box for load accounts refused a block, a bucket or a dig (too far from the ground, or
+            # outside the cluster's ranges): the payload's own rule, and it thins what the bots do where it bites.
+            + (f"; told the build box for load accounts refused it {show(bots['told_outside_box'])}" if "told_outside_box" in bots else "")
             # A stop said in words the load client was not taught is counted, so that a new line of the mod's is seen.
             + ((f"; TOLD SOMETHING WAS STOPPED IN WORDS THE LOAD CLIENT DOES NOT KNOW {show(bots['told_stop_unknown'])} time(s): a new line of the mod's, teach the client "
                 "(`readToldInPlay`); its journal has the words" if bots["told_stop_unknown"] else "; told of a stop in words the load client does not know 0")

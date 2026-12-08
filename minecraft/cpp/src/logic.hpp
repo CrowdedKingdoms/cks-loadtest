@@ -175,7 +175,7 @@ std::string componentText(const uint8_t* body, size_t len);
 // game's client shows them; what the player then does is theirs. A bot does nothing more than before, and counts
 // what it was told: an action the server stopped for this is not one that failed.
 
-enum class ToldPlay : uint8_t { Other = 0, TooBig = 1, TooMuch = 2, TakeRefused = 3, Unsaved = 4, SavedAgain = 5, StopUnknown = 6, StillCrossing = 7 };
+enum class ToldPlay : uint8_t { Other = 0, TooBig = 1, TooMuch = 2, TakeRefused = 3, Unsaved = 4, SavedAgain = 5, StopUnknown = 6, StillCrossing = 7, OutsideBox = 8 };
 
 // Reads the words that server tells a player in play (its cluster/UnsavedRecord, as of its dev of 2026-12-07):
 // TooBig "You carry too much to save: N KB, and the limit is M KB. ..." (chat, as the state begins and every five
@@ -185,7 +185,9 @@ enum class ToldPlay : uint8_t { Other = 0, TooBig = 1, TooMuch = 2, TakeRefused 
 // just now, so nothing moved. ..." (something was stopped because a save was not taken for another reason);
 // SavedAgain "Your things are saved again.". StillCrossing "You are still crossing to this server, so nothing
 // moved. ..." (above the hotbar: a player a server has taken on and not yet claimed in CK was stopped in
-// something; cks-minecraft-mod PR 135, its cluster/UnsavedRecord as of its dev of 2026-12-07 13:04Z). StopUnknown:
+// something; cks-minecraft-mod PR 135, its cluster/UnsavedRecord as of its dev of 2026-12-07 13:04Z). OutsideBox
+// "CrowdyCraft: load accounts build only near the ground, inside the cluster." (above the hotbar: the server's
+// build box for load accounts refused a block, a bucket or a dig; its dev/LoadAccounts.OUTSIDE_BOX). StopUnknown:
 // words that say something was stopped (", so nothing moved.") and are none of these: a stop this client has not
 // been taught, counted so that it is seen and given its own name. Anything else is Other.
 ToldPlay readToldInPlay(const std::string& text);
@@ -297,6 +299,9 @@ struct FleetStats {
   uint64_t toldSavedAgain = 0;
   // Times a bot was told something was stopped because it was still crossing to that server (not yet claimed).
   uint64_t toldStillCrossing = 0;
+  // Times a bot was told the server's build box for load accounts refused what it did (too far from the ground,
+  // or outside the cluster's ranges).
+  uint64_t toldOutsideBox = 0;
   // Times a bot was told something was stopped in words this client does not know.
   uint64_t toldStopUnknown = 0;
   uint64_t actRefusedTold = 0;

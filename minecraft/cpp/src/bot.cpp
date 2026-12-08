@@ -364,6 +364,12 @@ void Bot::toldInPlay(const std::string& said) {
       toldStopTick_ = ticks_;
       say(spec_.name + " told it is still crossing to this server, so nothing moved");
       break;
+    case ToldPlay::OutsideBox:
+      // The server's build box for load accounts: a stop the server named, as the others are.
+      c.toldOutsideBox.fetch_add(1, std::memory_order_relaxed);
+      toldStopTick_ = ticks_;
+      say(spec_.name + " told load accounts build only near the ground, inside the cluster, so nothing moved");
+      break;
     case ToldPlay::StopUnknown: {
       std::string words = said.substr(0, 80);
       for (char& ch : words) {
