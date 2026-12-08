@@ -1,0 +1,11 @@
+{
+  "name": "cks-loadtest-join-ramp",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@crowdedkingdoms/crowdyjs": "18.45.0-dev.1"
+  }
+}
