@@ -10,3 +10,7 @@ loadtest-roster.json
 *-roster.json
 
 __pycache__/
+
+# The join ramp installs its SDK here.
+join-ramp/node_modules/
+join-ramp/runs/
