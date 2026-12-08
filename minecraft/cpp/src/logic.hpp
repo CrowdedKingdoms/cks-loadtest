@@ -239,8 +239,11 @@ LeavePlan leavePlan(double unitMoment, double unitAway);
 int leaveIntervalTicks(double perMinute, double unit, bool first);
 // A bot that waits for a crossing leaves this many ticks after its server handed it on, at the most.
 inline constexpr int kLeaveCrossingWithinTicks = 20;
-// A bot that waits for a crossing, or to set something down, and has none in this long leaves standing.
-inline constexpr int kLeaveWaitTicks = 900;
+// A bot that waits for a crossing and is not handed on in this long (five minutes) leaves standing; one that
+// waits to set something down, in this long (three minutes). On the local soak of 2026-12-08 a bot was handed on
+// about once in four minutes and a wait of 45 s caught 8 crossings in 263 leaves.
+inline constexpr int kLeaveCrossingWaitTicks = 6000;
+inline constexpr int kLeaveSetDownWaitTicks = 3600;
 // A second window that got into the world stays this long, and up to as long again, before it is closed.
 inline constexpr int kSecondStayTicks = 40;
 // A second window that is neither in the world nor turned away after this long is given up.

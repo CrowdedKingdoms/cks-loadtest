@@ -2155,7 +2155,7 @@ void Bot::tickLeave() {
     if (leavePlan_.moment == LeaveMoment::Crossing && !shared_->grid.enabled) leavePlan_.moment = LeaveMoment::Standing;
     if (leavePlan_.moment == LeaveMoment::SetDown && (role_ == Role::Idle || role_ == Role::Mobs)) leavePlan_.moment = LeaveMoment::Standing;
   }
-  bool late = ticks_ - leaveArmedTick_ > kLeaveWaitTicks;
+  bool late = ticks_ - leaveArmedTick_ > (leavePlan_.moment == LeaveMoment::Crossing ? kLeaveCrossingWaitTicks : kLeaveSetDownWaitTicks);
   switch (leavePlan_.moment) {
     case LeaveMoment::Crossing:
       if (leaveAtTick_ >= 0 && ticks_ >= leaveAtTick_) leaveNow(LeaveMoment::Crossing, leavePlan_.awayTicks);
