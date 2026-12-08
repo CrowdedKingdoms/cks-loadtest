@@ -94,6 +94,8 @@ struct Shared {
   double secondPerMinute = 0;
   // `giveup-share`: the share of the bots that leave whose first join is given up before it is in the world.
   double giveUpShare = 0;
+  // `leave-at-handing`: the share of a bot's handings on at which it takes the leave it has coming, there and then.
+  double leaveAtHandingShare = 0;
   // `carried-ignore`: items left out when what a bot carries is compared across a leave (gen::kItems indexes,
   // sorted): a server that gives its load accounts a kit tops it up as they join, so those counts differ honestly.
   std::vector<int32_t> carriedIgnore;

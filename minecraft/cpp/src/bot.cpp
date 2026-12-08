@@ -1392,6 +1392,13 @@ void Bot::noteCell() {
     // A leave that waits for a crossing: within a second of this.
     if (leaveArmed_ && leavePlan_.moment == LeaveMoment::Crossing && leaveAtTick_ < 0) {
       leaveAtTick_ = ticks_ + static_cast<int>(rng_.unit() * kLeaveCrossingWithinTicks);
+    } else if (shared_->leaveAtHandingShare > 0.0 &&
+               takesHandingOn(shared_->leaveAtHandingShare, rng_.unit(), leaveNextTick_ >= 0, leaveArmed_, second_ != nullptr)) {
+      // `leave-at-handing`: the leave this bot has coming is taken here, within a second, and not when it was due.
+      leaveArmed_ = true;
+      leavePlan_ = leavePlan(0.5, rng_.unit());
+      leaveArmedTick_ = ticks_;
+      leaveAtTick_ = ticks_ + static_cast<int>(rng_.unit() * kLeaveCrossingWithinTicks);
     }
   }
   int from = -1;

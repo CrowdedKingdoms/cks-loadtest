@@ -267,6 +267,10 @@ LeavePlan leavePlan(double unitMoment, double unitAway) {
   return plan;
 }
 
+bool takesHandingOn(double share, double unit, bool rejoins, bool armed, bool secondOpen) {
+  return rejoins && !armed && !secondOpen && share > 0.0 && unit < share;
+}
+
 int leaveIntervalTicks(double perMinute, double unit, bool first) {
   double mean = 1200.0 / std::max(0.001, perMinute);
   double u = std::clamp(unit, 0.0, 1.0);

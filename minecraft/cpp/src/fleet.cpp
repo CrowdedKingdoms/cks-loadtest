@@ -47,6 +47,7 @@ struct Cmd {
     RejoinAt,
     HandoffMargin,
     GiveUpShare,
+    LeaveAtHanding,
     CarriedIgnore
   };
   Kind kind = Kind::StopAll;
@@ -309,6 +310,9 @@ struct Fleet::Worker {
           break;
         case Cmd::Kind::GiveUpShare:
           shared.giveUpShare = cmd.a;
+          break;
+        case Cmd::Kind::LeaveAtHanding:
+          shared.leaveAtHandingShare = cmd.a;
           break;
         case Cmd::Kind::CarriedIgnore:
           shared.carriedIgnore = std::move(cmd.items);
@@ -674,6 +678,14 @@ void Fleet::setCarriedIgnore(const std::vector<int32_t>& items) {
 void Fleet::setGiveUpShare(double share) {
   for (auto& w : workers_) {
     Cmd cmd = cmdOf(Cmd::Kind::GiveUpShare);
+    cmd.a = share;
+    w->push(std::move(cmd));
+  }
+}
+
+void Fleet::setLeaveAtHanding(double share) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::LeaveAtHanding);
     cmd.a = share;
     w->push(std::move(cmd));
   }
