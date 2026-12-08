@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -88,6 +89,25 @@ std::string f3(double v) {
   return b;
 }
 
+int64_t nowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void raiseMax(std::atomic<uint64_t>& most, uint64_t value) {
+  uint64_t had = most.load(std::memory_order_relaxed);
+  while (value > had && !most.compare_exchange_weak(had, value, std::memory_order_relaxed)) {
+  }
+}
+
+// What a server said, short enough for one line of the journal and with nothing in it that breaks the line.
+std::string oneLine(const std::string& said, size_t most) {
+  std::string words = said.substr(0, most);
+  for (char& ch : words) {
+    if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+  }
+  return words;
+}
+
 }  // namespace
 
 Bot::Bot(BotSpec spec, const Shared* shared, std::shared_ptr<BotView> view)
@@ -100,6 +120,11 @@ Bot::Bot(BotSpec spec, const Shared* shared, std::shared_ptr<BotView> view)
   long long ticks = static_cast<long long>(spec_.maxSeconds) * 20;
   maxTicks_ = static_cast<int>(std::clamp<long long>(ticks, 20, 2000000000LL));
   if (spec_.path.empty()) spec_.path = "seam";
+  // A second window stands where the server puts it. Its own draws (how long it stays) are not its first game's.
+  if (spec_.second) {
+    spec_.path = "stand";
+    rng_ = Rng(seedFromName(spec_.name + "#2") ^ static_cast<uint64_t>(nowMs()));
+  }
   if (spec_.clearance < 1.0) spec_.clearance = 1.0;
   parseWaypoints();
   parseWanderBox();
@@ -150,7 +175,14 @@ void Bot::parseWaypoints() {
   }
 }
 
-void Bot::say(const std::string& line) { Journal::get().line(sink_, line); }
+void Bot::say(const std::string& line) {
+  if (spec_.second && line.compare(0, spec_.name.size(), spec_.name) == 0) {
+    // A second window's lines are told from its account's first game's by the name: "Load7#2 ...".
+    Journal::get().line(sink_, spec_.name + "#2" + line.substr(spec_.name.size()));
+    return;
+  }
+  Journal::get().line(sink_, line);
+}
 
 void Bot::publish() {
   if (!view_) return;
@@ -179,6 +211,7 @@ void Bot::settle() {
 void Bot::fail(const std::string& why) {
   if (dead) return;
   say(spec_.name + " closed: " + why);
+  if (away_) endedAway(why, true);
   stop(why);
 }
 
@@ -188,6 +221,9 @@ void Bot::stop(const std::string& why) {
   if (view_) view_->reason = why;
   dead = true;
   rejoinAtTick_ = -1;
+  if (away_) endedAway(why, false);
+  // A second window's end is known to the game that opened it; a first game's end leaves its window to end by itself.
+  if (spec_.second) spec_.second->open = false;
   endAway();
   if (stuckStage_ != 0) leaveStuck("ended");
   closeSocket();
@@ -217,6 +253,7 @@ void Bot::resetConnection() {
   needLoaded_ = false;
   haveEntityId_ = false;
   cells_.reset();
+  home_.reset();
   world_.clear();
   clearActivityState();
   seq_ = 0;
@@ -243,6 +280,32 @@ void Bot::resetConnection() {
 
 void Bot::lost(const std::string& why) {
   if (dead) return;
+  if (spec_.second) {
+    // A second window does not join again: how it ended is what is counted.
+    Counters& c = counters();
+    if (spec_.second->placed) {
+      c.secondEnded.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " was in the world and was ended: " + why);
+    } else {
+      c.secondLost.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " lost before it was in the world: " + why);
+    }
+    stop("second window: " + why);
+    return;
+  }
+  if (second_ && !endedBySecond_) {
+    // The first game ended as its second window came (or just after the window closed): the newer login won.
+    // The player goes back to the first window once the second is closed; so does the bot (tick()).
+    second_->firstEnded = true;
+    counters().secondFirstEnded.fetch_add(1, std::memory_order_relaxed);
+    say(spec_.name + " ended while its second window was open: " + why);
+    closeSocket();
+    resetConnection();
+    rejoinAtTick_ = -1;
+    endedBySecond_ = true;
+    publish();
+    return;
+  }
   if (!everPlaced_) {
     // Never in the world yet: a server that is still coming up closes a login, or refuses
     // the connection. The same waits as a rejoin, counted apart.
@@ -295,6 +358,28 @@ void Bot::turnedAway(const std::string& state, const std::string& said) {
   }
   std::string why = state + " disconnect" + (words.empty() ? "" : " " + words);
   ToldAway told = readToldAway(said);
+  if (spec_.second) {
+    Counters& c = counters();
+    if (spec_.second->placed) {
+      // In the world, and ended with words: a newer login of the account (its first game joining again).
+      c.secondEnded.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " was in the world and was ended: " + why);
+    } else {
+      if (told.what == Told::EarlierSaving) c.secondToldEarlierSaving.fetch_add(1, std::memory_order_relaxed);
+      else if (told.what == Told::StillJoining) c.secondToldStillJoining.fetch_add(1, std::memory_order_relaxed);
+      else c.secondToldOther.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " turned away: " + why);
+    }
+    stop("second window: " + why);
+    return;
+  }
+  if (away_) {
+    awayTold_++;
+    counters().rejoinTold.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (told.what == Told::OtherLogin) counters().toldOtherLogin.fetch_add(1, std::memory_order_relaxed);
+  // Words this client was not taught: counted, so that a new line of the server's is seen.
+  if (told.what == Told::Other && !words.empty()) counters().toldAwayOther.fetch_add(1, std::memory_order_relaxed);
   if (told.what == Told::Line) {
     waitInLine(told);
     return;
@@ -584,7 +669,7 @@ void Bot::followTransfer(const std::string& host, uint32_t port) {
   }
   say(spec_.name + " transferred to " + host + ":" + std::to_string(port));
   transfersFollowed_++;
-  counters().transfers.fetch_add(1, std::memory_order_relaxed);
+  if (!spec_.second) counters().transfers.fetch_add(1, std::memory_order_relaxed);
   reconnect(host, static_cast<int>(port), 3);
 }
 
@@ -1136,6 +1221,14 @@ void Bot::place() {
   waitPosTicks_ = 0;
   placed_ = true;
   everPlaced_ = true;
+  if (spec_.second && !spec_.second->placed) {
+    // The second window is in the world. It stands a few seconds, as a player who looks at it, and is closed.
+    spec_.second->placed = true;
+    counters().secondPlayed.fetch_add(1, std::memory_order_relaxed);
+    secondCloseTick_ = ticks_ + kSecondStayTicks + static_cast<int>(rng_.unit() * kSecondStayTicks);
+    say(spec_.name + " in the world: closes in " + std::to_string((secondCloseTick_ - ticks_) / 20.0).substr(0, 3) + " s");
+  }
+  if (away_) backInPlay();
   if (!connPlaced_) {
     connPlaced_ = true;
     placedAtTick_ = ticks_;
@@ -1288,6 +1381,17 @@ void Bot::noteCell() {
   if (cellGen_ != shared_->gridGen) {
     cellGen_ = shared_->gridGen;
     cells_.reset();
+    home_.reset();
+  }
+  int had = -1;
+  if (home_.update(grid, x_, z_, shared_->handoffMargin, had)) {
+    // So far past the line, the server that had the bot hands it on: now, give or take the server's own tick.
+    handedOnTick_ = ticks_;
+    handedOnWhat_ = "c" + std::to_string(had) + "->c" + std::to_string(home_.cell);
+    // A leave that waits for a crossing: within a second of this.
+    if (leaveArmed_ && leavePlan_.moment == LeaveMoment::Crossing && leaveAtTick_ < 0) {
+      leaveAtTick_ = ticks_ + static_cast<int>(rng_.unit() * kLeaveCrossingWithinTicks);
+    }
   }
   int from = -1;
   int cell = gridCell(grid, x_, z_);
@@ -1811,17 +1915,54 @@ void Bot::tick() {
       say(spec_.name + " box off");
     }
   }
+  if (spec_.second) {
+    if (secondCloseTick_ >= 0 && ticks_ >= secondCloseTick_) {
+      say(spec_.name + " closed, as a window that is shut");
+      stop("second window closed");
+      return;
+    }
+    if (ticks_ > maxTicks_) {
+      if (!spec_.second->placed) {
+        counters().secondLost.fetch_add(1, std::memory_order_relaxed);
+        say(spec_.name + " neither in the world nor turned away in " + std::to_string(spec_.maxSeconds) + " s: given up");
+      }
+      stop("second window given up");
+      return;
+    }
+  }
   if (ticks_ > maxTicks_) {
     say(spec_.name + " max runtime (~" + std::to_string(spec_.maxSeconds) + "s)");
     stop("max runtime");
     return;
   }
+  if (endedBySecond_) {
+    // No socket: the second window took the player. The first joins again once the window has closed.
+    if (second_ && second_->open) return;
+    if (second_ && !second_->placed) {
+      // The first game was ended for the second, and the second was never let in: for that while neither played.
+      counters().secondNeitherPlayed.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " was ended for its second window, and the window never got into the world: neither played");
+    }
+    endedBySecond_ = false;
+    second_.reset();
+    away_ = true;
+    awayMoment_ = LeaveMoment::SecondWindow;
+    awayTicks_ = kSecondBackTicks;
+    awayTold_ = 0;
+    joinBegan_ = false;
+    wentAtMs_ = nowMs();
+    counters().rejoinAway.fetch_add(1, std::memory_order_relaxed);
+    rejoinAtTick_ = ticks_ + kSecondBackTicks;
+    say(spec_.name + " goes back to its first window: joins again in 1 s");
+    return;
+  }
   if (rejoinAtTick_ >= 0) {
-    // No socket. The rejoin is a fresh login on the server `add` named.
+    // No socket. The rejoin is a fresh login: on the server `add` named, or for a bot that left by itself at the
+    // address `rejoin-at` names.
     if (ticks_ >= rejoinAtTick_) {
       rejoinAtTick_ = -1;
       endAway();
-      reconnect(origHost_, origPort_, 2);
+      joinAgain();
       publish();
     }
     return;
@@ -1847,6 +1988,12 @@ void Bot::tick() {
   if (!sentAbilities_) sendAbilities();
   tickMotion();
   tickActivity();
+  tickLeave();
+  if (dead || fd < 0 || !placed_) {
+    // It left this tick.
+    settle();
+    return;
+  }
   if (spec_.path == "wander" && !rally_.active && ticks_ % 40 == 0 && !standsStill()) {
     say(spec_.name + " wander x=" + f3(x_) + " z=" + f3(z_) + " yaw=" + std::to_string(yaw_) + " y=" + f3(y_) +
         (groundStand() ? (saidOnGround_ ? " standing" : " in the air") : " flying"));
@@ -1854,6 +2001,176 @@ void Bot::tick() {
   noteCell();
   if (statusNow_ || statusDue(ticks_, statusOffset_)) sayStatus();
   settle();
+}
+
+// ----- leaving and joining again, and a second window -----
+
+const std::string& Bot::joinHost() const { return away_ && shared_->rejoinPort > 0 ? shared_->rejoinHost : origHost_; }
+
+int Bot::joinPort() const { return away_ && shared_->rejoinPort > 0 ? shared_->rejoinPort : origPort_; }
+
+void Bot::joinAgain() {
+  if (away_ && !joinBegan_) {
+    joinBegan_ = true;
+    joinAtMs_ = nowMs();
+  }
+  std::string host = joinHost();
+  reconnect(host, joinPort(), 2);
+}
+
+void Bot::leaveNow(LeaveMoment moment, int awayTicks) {
+  Counters& c = counters();
+  c.rejoinAsked.fetch_add(1, std::memory_order_relaxed);
+  c.rejoinMoment[static_cast<size_t>(moment)].fetch_add(1, std::memory_order_relaxed);
+  c.rejoinAway.fetch_add(1, std::memory_order_relaxed);
+  std::string what;
+  if (moment == LeaveMoment::SetDown) what = ": " + setDownWhat_;
+  else if (moment == LeaveMoment::Crossing) what = ": " + handedOnWhat_ + ", " + std::to_string(ticks_ - handedOnTick_) + " tick(s) after its server handed it on";
+  else if (act_.kind != ActKind::None && act_.seq > acked_) what = ": with an action not yet answered";
+  say(spec_.name + " leaves (" + kLeaveMomentNames[static_cast<size_t>(moment)] + what + "): joins again " +
+      (awayTicks <= 0 ? std::string("at once") : "in " + std::to_string(awayTicks / 20) + " s"));
+  away_ = true;
+  awayMoment_ = moment;
+  awayTicks_ = awayTicks;
+  awayTold_ = 0;
+  joinBegan_ = false;
+  wentAtMs_ = nowMs();
+  leaveArmed_ = false;
+  leaveAtTick_ = -1;
+  leaveNextTick_ = ticks_ + leaveIntervalTicks(shared_->rejoinPerMinute, rng_.unit(), false);
+  // What was under way is not counted as refused: the bot did not wait for its answer.
+  act_ = Act{};
+  // As a game that is closed: the connection goes, with nothing said first.
+  closeSocket();
+  resetConnection();
+  if (awayTicks <= 0) joinAgain();
+  else rejoinAtTick_ = ticks_ + awayTicks;
+  publish();
+}
+
+void Bot::backInPlay() {
+  int64_t now = nowMs();
+  uint64_t back = static_cast<uint64_t>(std::max<int64_t>(0, now - wentAtMs_));
+  uint64_t join = static_cast<uint64_t>(std::max<int64_t>(0, now - (joinBegan_ ? joinAtMs_ : wentAtMs_)));
+  Counters& c = counters();
+  c.rejoinAway.fetch_sub(1, std::memory_order_relaxed);
+  std::string told = awayTold_ > 0 ? ", turned away " + std::to_string(awayTold_) + " time(s) on the way" : "";
+  if (awayMoment_ == LeaveMoment::SecondWindow) {
+    c.secondFirstBack.fetch_add(1, std::memory_order_relaxed);
+    say(spec_.name + " in play again " + std::to_string(back) + " ms after its second window closed" + told);
+  } else {
+    c.rejoinIn.fetch_add(1, std::memory_order_relaxed);
+    c.rejoinBackMs.fetch_add(back, std::memory_order_relaxed);
+    raiseMax(c.rejoinBackMsMax, back);
+    c.rejoinJoinMs.fetch_add(join, std::memory_order_relaxed);
+    raiseMax(c.rejoinJoinMsMax, join);
+    c.rejoinJoinTime[static_cast<size_t>(joinTimeBucket(static_cast<int64_t>(join)))].fetch_add(1, std::memory_order_relaxed);
+    say(spec_.name + " in play again " + std::to_string(back) + " ms after it left (" + kLeaveMomentNames[static_cast<size_t>(awayMoment_)] + ", away " +
+        std::to_string(awayTicks_ / 20) + " s), " + std::to_string(join) + " ms after it began to join" + told);
+  }
+  away_ = false;
+}
+
+void Bot::endedAway(const std::string& why, bool failed) {
+  Counters& c = counters();
+  c.rejoinAway.fetch_sub(1, std::memory_order_relaxed);
+  if (failed) {
+    // It left, or its second window took its place, and it never got back: a failure, with its last line.
+    if (awayMoment_ == LeaveMoment::SecondWindow) c.secondFirstFailed.fetch_add(1, std::memory_order_relaxed);
+    else c.rejoinFailed.fetch_add(1, std::memory_order_relaxed);
+    say(spec_.name + " never got back after it left (" + kLeaveMomentNames[static_cast<size_t>(awayMoment_)] + "): " + oneLine(why, 200));
+  }
+  away_ = false;
+}
+
+bool Bot::takeSecond(BotSpec& out) {
+  if (!secondWanted_ || dead || !second_) return false;
+  secondWanted_ = false;
+  out = BotSpec{};
+  out.name = spec_.name;
+  bool named = shared_->rejoinPort > 0;
+  out.host = named ? shared_->rejoinHost : origHost_;
+  out.port = named ? shared_->rejoinPort : origPort_;
+  out.path = "stand";
+  out.waypoints = "-";
+  out.bps = 0;
+  out.clearance = spec_.clearance;
+  out.maxSeconds = kSecondGiveUpSeconds;
+  out.logPath = spec_.logPath;
+  out.second = second_;
+  return true;
+}
+
+void Bot::tickLeave() {
+  if (spec_.second) return;
+  Counters& c = counters();
+  if (second_ && !second_->open && !secondWanted_) {
+    // The second window has ended and this game played throughout. When the window was in the world as well, two
+    // games of one account played at once: a fault of the server's, counted apart.
+    if (second_->placed) {
+      c.secondBothPlayed.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " played on while its second window was in the world: two games of one account at once");
+    } else {
+      c.secondFirstPlayedOn.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " played on: its second window did not get into the world");
+    }
+    second_.reset();
+  }
+  if (shared_->rejoinPerMinute != leaveRate_) {
+    leaveRate_ = shared_->rejoinPerMinute;
+    leaveArmed_ = false;
+    leaveAtTick_ = -1;
+    leaveNextTick_ = leaveRate_ > 0 ? ticks_ + leaveIntervalTicks(leaveRate_, rng_.unit(), true) : -1;
+  }
+  if (shared_->secondPerMinute != secondRate_) {
+    secondRate_ = shared_->secondPerMinute;
+    secondNextTick_ = secondRate_ > 0 ? ticks_ + leaveIntervalTicks(secondRate_, rng_.unit(), true) : -1;
+  }
+  // The tick after the bot set a block or a fluid down, or threw something: noted when the packet went out.
+  bool setDown = act_.startTick == ticks_ && (act_.kind == ActKind::Place || act_.kind == ActKind::Pour || act_.kind == ActKind::Dust || act_.kind == ActKind::Drop);
+  if (setDown) {
+    setDownTick_ = ticks_;
+    static const char* const kWhat[] = {"none", "dig", "place", "pour", "scoop", "toggle", "dust", "undust", "hit", "drop"};
+    setDownWhat_ = kWhat[static_cast<size_t>(act_.kind)];
+    if (act_.kind != ActKind::Drop) setDownWhat_ += " " + std::to_string(act_.result.x) + " " + std::to_string(act_.result.y) + " " + std::to_string(act_.result.z);
+  }
+  if (awaitingRespawn_ || stuckStage_ != 0) return;
+  if (!second_ && !leaveArmed_ && secondNextTick_ >= 0 && ticks_ >= secondNextTick_) {
+    // A second window of this account, while this game plays: the worker makes it after this tick.
+    secondNextTick_ = ticks_ + leaveIntervalTicks(secondRate_, rng_.unit(), false);
+    second_ = std::make_shared<SecondLink>();
+    secondWanted_ = true;
+    c.secondAsked.fetch_add(1, std::memory_order_relaxed);
+    say(spec_.name + " opens a second window");
+    return;
+  }
+  if (second_) return;
+  if (!leaveArmed_) {
+    if (leaveNextTick_ < 0 || ticks_ < leaveNextTick_) return;
+    leaveArmed_ = true;
+    leavePlan_ = leavePlan(rng_.unit(), rng_.unit());
+    leaveArmedTick_ = ticks_;
+    leaveAtTick_ = -1;
+    // Counting crossings needs the grid; setting things down needs a role that does.
+    if (leavePlan_.moment == LeaveMoment::Crossing && !shared_->grid.enabled) leavePlan_.moment = LeaveMoment::Standing;
+    if (leavePlan_.moment == LeaveMoment::SetDown && (role_ == Role::Idle || role_ == Role::Mobs)) leavePlan_.moment = LeaveMoment::Standing;
+  }
+  bool late = ticks_ - leaveArmedTick_ > (leavePlan_.moment == LeaveMoment::Crossing ? kLeaveCrossingWaitTicks : kLeaveSetDownWaitTicks);
+  switch (leavePlan_.moment) {
+    case LeaveMoment::Crossing:
+      if (leaveAtTick_ >= 0 && ticks_ >= leaveAtTick_) leaveNow(LeaveMoment::Crossing, leavePlan_.awayTicks);
+      else if (late && leaveAtTick_ < 0) leavePlan_.moment = LeaveMoment::Standing;
+      break;
+    case LeaveMoment::SetDown:
+      if (setDownTick_ == ticks_ - 1) leaveNow(LeaveMoment::SetDown, leavePlan_.awayTicks);
+      else if (late) leavePlan_.moment = LeaveMoment::Standing;
+      break;
+    case LeaveMoment::Standing:
+    case LeaveMoment::SecondWindow:
+      // With nothing under way, and not in the second after a crossing or a thing set down: those are the others'.
+      if (act_.kind == ActKind::None && ticks_ - setDownTick_ > 20 && ticks_ - handedOnTick_ > 20) leaveNow(LeaveMoment::Standing, leavePlan_.awayTicks);
+      break;
+  }
 }
 
 }  // namespace ckmc

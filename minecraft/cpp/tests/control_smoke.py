@@ -41,6 +41,12 @@ STATS_KEYS = [
 ] + ["haz_avoided_%s" % kind
      for kind in ("lava", "fire", "magma", "cactus", "berry", "powder_snow", "drop", "water", "rise")] + [
     "haz_retreats",
+    "rejoin_asked", "rejoin_standing", "rejoin_after_crossing", "rejoin_after_set_down", "rejoin_in", "rejoin_away", "rejoin_failed", "rejoin_told",
+    "rejoin_back_ms", "rejoin_back_ms_max", "rejoin_join_ms", "rejoin_join_ms_max",
+] + ["rejoin_join_%s" % edge for edge in ("le_1s", "le_2s", "le_5s", "le_15s", "le_30s", "gt_30s")] + [
+    "told_other_login", "told_away_other",
+    "second_asked", "second_played", "second_told_earlier_saving", "second_told_still_joining", "second_told_other", "second_lost", "second_ended",
+    "second_first_ended", "second_first_played_on", "second_first_back", "second_first_failed", "second_both_played", "second_neither_played",
 ]
 
 

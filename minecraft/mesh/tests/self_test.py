@@ -1539,6 +1539,28 @@ def test_look():
           "a look says how many bots were stopped while still crossing (the mod's PR 135)")
     check("; told they were still crossing, so nothing moved 31; told the build box for load accounts refused it 1698; told of a stop in words the load client does not know 0"
           in mesh.unsaved_bots_line(dict(unsaved, told_still_crossing=31, told_outside_box=1698, told_stop_unknown=0)), "the bots' line: the build box's refusals")
+    # Bots that leave and join again, and second windows (the load client of 2026-12-08).
+    check(mesh.rejoin_line(dict(unsaved)) == "" and mesh.rejoin_line(dict(unsaved, rejoin_asked=0, second_asked=0)) == "", "no bot ever left: no line about it")
+    left = dict(rejoin_asked=300, rejoin_standing=101, rejoin_after_crossing=99, rejoin_after_set_down=100, rejoin_in=298, rejoin_away=1, rejoin_failed=1, rejoin_told=4,
+                rejoin_back_ms=900000, rejoin_back_ms_max=17000, rejoin_join_ms=300000, rejoin_join_ms_max=16000, rejoin_join_le_1s=100, rejoin_join_le_2s=190,
+                rejoin_join_le_5s=6, rejoin_join_le_15s=1, rejoin_join_le_30s=1, rejoin_join_gt_30s=0, told_other_login=0, told_away_other=0)
+    said = mesh.rejoin_line(left)
+    check(said.startswith("left and joined again 300 time(s) (101 standing, 99 within a second of a crossing, 100 in the tick after setting something down); back in play 298, "
+                          "away now 1, NEVER GOT BACK 1 "), "the rejoins: asked, by moment, back, away, and one that never got back said loudly")
+    check("from the close to play 3.02 s on average and 17 s at the longest" in said and "the join itself 1.01 s on average, half of them within 2 s, 16 s at the longest" in said,
+          "the rejoins: the times, and the median to the grain of the counts")
+    check(said.endswith("disconnected with words the load client does not know 0") and "never got back 0" in mesh.rejoin_line(dict(left, rejoin_failed=0)),
+          "the rejoins: no second window, no words about one")
+    check("DISCONNECTED WITH WORDS THE LOAD CLIENT DOES NOT KNOW 2 time(s)" in mesh.rejoin_line(dict(left, told_away_other=2)), "a disconnect in unknown words is said loudly")
+    two = mesh.rejoin_line(dict(left, second_asked=30, second_played=28, second_told_earlier_saving=1, second_told_still_joining=1, second_first_ended=28,
+                                second_first_played_on=2, second_first_back=28, told_other_login=28))
+    check("Second windows of an account whose game plays 30: in the world 28; turned away because a game from before was still being saved 1, because another was still joining 1, "
+          "with other words 0; lost or given up 0; ended while in the world 0. The first game: ended 28, played on 2, back in play afterwards 28, never back 0; "
+          "both games in the world at once 0; neither in the world 0" in two, "the second windows: what each was told")
+    check("THE FIRST ENDED AND THE SECOND NEVER LET IN (NEITHER PLAYED) 2 time(s): a fault of the server's" in mesh.rejoin_line(dict(left, second_asked=2, second_neither_played=2)),
+          "neither game in the world is said loudly")
+    check("BOTH GAMES OF ONE ACCOUNT IN THE WORLD AT ONCE 1 time(s): a fault of the server's" in mesh.rejoin_line(dict(left, second_asked=1, second_played=1, second_both_played=1)),
+          "two games of one account at once is said loudly")
     check("TOLD SOMETHING WAS STOPPED IN WORDS THE LOAD CLIENT DOES NOT KNOW 4 time(s): a new line of the mod's, teach the client" in mesh.unsaved_bots_line(dict(unsaved, told_stop_unknown=4)),
           "an unknown stop is not passed over: the look says to teach the client")
     gone = dict(later, api={"api-1": "ReadyForClients", "api-2": "Offline"})

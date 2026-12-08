@@ -248,8 +248,35 @@ ToldAway readToldAway(const std::string& text) {
     out.what = Told::StillJoining;
     return out;
   }
+  if (text.find("multiplayer.disconnect.duplicate_login") != std::string::npos || text.find("You logged in from another location") != std::string::npos) {
+    out.what = Told::OtherLogin;
+    return out;
+  }
   if (text.find("The shared world is busy") != std::string::npos) out.what = Told::Busy;
   return out;
+}
+
+LeavePlan leavePlan(double unitMoment, double unitAway) {
+  LeavePlan plan;
+  int moment = std::clamp(static_cast<int>(std::clamp(unitMoment, 0.0, 1.0) * 3.0), 0, 2);
+  int away = std::clamp(static_cast<int>(std::clamp(unitAway, 0.0, 1.0) * 3.0), 0, 2);
+  plan.moment = static_cast<LeaveMoment>(moment);
+  plan.awayTicks = kLeaveAwayTicks[away];
+  return plan;
+}
+
+int leaveIntervalTicks(double perMinute, double unit, bool first) {
+  double mean = 1200.0 / std::max(0.001, perMinute);
+  double u = std::clamp(unit, 0.0, 1.0);
+  double part = first ? 0.1 + 1.4 * u : 0.5 + u;
+  return static_cast<int>(std::clamp(mean * part, 20.0, 2000000000.0));
+}
+
+int joinTimeBucket(int64_t ms) {
+  for (int i = 0; i < 5; i++) {
+    if (ms <= kJoinTimeEdgesMs[i]) return i;
+  }
+  return 5;
 }
 
 ToldPlay readToldInPlay(const std::string& text) {
@@ -358,6 +385,15 @@ int gridCell(const Grid& grid, double x, double z) {
   return static_cast<int>(row) * grid.cols + static_cast<int>(col);
 }
 
+double pastCell(const Grid& grid, int cell, double x, double z) {
+  if (!grid.enabled || !(grid.cell > 0.0) || grid.cols <= 0 || cell < 0) return 0.0;
+  double minX = grid.originX + (cell % grid.cols) * grid.cell;
+  double minZ = grid.originZ + (cell / grid.cols) * grid.cell;
+  double dx = std::max({minX - x, x - (minX + grid.cell), 0.0});
+  double dz = std::max({minZ - z, z - (minZ + grid.cell), 0.0});
+  return std::max(dx, dz);
+}
+
 std::string formatStats(const FleetStats& s) {
   std::string out = "ok";
   auto field = [&out](const char* key, uint64_t value) {
@@ -415,6 +451,34 @@ std::string formatStats(const FleetStats& s) {
   field("stuck_total", s.stuckTotal);
   for (size_t kind = 1; kind < 10; kind++) field((std::string("haz_avoided_") + kHazardNames[kind]).c_str(), s.hazAvoided[kind]);
   field("haz_retreats", s.hazRetreats);
+  field("rejoin_asked", s.rejoinAsked);
+  field("rejoin_standing", s.rejoinMoment[0]);
+  field("rejoin_after_crossing", s.rejoinMoment[1]);
+  field("rejoin_after_set_down", s.rejoinMoment[2]);
+  field("rejoin_in", s.rejoinIn);
+  field("rejoin_away", s.rejoinAway);
+  field("rejoin_failed", s.rejoinFailed);
+  field("rejoin_told", s.rejoinTold);
+  field("rejoin_back_ms", s.rejoinBackMs);
+  field("rejoin_back_ms_max", s.rejoinBackMsMax);
+  field("rejoin_join_ms", s.rejoinJoinMs);
+  field("rejoin_join_ms_max", s.rejoinJoinMsMax);
+  for (size_t i = 0; i < 6; i++) field((std::string("rejoin_join_") + kJoinTimeNames[i]).c_str(), s.rejoinJoinTime[i]);
+  field("told_other_login", s.toldOtherLogin);
+  field("told_away_other", s.toldAwayOther);
+  field("second_asked", s.secondAsked);
+  field("second_played", s.secondPlayed);
+  field("second_told_earlier_saving", s.secondToldEarlierSaving);
+  field("second_told_still_joining", s.secondToldStillJoining);
+  field("second_told_other", s.secondToldOther);
+  field("second_lost", s.secondLost);
+  field("second_ended", s.secondEnded);
+  field("second_first_ended", s.secondFirstEnded);
+  field("second_first_played_on", s.secondFirstPlayedOn);
+  field("second_first_back", s.secondFirstBack);
+  field("second_first_failed", s.secondFirstFailed);
+  field("second_both_played", s.secondBothPlayed);
+  field("second_neither_played", s.secondNeitherPlayed);
   return out;
 }
 
