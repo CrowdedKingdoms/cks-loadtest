@@ -45,7 +45,9 @@ struct Cmd {
     RejoinRate,
     SecondRate,
     RejoinAt,
-    HandoffMargin
+    HandoffMargin,
+    GiveUpShare,
+    CarriedIgnore
   };
   Kind kind = Kind::StopAll;
   BotSpec spec;
@@ -63,6 +65,8 @@ struct Cmd {
   ActivitySpec activity;
   Role role = Role::Idle;
   std::vector<BlockPos> points;
+  // CarriedIgnore: the items.
+  std::vector<int32_t> items;
 };
 
 Cmd cmdOf(Cmd::Kind kind) {
@@ -302,6 +306,12 @@ struct Fleet::Worker {
           break;
         case Cmd::Kind::HandoffMargin:
           shared.handoffMargin = cmd.a;
+          break;
+        case Cmd::Kind::GiveUpShare:
+          shared.giveUpShare = cmd.a;
+          break;
+        case Cmd::Kind::CarriedIgnore:
+          shared.carriedIgnore = std::move(cmd.items);
           break;
       }
     }
@@ -653,6 +663,22 @@ void Fleet::setHandoffMargin(double blocks) {
   }
 }
 
+void Fleet::setCarriedIgnore(const std::vector<int32_t>& items) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::CarriedIgnore);
+    cmd.items = items;
+    w->push(std::move(cmd));
+  }
+}
+
+void Fleet::setGiveUpShare(double share) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::GiveUpShare);
+    cmd.a = share;
+    w->push(std::move(cmd));
+  }
+}
+
 void Fleet::setRejoinAt(const std::string& host, int port) {
   for (auto& w : workers_) {
     Cmd cmd = cmdOf(Cmd::Kind::RejoinAt);
@@ -776,6 +802,11 @@ FleetStats Fleet::stats() {
   s.secondFirstFailed = c.secondFirstFailed.load(std::memory_order_relaxed);
   s.secondBothPlayed = c.secondBothPlayed.load(std::memory_order_relaxed);
   s.secondNeitherPlayed = c.secondNeitherPlayed.load(std::memory_order_relaxed);
+  s.rejoinGivenUp = c.rejoinGivenUp.load(std::memory_order_relaxed);
+  s.carriedSame = c.carriedSame.load(std::memory_order_relaxed);
+  s.carriedUnderWay = c.carriedUnderWay.load(std::memory_order_relaxed);
+  s.carriedDiffers = c.carriedDiffers.load(std::memory_order_relaxed);
+  s.carriedUnread = c.carriedUnread.load(std::memory_order_relaxed);
   ActivityCounters& a = activityCounters();
   for (size_t role = 0; role < static_cast<size_t>(kRoles); role++) {
     s.actSent[role] = a.sent[role].load(std::memory_order_relaxed);

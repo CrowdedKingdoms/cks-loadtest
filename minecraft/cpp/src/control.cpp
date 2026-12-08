@@ -1,5 +1,7 @@
 #include "control.hpp"
 
+#include "game.hpp"
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -266,6 +268,28 @@ std::string ControlHandler::execute(const std::string& line, bool& quit) {
       if (tok[1] != "off" && (rate < 0.01 || rate > 60.0)) throw std::runtime_error(cmd + " is 0.01 to 60 a minute, or off");
       if (cmd == "rejoin-rate") fleet_.setRejoinRate(rate);
       else fleet_.setSecondRate(rate);
+      return "ok";
+    }
+    if (cmd == "carried-ignore") {
+      if (tok.size() != 2) throw std::runtime_error("carried-ignore needs item,item,... or off");
+      std::vector<int32_t> items;
+      if (tok[1] != "off") {
+        for (std::string name : splitCommas(tok[1])) {
+          if (name.rfind("minecraft:", 0) == 0) name = name.substr(10);
+          int item = itemByName(name);
+          if (item < 0) throw std::runtime_error("carried-ignore: no item called " + name);
+          items.push_back(item);
+        }
+      }
+      size_t count = items.size();
+      fleet_.setCarriedIgnore(items);
+      return "ok items=" + std::to_string(count);
+    }
+    if (cmd == "giveup-share") {
+      if (tok.size() != 2) throw std::runtime_error("giveup-share needs a share, 0 to 1");
+      double share = parseNumber(tok[1]);
+      if (share < 0.0 || share > 1.0) throw std::runtime_error("giveup-share is 0 to 1");
+      fleet_.setGiveUpShare(share);
       return "ok";
     }
     if (cmd == "handoff-margin") {

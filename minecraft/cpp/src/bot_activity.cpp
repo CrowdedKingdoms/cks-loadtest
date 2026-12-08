@@ -117,14 +117,20 @@ void Bot::onContainerContent(const uint8_t* body, size_t len) {
   in.var();  // state id
   uint32_t count = in.var();
   if (!in.ok || container != 0 || count > 256) return;
+  invWhole_ = true;
   for (uint32_t i = 0; i < count; i++) {
     Stack stack;
     bool whole = readStack(in, stack);
     int slot = menuSlotToInventory(static_cast<int>(i));
     if (slot >= 0) inv_[static_cast<size_t>(slot)] = stack;
     // A stack with a component the bot cannot step over: the slots after it stay as they were.
-    if (!whole) return;
+    if (!whole) {
+      invWhole_ = false;
+      break;
+    }
   }
+  // The first inventory the server sends a bot that had left: what it carries now against what it carried then.
+  if (carriedPending_ && !spec_.second) checkCarried();
 }
 
 void Bot::onContainerSlot(const uint8_t* body, size_t len) {

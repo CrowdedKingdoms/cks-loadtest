@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -91,6 +92,11 @@ struct Shared {
   double rejoinPerMinute = 0;
   // `second-rate`: times a bot a minute opens a second window of its account. 0: never.
   double secondPerMinute = 0;
+  // `giveup-share`: the share of the bots that leave whose first join is given up before it is in the world.
+  double giveUpShare = 0;
+  // `carried-ignore`: items left out when what a bot carries is compared across a leave (gen::kItems indexes,
+  // sorted): a server that gives its load accounts a kit tops it up as they join, so those counts differ honestly.
+  std::vector<int32_t> carriedIgnore;
   // `handoff-margin`: how many blocks past a line of the grid a server hands a player on (HomeTracker).
   double handoffMargin = kDefaultHandoffMargin;
   // `rejoin-at`: the address a bot that left joins again at, and a second window joins at: the one players are
@@ -188,6 +194,11 @@ struct Counters {
   std::atomic<uint64_t> secondFirstFailed{0};
   std::atomic<uint64_t> secondBothPlayed{0};
   std::atomic<uint64_t> secondNeitherPlayed{0};
+  std::atomic<uint64_t> rejoinGivenUp{0};
+  std::atomic<uint64_t> carriedSame{0};
+  std::atomic<uint64_t> carriedUnderWay{0};
+  std::atomic<uint64_t> carriedDiffers{0};
+  std::atomic<uint64_t> carriedUnread{0};
 };
 
 Counters& counters();
@@ -485,6 +496,27 @@ class Bot {
   int secondNextTick_ = -1;
   // A second window: the tick it closes, once it is in the world (-1: not yet).
   int secondCloseTick_ = -1;
+  // `giveup-share`: this leave's first join is to be given up; the tick it is given up at (-1: none under way);
+  // and whether a join was given up since the bot left.
+  bool giveUp_ = false;
+  int giveUpAtTick_ = -1;
+  bool awayGaveUp_ = false;
+  // What the bot carried when it left, to compare with the first inventory the server sends it afterwards
+  // (Carried): the counts by item, whether they were read whole, whether something was under way, and whether
+  // the comparison is still to be made. The last inventory the server sent was read whole.
+  std::map<int32_t, int64_t> carriedThen_;
+  bool carriedThenWhole_ = true;
+  bool carriedUnderWay_ = false;
+  bool carriedPending_ = false;
+  bool invWhole_ = true;
+  std::string carriedWhen_;
+
+  // What the bot carries now, by item, as the server last said.
+  std::map<int32_t, int64_t> carriedNow() const;
+  // Notes it as the bot leaves (`when`: how it left, for the line).
+  void noteCarried(bool underWay, const std::string& when);
+  // Compares it with what the server says now, once.
+  void checkCarried();
 
   // Runs the leaves and the second windows of a bot in play.
   void tickLeave();

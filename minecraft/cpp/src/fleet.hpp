@@ -59,6 +59,10 @@ class Fleet {
   void setRejoinAt(const std::string& host, int port);
   // `handoff-margin`: how many blocks past a line of the grid a server hands a player on (8 unless set).
   void setHandoffMargin(double blocks);
+  // `giveup-share`: the share of the bots that leave whose first join is given up before it is in the world.
+  void setGiveUpShare(double share);
+  // `carried-ignore`: the items (gen::kItems indexes) left out when what a bot carries is compared across a leave.
+  void setCarriedIgnore(const std::vector<int32_t>& items);
   // The block coordinates a role is given. An empty list takes them away.
   void setActivityPoints(Role role, std::vector<BlockPos> points);
   // Sends the first `count` bots in play (in the order they were added; all when count < 0)

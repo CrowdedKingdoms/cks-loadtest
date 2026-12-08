@@ -1,5 +1,7 @@
 #include "logic.hpp"
 
+#include "game.hpp"
+
 #include "buf.hpp"
 
 #include <algorithm>
@@ -272,6 +274,47 @@ int leaveIntervalTicks(double perMinute, double unit, bool first) {
   return static_cast<int>(std::clamp(mean * part, 20.0, 2000000000.0));
 }
 
+Carried compareCarried(const std::map<int32_t, int64_t>& before, const std::map<int32_t, int64_t>& after, bool underWay) {
+  int differing = 0;
+  int64_t most = 0;
+  auto look = [&](int32_t item) {
+    auto b = before.find(item);
+    auto a = after.find(item);
+    int64_t by = (a == after.end() ? 0 : a->second) - (b == before.end() ? 0 : b->second);
+    if (by == 0) return;
+    differing++;
+    most = std::max<int64_t>(most, by < 0 ? -by : by);
+  };
+  for (const auto& kv : before) look(kv.first);
+  for (const auto& kv : after) {
+    if (before.find(kv.first) == before.end()) look(kv.first);
+  }
+  if (differing == 0) return Carried::Same;
+  return underWay && most <= 1 && differing <= 2 ? Carried::UnderWay : Carried::Differs;
+}
+
+std::string carriedDifference(const std::map<int32_t, int64_t>& before, const std::map<int32_t, int64_t>& after) {
+  std::map<int32_t, std::pair<int64_t, int64_t>> all;
+  for (const auto& kv : before) all[kv.first].first = kv.second;
+  for (const auto& kv : after) all[kv.first].second = kv.second;
+  std::string out;
+  int shown = 0;
+  int more = 0;
+  for (const auto& kv : all) {
+    if (kv.second.first == kv.second.second) continue;
+    if (shown >= 6) {
+      more++;
+      continue;
+    }
+    if (!out.empty()) out += ", ";
+    out += (kv.first >= 0 && kv.first < kItemCount ? std::string(gen::kItems[kv.first].name) : "item " + std::to_string(kv.first)) + " " +
+           std::to_string(kv.second.first) + " to " + std::to_string(kv.second.second);
+    shown++;
+  }
+  if (more > 0) out += " and " + std::to_string(more) + " more";
+  return out;
+}
+
 int joinTimeBucket(int64_t ms) {
   for (int i = 0; i < 5; i++) {
     if (ms <= kJoinTimeEdgesMs[i]) return i;
@@ -479,6 +522,11 @@ std::string formatStats(const FleetStats& s) {
   field("second_first_failed", s.secondFirstFailed);
   field("second_both_played", s.secondBothPlayed);
   field("second_neither_played", s.secondNeitherPlayed);
+  field("rejoin_given_up", s.rejoinGivenUp);
+  field("carried_same", s.carriedSame);
+  field("carried_under_way", s.carriedUnderWay);
+  field("carried_differs", s.carriedDiffers);
+  field("carried_unread", s.carriedUnread);
   return out;
 }
 
