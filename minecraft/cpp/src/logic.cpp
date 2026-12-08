@@ -385,6 +385,15 @@ int gridCell(const Grid& grid, double x, double z) {
   return static_cast<int>(row) * grid.cols + static_cast<int>(col);
 }
 
+double pastCell(const Grid& grid, int cell, double x, double z) {
+  if (!grid.enabled || !(grid.cell > 0.0) || grid.cols <= 0 || cell < 0) return 0.0;
+  double minX = grid.originX + (cell % grid.cols) * grid.cell;
+  double minZ = grid.originZ + (cell / grid.cols) * grid.cell;
+  double dx = std::max({minX - x, x - (minX + grid.cell), 0.0});
+  double dz = std::max({minZ - z, z - (minZ + grid.cell), 0.0});
+  return std::max(dx, dz);
+}
+
 std::string formatStats(const FleetStats& s) {
   std::string out = "ok";
   auto field = [&out](const char* key, uint64_t value) {

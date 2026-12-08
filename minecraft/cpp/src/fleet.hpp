@@ -57,6 +57,8 @@ class Fleet {
   void setRejoinRate(double perMinute);
   void setSecondRate(double perMinute);
   void setRejoinAt(const std::string& host, int port);
+  // `handoff-margin`: how many blocks past a line of the grid a server hands a player on (8 unless set).
+  void setHandoffMargin(double blocks);
   // The block coordinates a role is given. An empty list takes them away.
   void setActivityPoints(Role role, std::vector<BlockPos> points);
   // Sends the first `count` bots in play (in the order they were added; all when count < 0)

@@ -27,6 +27,22 @@ static void testLeaveLogic() {
   check(joinTimeBucket(0) == 0 && joinTimeBucket(1000) == 0 && joinTimeBucket(1001) == 1 && joinTimeBucket(2000) == 1 && joinTimeBucket(5000) == 2 &&
             joinTimeBucket(15000) == 3 && joinTimeBucket(30000) == 4 && joinTimeBucket(30001) == 5,
         "leave: the counts of how long a join took");
+  // The server that has a bot: it is handed on eight blocks past the line, not at it, and not when it turns back.
+  Grid grid = parseGrid({"0", "0", "100", "3", "1"});
+  check(pastCell(grid, 0, 50, 50) == 0 && pastCell(grid, 0, 100, 50) == 0 && pastCell(grid, 0, 107.5, 50) == 7.5 && pastCell(grid, 1, 92, 50) == 8 &&
+            pastCell(grid, 0, 50, 112) == 12 && pastCell(grid, -1, 500, 500) == 0 && pastCell(Grid{}, 0, 500, 500) == 0,
+        "leave: how far a place is outside a cell");
+  HomeTracker home;
+  int from = -1;
+  check(!home.update(grid, 95, 50, 8, from) && home.cell == 0, "leave: the cell a bot is first seen in has it");
+  check(!home.update(grid, 101, 50, 8, from) && !home.update(grid, 107.9, 50, 8, from) && home.cell == 0, "leave: over the line and not yet eight blocks past it");
+  check(!home.update(grid, 99, 50, 8, from) && !home.update(grid, 104, 50, 8, from) && home.cell == 0, "leave: turned back and over again: still the first server's");
+  check(home.update(grid, 108, 50, 8, from) && from == 0 && home.cell == 1, "leave: eight blocks past the line it is handed on");
+  check(!home.update(grid, 109, 50, 8, from) && !home.update(grid, 95, 50, 8, from) && home.cell == 1, "leave: back over the line, the second server keeps it");
+  check(home.update(grid, 92, 50, 8, from) && from == 1 && home.cell == 0, "leave: and eight blocks back it is handed back");
+  check(!home.update(grid, -50, 50, 8, from) && home.cell == 0, "leave: outside the grid changes nothing");
+  HomeTracker atLine;
+  check(!atLine.update(grid, 95, 50, 0, from) && atLine.update(grid, 100.5, 50, 0, from) && atLine.cell == 1, "leave: with no margin, at the line");
   check(readToldAway("multiplayer.disconnect.duplicate_login").what == Told::OtherLogin &&
             readToldAway("You logged in from another location").what == Told::OtherLogin,
         "told: logged in from another location");
@@ -38,14 +54,16 @@ static void testLeaveLogic() {
   ControlHandler handler(fleet);
   std::string buf = "rejoin-rate 0.2\nrejoin-rate off\nrejoin-rate 0\nrejoin-rate 61\nrejoin-rate\n"
                     "second-rate 0.02\nsecond-rate off\nsecond-rate fast\n"
-                    "rejoin-at 127.0.0.1 25565\nrejoin-at off\nrejoin-at 127.0.0.1\nrejoin-at 127.0.0.1 0\nrejoin-at 127.0.0.1 70000\n";
+                    "rejoin-at 127.0.0.1 25565\nrejoin-at off\nrejoin-at 127.0.0.1\nrejoin-at 127.0.0.1 0\nrejoin-at 127.0.0.1 70000\n"
+                    "handoff-margin 8\nhandoff-margin 0\nhandoff-margin 65\n";
   std::string out;
   handler.feed(buf, out);
   std::vector<std::string> replies = takeLines(out);
   std::vector<std::string> want = {"ok", "ok", "err rejoin-rate is 0.01 to 60 a minute, or off", "err rejoin-rate is 0.01 to 60 a minute, or off",
                                    "err rejoin-rate needs times a bot a minute, 0.01 to 60, or off",
                                    "ok", "ok", "err bad number fast",
-                                   "ok", "ok", "err rejoin-at needs host port, or off", "err rejoin-at port is 1 to 65535", "err rejoin-at port is 1 to 65535"};
+                                   "ok", "ok", "err rejoin-at needs host port, or off", "err rejoin-at port is 1 to 65535", "err rejoin-at port is 1 to 65535",
+                                   "ok", "ok", "err handoff-margin is 0 to 64 blocks"};
   check(replies.size() == want.size(), "leave: control replies, got " + std::to_string(replies.size()));
   for (size_t i = 0; i < want.size() && i < replies.size(); i++) {
     check(replies[i] == want[i], "leave: control reply " + std::to_string(i) + " is '" + replies[i] + "', want '" + want[i] + "'");

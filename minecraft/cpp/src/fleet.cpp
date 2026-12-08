@@ -44,7 +44,8 @@ struct Cmd {
     Rise,
     RejoinRate,
     SecondRate,
-    RejoinAt
+    RejoinAt,
+    HandoffMargin
   };
   Kind kind = Kind::StopAll;
   BotSpec spec;
@@ -298,6 +299,9 @@ struct Fleet::Worker {
         case Cmd::Kind::RejoinAt:
           shared.rejoinHost = cmd.name;
           shared.rejoinPort = static_cast<int>(cmd.a);
+          break;
+        case Cmd::Kind::HandoffMargin:
+          shared.handoffMargin = cmd.a;
           break;
       }
     }
@@ -637,6 +641,14 @@ void Fleet::setSecondRate(double perMinute) {
   for (auto& w : workers_) {
     Cmd cmd = cmdOf(Cmd::Kind::SecondRate);
     cmd.a = perMinute;
+    w->push(std::move(cmd));
+  }
+}
+
+void Fleet::setHandoffMargin(double blocks) {
+  for (auto& w : workers_) {
+    Cmd cmd = cmdOf(Cmd::Kind::HandoffMargin);
+    cmd.a = blocks;
     w->push(std::move(cmd));
   }
 }

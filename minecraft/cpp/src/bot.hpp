@@ -91,6 +91,8 @@ struct Shared {
   double rejoinPerMinute = 0;
   // `second-rate`: times a bot a minute opens a second window of its account. 0: never.
   double secondPerMinute = 0;
+  // `handoff-margin`: how many blocks past a line of the grid a server hands a player on (HomeTracker).
+  double handoffMargin = kDefaultHandoffMargin;
   // `rejoin-at`: the address a bot that left joins again at, and a second window joins at: the one players are
   // given, whose server sends each to the server that has them. Port 0: where the bot was added.
   std::string rejoinHost;
@@ -315,7 +317,10 @@ class Bot {
   uint32_t cellGen_ = 0;
   int crossings_ = 0;
   int lastCrossLogTick_ = -1000000;
-  int lastCrossTick_ = -1000000;
+  // The server that has the bot, as the cluster decides it, the tick it was last handed on, and between which cells.
+  HomeTracker home_;
+  int handedOnTick_ = -1000000;
+  std::string handedOnWhat_;
 
   int hold_ = 0;
   int pauseSide_ = 0;

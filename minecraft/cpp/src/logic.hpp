@@ -217,9 +217,9 @@ int lineWaitTicks(int toldSeconds, double unit);
 // saved and let go, and the game that joins waits for that. A bot never left unless its connection was lost. With
 // `rejoin-rate` a bot in play closes its connection now and then, as a game that is closed does (nothing is said
 // first), and joins again: at once, after one second or after five, a third of the times each. A third of the
-// times it leaves while it stands, a third within a second of walking over a line of the grid (the server on
-// the other side is taking it on, or has just), and a third in the tick after it set a block or a fluid down or
-// threw something: what it gave the world a moment before must be there, once, when it is back.
+// times it leaves while it stands, a third within a second of the moment its server hands it on (HomeTracker:
+// the server on the other side is taking it on, or has just), and a third in the tick after it set a block or
+// a fluid down or threw something: what it gave the world a moment before must be there, once, when it is back.
 
 enum class LeaveMoment : uint8_t { Standing = 0, Crossing = 1, SetDown = 2, SecondWindow = 3 };
 inline constexpr const char* kLeaveMomentNames[4] = {"standing", "after a crossing", "after it set something down", "its second window"};
@@ -237,7 +237,7 @@ LeavePlan leavePlan(double unitMoment, double unitAway);
 // the mean. `first`: the one after the rate was set, a tenth to one and a half, so that bots given a rate together
 // do not all go at the same time. `unit` is in [0, 1).
 int leaveIntervalTicks(double perMinute, double unit, bool first);
-// A bot that waits for a crossing leaves this many ticks after it, at the most.
+// A bot that waits for a crossing leaves this many ticks after its server handed it on, at the most.
 inline constexpr int kLeaveCrossingWithinTicks = 20;
 // A bot that waits for a crossing, or to set something down, and has none in this long leaves standing.
 inline constexpr int kLeaveWaitTicks = 900;
@@ -281,6 +281,35 @@ struct CellTracker {
     if (next == cell) return false;
     from = cell;
     cell = next;
+    return true;
+  }
+};
+
+// How far (x, z) is outside that cell's square, in blocks: 0 inside it, and 0 when the grid is off or `cell` is none.
+double pastCell(const Grid& grid, int cell, double x, double z);
+
+// A CrowdyCraft cluster does not hand a player on at the line between two servers but `margin_blocks` past it (8
+// unless the cluster says otherwise), so that a player who walks along a line is not passed to and fro.
+inline constexpr double kDefaultHandoffMargin = 8.0;
+
+// The server that has a bot, by that rule: the one whose cell it was first seen in, until the bot is `margin`
+// blocks outside that cell; then the one whose cell it stands in.
+struct HomeTracker {
+  int cell = -1;
+
+  void reset() { cell = -1; }
+  // True when the bot has just come to be `margin` blocks or more outside the cell that had it, in another cell:
+  // the moment its server hands it on. `from` is the cell that had it. A position outside the grid changes nothing.
+  bool update(const Grid& grid, double x, double z, double margin, int& from) {
+    int now = gridCell(grid, x, z);
+    if (now < 0) return false;
+    if (cell < 0) {
+      cell = now;
+      return false;
+    }
+    if (now == cell || pastCell(grid, cell, x, z) < margin) return false;
+    from = cell;
+    cell = now;
     return true;
   }
 };

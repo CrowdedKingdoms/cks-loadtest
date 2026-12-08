@@ -3592,6 +3592,9 @@ def cmd_bots(args):
             # to the server that has them; --rejoin-at joined keeps them on the server the bot was added to.
             front = next((s for s in mesh["servers"] if s.get("default")), None)
             first_lines.append(f"rejoin-at {front['host']} {front['port']}" if front and args.rejoin_at == "default" else "rejoin-at off")
+            # A server hands a player on so many blocks past the line (the cluster's margin_blocks): a bot that
+            # leaves "after a crossing" leaves within a second of that, not of the line.
+            first_lines.append(f"handoff-margin {mesh.get('margin', 8)}")
             if args.rejoin_rate is not None:
                 first_lines.append(f"rejoin-rate {args.rejoin_rate:g}" if args.rejoin_rate else "rejoin-rate off")
             if args.second_rate is not None:

@@ -268,6 +268,13 @@ std::string ControlHandler::execute(const std::string& line, bool& quit) {
       else fleet_.setSecondRate(rate);
       return "ok";
     }
+    if (cmd == "handoff-margin") {
+      if (tok.size() != 2) throw std::runtime_error("handoff-margin needs blocks, 0 to 64");
+      double blocks = parseNumber(tok[1]);
+      if (blocks < 0.0 || blocks > 64.0) throw std::runtime_error("handoff-margin is 0 to 64 blocks");
+      fleet_.setHandoffMargin(blocks);
+      return "ok";
+    }
     if (cmd == "rejoin-at") {
       if (tok.size() == 2 && tok[1] == "off") {
         fleet_.setRejoinAt("", 0);

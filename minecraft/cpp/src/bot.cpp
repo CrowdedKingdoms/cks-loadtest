@@ -253,6 +253,7 @@ void Bot::resetConnection() {
   needLoaded_ = false;
   haveEntityId_ = false;
   cells_.reset();
+  home_.reset();
   world_.clear();
   clearActivityState();
   seq_ = 0;
@@ -1380,17 +1381,23 @@ void Bot::noteCell() {
   if (cellGen_ != shared_->gridGen) {
     cellGen_ = shared_->gridGen;
     cells_.reset();
+    home_.reset();
+  }
+  int had = -1;
+  if (home_.update(grid, x_, z_, shared_->handoffMargin, had)) {
+    // So far past the line, the server that had the bot hands it on: now, give or take the server's own tick.
+    handedOnTick_ = ticks_;
+    handedOnWhat_ = "c" + std::to_string(had) + "->c" + std::to_string(home_.cell);
+    // A leave that waits for a crossing: within a second of this.
+    if (leaveArmed_ && leavePlan_.moment == LeaveMoment::Crossing && leaveAtTick_ < 0) {
+      leaveAtTick_ = ticks_ + static_cast<int>(rng_.unit() * kLeaveCrossingWithinTicks);
+    }
   }
   int from = -1;
   int cell = gridCell(grid, x_, z_);
   if (!cells_.update(cell, from)) return;
   crossings_++;
-  lastCrossTick_ = ticks_;
   counters().crossings.fetch_add(1, std::memory_order_relaxed);
-  // A leave that waits for a crossing: within a second of this one.
-  if (leaveArmed_ && leavePlan_.moment == LeaveMoment::Crossing && leaveAtTick_ < 0) {
-    leaveAtTick_ = ticks_ + static_cast<int>(rng_.unit() * kLeaveCrossingWithinTicks);
-  }
   if (ticks_ - lastCrossLogTick_ < kCrossLogTicks) return;
   lastCrossLogTick_ = ticks_;
   say(spec_.name + " crossed c" + std::to_string(from) + "->c" + std::to_string(cell));
@@ -2018,6 +2025,7 @@ void Bot::leaveNow(LeaveMoment moment, int awayTicks) {
   c.rejoinAway.fetch_add(1, std::memory_order_relaxed);
   std::string what;
   if (moment == LeaveMoment::SetDown) what = ": " + setDownWhat_;
+  else if (moment == LeaveMoment::Crossing) what = ": " + handedOnWhat_ + ", " + std::to_string(ticks_ - handedOnTick_) + " tick(s) after its server handed it on";
   else if (act_.kind != ActKind::None && act_.seq > acked_) what = ": with an action not yet answered";
   say(spec_.name + " leaves (" + kLeaveMomentNames[static_cast<size_t>(moment)] + what + "): joins again " +
       (awayTicks <= 0 ? std::string("at once") : "in " + std::to_string(awayTicks / 20) + " s"));
@@ -2160,7 +2168,7 @@ void Bot::tickLeave() {
     case LeaveMoment::Standing:
     case LeaveMoment::SecondWindow:
       // With nothing under way, and not in the second after a crossing or a thing set down: those are the others'.
-      if (act_.kind == ActKind::None && ticks_ - setDownTick_ > 20 && ticks_ - lastCrossTick_ > 20) leaveNow(LeaveMoment::Standing, leavePlan_.awayTicks);
+      if (act_.kind == ActKind::None && ticks_ - setDownTick_ > 20 && ticks_ - handedOnTick_ > 20) leaveNow(LeaveMoment::Standing, leavePlan_.awayTicks);
       break;
   }
 }
