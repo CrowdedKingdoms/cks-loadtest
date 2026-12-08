@@ -268,6 +268,13 @@ std::string ControlHandler::execute(const std::string& line, bool& quit) {
       else fleet_.setSecondRate(rate);
       return "ok";
     }
+    if (cmd == "giveup-share") {
+      if (tok.size() != 2) throw std::runtime_error("giveup-share needs a share, 0 to 1");
+      double share = parseNumber(tok[1]);
+      if (share < 0.0 || share > 1.0) throw std::runtime_error("giveup-share is 0 to 1");
+      fleet_.setGiveUpShare(share);
+      return "ok";
+    }
     if (cmd == "handoff-margin") {
       if (tok.size() != 2) throw std::runtime_error("handoff-margin needs blocks, 0 to 64");
       double blocks = parseNumber(tok[1]);

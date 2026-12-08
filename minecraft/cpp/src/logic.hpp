@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 
@@ -255,6 +256,29 @@ inline constexpr int kJoinTimeEdgesMs[5] = {1000, 2000, 5000, 15000, 30000};
 inline constexpr const char* kJoinTimeNames[6] = {"le_1s", "le_2s", "le_5s", "le_15s", "le_30s", "gt_30s"};
 int joinTimeBucket(int64_t ms);
 
+// A share of the bots that leave give their first join up (`giveup-share`): they connect, begin to log in, and close
+// the connection so many ticks later, before they are in the world, as a player who closes the game while it
+// joins. Then they join again as before. The ticks: one to eight (50 to 400 ms; a join through the default
+// server takes about 300 ms on one machine), so that a join is given up at every stage of it.
+inline constexpr int kGiveUpMostTicks = 8;
+// A bot that gave a join up joins again half a second to two seconds later.
+inline constexpr int kGiveUpAgainTicks = 10;
+inline constexpr int kGiveUpAgainSpreadTicks = 30;
+
+// ----- what a bot carries across a leave -----
+//
+// What the server says a bot carries (its inventory, as the game is sent it) is noted when the bot leaves and read
+// again from the first inventory the server sends after it is back: every item's count, added up over its slots.
+// Same: nothing differs. Under way: the bot left with something under way (it had set a block or a fluid down or
+// thrown something in the tick before, or an action of its was not yet answered), no item differs by more than
+// one and no more than two items differ: the server did or did not take that action, and either is right (a
+// bucket poured is one water bucket less and one bucket more). Differs: anything else. A player's things must
+// not change while they are away, so Differs is what a run looks for.
+enum class Carried : uint8_t { Same = 0, UnderWay = 1, Differs = 2 };
+Carried compareCarried(const std::map<int32_t, int64_t>& before, const std::map<int32_t, int64_t>& after, bool underWay);
+// The items that differ, in words: "emerald 16 to 15, cobblestone 40 to 64" (six at the most, then "and N more").
+std::string carriedDifference(const std::map<int32_t, int64_t>& before, const std::map<int32_t, int64_t>& after);
+
 // The mesh as a grid of square cells, one per server. Cell (0, 0) starts at the origin.
 struct Grid {
   bool enabled = false;
@@ -428,6 +452,14 @@ struct FleetStats {
   uint64_t secondFirstFailed = 0;
   uint64_t secondBothPlayed = 0;
   uint64_t secondNeitherPlayed = 0;
+  // `giveup-share`: joins a bot that had left gave up before it was in the world.
+  uint64_t rejoinGivenUp = 0;
+  // What a bot carried when it left against what it carries when it is back (Carried): the same; differing only
+  // by what it had under way; differing otherwise; and not compared because an inventory could not be read whole.
+  uint64_t carriedSame = 0;
+  uint64_t carriedUnderWay = 0;
+  uint64_t carriedDiffers = 0;
+  uint64_t carriedUnread = 0;
 };
 
 // The hazard names in the `stats` keys, by kind (game.hpp's Haz).

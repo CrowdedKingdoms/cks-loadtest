@@ -47,6 +47,7 @@ STATS_KEYS = [
     "told_other_login", "told_away_other",
     "second_asked", "second_played", "second_told_earlier_saving", "second_told_still_joining", "second_told_other", "second_lost", "second_ended",
     "second_first_ended", "second_first_played_on", "second_first_back", "second_first_failed", "second_both_played", "second_neither_played",
+    "rejoin_given_up", "carried_same", "carried_under_way", "carried_differs", "carried_unread",
 ]
 
 

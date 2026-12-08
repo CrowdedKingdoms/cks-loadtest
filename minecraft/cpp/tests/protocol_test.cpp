@@ -593,6 +593,11 @@ static void testStatsFormat() {
   s.secondFirstFailed = 140;
   s.secondBothPlayed = 141;
   s.secondNeitherPlayed = 142;
+  s.rejoinGivenUp = 143;
+  s.carriedSame = 144;
+  s.carriedUnderWay = 145;
+  s.carriedDiffers = 146;
+  s.carriedUnread = 147;
   std::string got = formatStats(s);
   std::string want = "ok total=400 connecting=3 login=2 config=1 play=390 placed=388 closed=4 transfers=17 rejoins=5 "
                      "deaths=9 respawns=8 crossings=1234 tick_ms_max=6 "
@@ -614,7 +619,8 @@ static void testStatsFormat() {
                      "told_other_login=128 told_away_other=129 "
                      "second_asked=130 second_played=131 second_told_earlier_saving=132 second_told_still_joining=133 second_told_other=134 "
                      "second_lost=135 second_ended=136 second_first_ended=137 second_first_played_on=138 second_first_back=139 "
-                     "second_first_failed=140 second_both_played=141 second_neither_played=142";
+                     "second_first_failed=140 second_both_played=141 second_neither_played=142 "
+                     "rejoin_given_up=143 carried_same=144 carried_under_way=145 carried_differs=146 carried_unread=147";
   check(got == want, "formatStats: " + got);
   // A flat list of key=number, so a tool that sums the generators needs no change per key.
   std::string zeros = formatStats(FleetStats{});
@@ -631,7 +637,7 @@ static void testStatsFormat() {
     check(value == "0", "formatStats: a value that is not a number: " + value);
     fields++;
   }
-  check(fields == 13 + 15 + 4 + 3 + 10 + 9 + 10 + 2 + 20 + 13, "formatStats: " + std::to_string(fields) + " fields");
+  check(fields == 13 + 15 + 4 + 3 + 10 + 9 + 10 + 2 + 20 + 13 + 5, "formatStats: " + std::to_string(fields) + " fields");
   for (int role = 0; role < kRoles; role++) {
     check(std::string(roleName(static_cast<Role>(role))) == kRoleNames[role], "role names");
   }
@@ -2270,6 +2276,7 @@ int main(int argc, char** argv) {
   if (wanted("leave")) {
     testLeaveAndJoinAgain();
     testSecondWindow();
+    testGiveUpAndCarried();
     std::cout << "protocol_test: leaving and joining again, a second window ok\n";
   }
 

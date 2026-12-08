@@ -296,6 +296,7 @@ void Bot::lost(const std::string& why) {
   if (second_ && !endedBySecond_) {
     // The first game ended as its second window came (or just after the window closed): the newer login won.
     // The player goes back to the first window once the second is closed; so does the bot (tick()).
+    noteCarried(act_.kind != ActKind::None, "its second window");
     second_->firstEnded = true;
     counters().secondFirstEnded.fetch_add(1, std::memory_order_relaxed);
     say(spec_.name + " ended while its second window was open: " + why);
@@ -1956,6 +1957,23 @@ void Bot::tick() {
     say(spec_.name + " goes back to its first window: joins again in 1 s");
     return;
   }
+  if (giveUpAtTick_ >= 0 && ticks_ >= giveUpAtTick_) {
+    giveUpAtTick_ = -1;
+    if (away_ && fd >= 0 && !(phase_ == Phase::Play && placed_)) {
+      // The join is under way and not yet in the world: the game is closed, as a player who gives it up does.
+      const char* stage = !established_ ? "connecting" : phase_ == Phase::Login ? "logging in" : phase_ == Phase::Config ? "configuring" : "waiting for its place";
+      counters().rejoinGivenUp.fetch_add(1, std::memory_order_relaxed);
+      awayGaveUp_ = true;
+      int again = kGiveUpAgainTicks + static_cast<int>(rng_.unit() * kGiveUpAgainSpreadTicks);
+      say(spec_.name + " gives up its join " + std::to_string(nowMs() - joinAtMs_) + " ms after it began (" + stage +
+          (handshakeState_ == 3 ? ", at the server it was sent on to" : "") + "): joins again in " + std::to_string(again * 50) + " ms");
+      closeSocket();
+      resetConnection();
+      rejoinAtTick_ = ticks_ + again;
+      publish();
+      return;
+    }
+  }
   if (rejoinAtTick_ >= 0) {
     // No socket. The rejoin is a fresh login: on the server `add` named, or for a bot that left by itself at the
     // address `rejoin-at` names.
@@ -2016,6 +2034,11 @@ void Bot::joinAgain() {
   }
   std::string host = joinHost();
   reconnect(host, joinPort(), 2);
+  if (giveUp_ && !dead && fd >= 0) {
+    // This join is given up a moment after it began (tick()).
+    giveUp_ = false;
+    giveUpAtTick_ = ticks_ + 1 + static_cast<int>(rng_.unit() * kGiveUpMostTicks);
+  }
 }
 
 void Bot::leaveNow(LeaveMoment moment, int awayTicks) {
@@ -2038,6 +2061,9 @@ void Bot::leaveNow(LeaveMoment moment, int awayTicks) {
   leaveArmed_ = false;
   leaveAtTick_ = -1;
   leaveNextTick_ = ticks_ + leaveIntervalTicks(shared_->rejoinPerMinute, rng_.unit(), false);
+  giveUp_ = rng_.unit() < shared_->giveUpShare;
+  awayGaveUp_ = false;
+  noteCarried(moment == LeaveMoment::SetDown || act_.kind != ActKind::None, kLeaveMomentNames[static_cast<size_t>(moment)]);
   // What was under way is not counted as refused: the bot did not wait for its answer.
   act_ = Act{};
   // As a game that is closed: the connection goes, with nothing said first.
@@ -2055,6 +2081,8 @@ void Bot::backInPlay() {
   Counters& c = counters();
   c.rejoinAway.fetch_sub(1, std::memory_order_relaxed);
   std::string told = awayTold_ > 0 ? ", turned away " + std::to_string(awayTold_) + " time(s) on the way" : "";
+  if (awayGaveUp_) told += ", gave a join up on the way";
+  giveUpAtTick_ = -1;
   if (awayMoment_ == LeaveMoment::SecondWindow) {
     c.secondFirstBack.fetch_add(1, std::memory_order_relaxed);
     say(spec_.name + " in play again " + std::to_string(back) + " ms after its second window closed" + told);
@@ -2073,6 +2101,8 @@ void Bot::backInPlay() {
 
 void Bot::endedAway(const std::string& why, bool failed) {
   Counters& c = counters();
+  carriedPending_ = false;
+  giveUpAtTick_ = -1;
   c.rejoinAway.fetch_sub(1, std::memory_order_relaxed);
   if (failed) {
     // It left, or its second window took its place, and it never got back: a failure, with its last line.
@@ -2081,6 +2111,46 @@ void Bot::endedAway(const std::string& why, bool failed) {
     say(spec_.name + " never got back after it left (" + kLeaveMomentNames[static_cast<size_t>(awayMoment_)] + "): " + oneLine(why, 200));
   }
   away_ = false;
+}
+
+std::map<int32_t, int64_t> Bot::carriedNow() const {
+  std::map<int32_t, int64_t> out;
+  for (const Stack& s : inv_) {
+    if (s.item >= 0 && s.count > 0) out[s.item] += s.count;
+  }
+  return out;
+}
+
+void Bot::noteCarried(bool underWay, const std::string& when) {
+  carriedThen_ = carriedNow();
+  carriedThenWhole_ = invWhole_;
+  carriedUnderWay_ = underWay;
+  carriedWhen_ = when;
+  carriedPending_ = true;
+}
+
+void Bot::checkCarried() {
+  carriedPending_ = false;
+  Counters& c = counters();
+  if (!carriedThenWhole_ || !invWhole_) {
+    // A stack this client cannot read to its end: the slots after it are not known, on one side or the other.
+    c.carriedUnread.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  std::map<int32_t, int64_t> now = carriedNow();
+  switch (compareCarried(carriedThen_, now, carriedUnderWay_)) {
+    case Carried::Same:
+      c.carriedSame.fetch_add(1, std::memory_order_relaxed);
+      break;
+    case Carried::UnderWay:
+      c.carriedUnderWay.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " carries what it carried when it left (" + carriedWhen_ + ") but for what it had under way: " + carriedDifference(carriedThen_, now));
+      break;
+    case Carried::Differs:
+      c.carriedDiffers.fetch_add(1, std::memory_order_relaxed);
+      say(spec_.name + " carries otherwise than when it left (" + carriedWhen_ + "): " + carriedDifference(carriedThen_, now));
+      break;
+  }
 }
 
 bool Bot::takeSecond(BotSpec& out) {

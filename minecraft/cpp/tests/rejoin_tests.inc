@@ -43,6 +43,24 @@ static void testLeaveLogic() {
   check(!home.update(grid, -50, 50, 8, from) && home.cell == 0, "leave: outside the grid changes nothing");
   HomeTracker atLine;
   check(!atLine.update(grid, 95, 50, 0, from) && atLine.update(grid, 100.5, 50, 0, from) && atLine.cell == 1, "leave: with no margin, at the line");
+  // What a bot carries across a leave.
+  const int cobble = itemByName("cobblestone");
+  const int emerald = itemByName("emerald");
+  const int bucket = itemByName("bucket");
+  const int water = itemByName("water_bucket");
+  std::map<int32_t, int64_t> then = {{cobble, 40}, {emerald, 16}, {water, 1}};
+  check(compareCarried(then, then, false) == Carried::Same && compareCarried({}, {}, true) == Carried::Same, "carried: the same");
+  check(compareCarried(then, {{cobble, 39}, {emerald, 16}, {water, 1}}, true) == Carried::UnderWay, "carried: the block it had just set down was taken");
+  check(compareCarried(then, {{cobble, 40}, {emerald, 16}, {bucket, 1}}, true) == Carried::UnderWay, "carried: the bucket it had just poured is an empty one");
+  check(compareCarried(then, {{cobble, 39}, {emerald, 16}, {water, 1}}, false) == Carried::Differs, "carried: one less with nothing under way differs");
+  check(compareCarried(then, {{cobble, 38}, {emerald, 16}, {water, 1}}, true) == Carried::Differs, "carried: two less differs, under way or not");
+  check(compareCarried(then, {{cobble, 39}, {emerald, 15}, {bucket, 1}}, true) == Carried::Differs, "carried: three items differing differs");
+  check(compareCarried(then, {{cobble, 40}, {emerald, 17}, {water, 1}}, false) == Carried::Differs && compareCarried(then, {{cobble, 40}, {water, 1}}, false) == Carried::Differs,
+        "carried: a thing gained and a thing gone differ");
+  std::string said = carriedDifference(then, {{cobble, 64}, {emerald, 15}, {water, 1}});
+  check(said.find("cobblestone 40 to 64") != std::string::npos && said.find("emerald 16 to 15") != std::string::npos && said.find("water_bucket") == std::string::npos,
+        "carried: the difference in words: " + said);
+  check(carriedDifference(then, {{cobble, 40}, {emerald, 16}}) == "water_bucket 1 to 0", "carried: a thing that is gone: " + carriedDifference(then, {{cobble, 40}, {emerald, 16}}));
   check(readToldAway("multiplayer.disconnect.duplicate_login").what == Told::OtherLogin &&
             readToldAway("You logged in from another location").what == Told::OtherLogin,
         "told: logged in from another location");
@@ -55,7 +73,8 @@ static void testLeaveLogic() {
   std::string buf = "rejoin-rate 0.2\nrejoin-rate off\nrejoin-rate 0\nrejoin-rate 61\nrejoin-rate\n"
                     "second-rate 0.02\nsecond-rate off\nsecond-rate fast\n"
                     "rejoin-at 127.0.0.1 25565\nrejoin-at off\nrejoin-at 127.0.0.1\nrejoin-at 127.0.0.1 0\nrejoin-at 127.0.0.1 70000\n"
-                    "handoff-margin 8\nhandoff-margin 0\nhandoff-margin 65\n";
+                    "handoff-margin 8\nhandoff-margin 0\nhandoff-margin 65\n"
+                    "giveup-share 0.25\ngiveup-share 0\ngiveup-share 1.5\ngiveup-share\n";
   std::string out;
   handler.feed(buf, out);
   std::vector<std::string> replies = takeLines(out);
@@ -63,7 +82,8 @@ static void testLeaveLogic() {
                                    "err rejoin-rate needs times a bot a minute, 0.01 to 60, or off",
                                    "ok", "ok", "err bad number fast",
                                    "ok", "ok", "err rejoin-at needs host port, or off", "err rejoin-at port is 1 to 65535", "err rejoin-at port is 1 to 65535",
-                                   "ok", "ok", "err handoff-margin is 0 to 64 blocks"};
+                                   "ok", "ok", "err handoff-margin is 0 to 64 blocks",
+                                   "ok", "ok", "err giveup-share is 0 to 1", "err giveup-share needs a share, 0 to 1"};
   check(replies.size() == want.size(), "leave: control replies, got " + std::to_string(replies.size()));
   for (size_t i = 0; i < want.size() && i < replies.size(); i++) {
     check(replies[i] == want[i], "leave: control reply " + std::to_string(i) + " is '" + replies[i] + "', want '" + want[i] + "'");
@@ -338,6 +358,90 @@ static void testSecondWindow() {
 
   fleet.stop();
   ::close(backAgain.fd);
+  ::close(lstA);
+  ::close(lstB);
+}
+
+// A bot that leaves gives its first join up before it is in the world and joins again; what it carried when it
+// left is compared with the first inventory the server sends it when it is back: the same, and then not the same.
+static void testGiveUpAndCarried() {
+  int portA = 0;
+  int portB = 0;
+  int lstA = listenEphemeral(portA);
+  int lstB = listenEphemeral(portB);
+  Fleet fleet(1);
+  fleet.start();
+  fleet.setRejoinAt("127.0.0.1", portB);
+  FleetStats before = fleet.stats();
+  BotSpec spec;
+  spec.name = "Gu1";
+  spec.host = "127.0.0.1";
+  spec.port = portA;
+  spec.path = "wander";
+  spec.bps = 2;
+  spec.clearance = 8;
+  spec.maxSeconds = 300;
+  spec.logPath = "/dev/null";
+  fleet.add(spec);
+  const int cobble = itemByName("cobblestone");
+  const int emerald = itemByName("emerald");
+  Peer a;
+  a.fd = acceptWithin(lstA, kPatienceMs);
+  if (a.fd < 0) fail("giveup: no first connection");
+  JoinOptions first;
+  joinWorld(a, first);
+  sendInventory(a, {{cobble, 40}, {emerald, 16}});
+  check(flown(a, 3) >= 3, "giveup: the bot did not play on A");
+
+  // It leaves, and gives the join up: the server it joins at hears a hello and then nothing.
+  fleet.setGiveUpShare(1);
+  fleet.setRejoinRate(60);
+  check(closedByBot(a.fd, kPatienceMs), "giveup: the bot did not leave");
+  ::close(a.fd);
+  Peer given;
+  given.fd = acceptWithin(lstB, kPatienceMs);
+  if (given.fd < 0) fail("giveup: the bot did not begin to join again");
+  fleet.setRejoinRate(0);
+  fleet.setGiveUpShare(0);
+  auto began = now();
+  check(closedByBot(given.fd, kPatienceMs), "giveup: the join was not given up");
+  check(secondsSince(began) < 5.0, "giveup: given up only after " + std::to_string(secondsSince(began)) + " s");
+  ::close(given.fd);
+  waitFor([&] { return journalHasPrefix("Gu1 gives up its join "); }, kPatienceMs, "giveup: said in the journal");
+  // Half a second to two seconds later it joins again, and carries what it carried.
+  Peer back;
+  back.fd = acceptWithin(lstB, kPatienceMs);
+  if (back.fd < 0) fail("giveup: the bot did not join again after it gave up");
+  JoinOptions second;
+  joinWorld(back, second);
+  sendInventory(back, {{cobble, 40}, {emerald, 16}});
+  waitFor([&] { return fleet.stats().carriedSame - before.carriedSame == 1; }, kPatienceMs, "giveup: carried the same");
+  waitFor([&] { return fleet.stats().rejoinIn - before.rejoinIn == 1; }, kPatienceMs, "giveup: back in play");
+  FleetStats s = fleet.stats();
+  check(s.rejoinGivenUp - before.rejoinGivenUp == 1 && s.rejoinAsked - before.rejoinAsked == 1 && s.rejoinFailed == before.rejoinFailed && s.rejoinAway == 0 &&
+            s.carriedDiffers == before.carriedDiffers && s.carriedUnderWay == before.carriedUnderWay && s.carriedUnread == before.carriedUnread,
+        "giveup: one join given up, one rejoin, the same things: " + formatStats(s));
+  check(flown(back, 3) >= 3, "giveup: the bot did not play after it was back");
+
+  // It leaves again and comes back with one emerald less and more cobblestone: said, with the numbers.
+  fleet.setRejoinRate(60);
+  check(closedByBot(back.fd, kPatienceMs), "giveup: the bot did not leave a second time");
+  ::close(back.fd);
+  Peer last;
+  last.fd = acceptWithin(lstB, kPatienceMs);
+  if (last.fd < 0) fail("giveup: the bot did not join again a second time");
+  fleet.setRejoinRate(0);
+  JoinOptions third;
+  joinWorld(last, third);
+  sendInventory(last, {{cobble, 64}, {emerald, 15}});
+  waitFor([&] { return fleet.stats().carriedDiffers - before.carriedDiffers == 1; }, kPatienceMs, "giveup: carried otherwise");
+  std::string line = "Gu1 carries otherwise than when it left (standing): " + carriedDifference({{cobble, 40}, {emerald, 16}}, {{cobble, 64}, {emerald, 15}});
+  check(journalCount(line) == 1, "giveup: the line: " + line);
+  s = fleet.stats();
+  check(s.carriedSame - before.carriedSame == 1 && s.rejoinGivenUp - before.rejoinGivenUp == 1 && s.rejoinIn - before.rejoinIn == 2, "giveup: the counts at the end: " + formatStats(s));
+
+  fleet.stop();
+  ::close(last.fd);
   ::close(lstA);
   ::close(lstB);
 }

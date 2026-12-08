@@ -1552,6 +1552,11 @@ def test_look():
     check(said.endswith("disconnected with words the load client does not know 0") and "never got back 0" in mesh.rejoin_line(dict(left, rejoin_failed=0)),
           "the rejoins: no second window, no words about one")
     check("DISCONNECTED WITH WORDS THE LOAD CLIENT DOES NOT KNOW 2 time(s)" in mesh.rejoin_line(dict(left, told_away_other=2)), "a disconnect in unknown words is said loudly")
+    carried = mesh.rejoin_line(dict(left, rejoin_given_up=31, carried_same=250, carried_under_way=40, carried_differs=0, carried_unread=8))
+    check("; joins given up before the world 31; carried across a leave: the same 250, differing only by what was under way 40, differing otherwise 0, not compared 8; "
+          "a game told" in carried, "the rejoins: joins given up, and what was carried across a leave")
+    check("DIFFERING OTHERWISE 2 (each one's items and counts are in the load client's journal" in mesh.rejoin_line(dict(left, carried_same=1, carried_differs=2)),
+          "a bot that carries otherwise after a leave is said loudly")
     two = mesh.rejoin_line(dict(left, second_asked=30, second_played=28, second_told_earlier_saving=1, second_told_still_joining=1, second_first_ended=28,
                                 second_first_played_on=2, second_first_back=28, told_other_login=28))
     check("Second windows of an account whose game plays 30: in the world 28; turned away because a game from before was still being saved 1, because another was still joining 1, "
