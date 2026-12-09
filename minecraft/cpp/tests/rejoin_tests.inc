@@ -70,6 +70,45 @@ static void testLeaveLogic() {
   check(said.find("cobblestone 40 to 64") != std::string::npos && said.find("emerald 16 to 15") != std::string::npos && said.find("water_bucket") == std::string::npos,
         "carried: the difference in words: " + said);
   check(carriedDifference(then, {{cobble, 40}, {emerald, 16}}) == "water_bucket 1 to 0", "carried: a thing that is gone: " + carriedDifference(then, {{cobble, 40}, {emerald, 16}}));
+  // A bucket is one thing, full or empty.
+  const int lava = itemByName("lava_bucket");
+  std::map<int32_t, int64_t> full = then;
+  std::map<int32_t, int64_t> poured = {{cobble, 40}, {emerald, 16}, {bucket, 1}};
+  bucketsAsOne(full, bucket, water, lava);
+  bucketsAsOne(poured, bucket, water, lava);
+  check(full == poured && full.count(water) == 0 && full[bucket] == 1 && compareCarried(full, poured, false) == Carried::Same,
+        "carried: a bucket poured is the same bucket, with nothing under way too");
+  std::map<int32_t, int64_t> three = {{water, 1}, {lava, 1}, {bucket, 1}};
+  bucketsAsOne(three, bucket, water, lava);
+  check(three.size() == 1 && three[bucket] == 3, "carried: three buckets, two of them full, are three buckets");
+  std::map<int32_t, int64_t> none = {{cobble, 40}, {emerald, 16}};
+  check(compareCarried(full, none, false) == Carried::Differs && carriedDifference(full, none, bucket) == "bucket (full or empty) 1 to 0",
+        "carried: a bucket that is gone differs, and is named as either: " + carriedDifference(full, none, bucket));
+  std::map<int32_t, int64_t> unknown = then;
+  bucketsAsOne(unknown, -1, water, lava);
+  check(unknown == then, "carried: with the bucket's item not known nothing is folded");
+  // The fifth soak's one line that differed (2026-12-08, "bucket 1 to 0"): the kit's water and lava buckets are left
+  // out; the bot left holding the bucket it had emptied, and the server's kit made that slot a water bucket again
+  // as it joined. Left out the old way (the two full ones alone) it differs; now it is the same.
+  const std::vector<int32_t> kit = {cobble, water, lava};
+  std::map<int32_t, int64_t> left = {{cobble, 51}, {emerald, 16}, {lava, 1}, {bucket, 1}};
+  std::map<int32_t, int64_t> back = {{cobble, 64}, {emerald, 16}, {lava, 1}, {water, 1}};
+  std::map<int32_t, int64_t> oldLeft = left, oldBack = back;
+  for (int32_t item : kit) {
+    oldLeft.erase(item);
+    oldBack.erase(item);
+  }
+  check(compareCarried(oldLeft, oldBack, false) == Carried::Differs && carriedDifference(oldLeft, oldBack) == "bucket 1 to 0",
+        "carried: the fifth soak's line, as it was read: " + carriedDifference(oldLeft, oldBack));
+  for (std::map<int32_t, int64_t>* carried : {&left, &back}) {
+    bucketsAsOne(*carried, bucket, water, lava);
+    leaveOutOfCarried(*carried, kit, bucket, water, lava);
+  }
+  check(left == back && left.size() == 1 && left[emerald] == 16 && compareCarried(left, back, false) == Carried::Same,
+        "carried: with a kit's buckets left out, every bucket is, and that leave is the same");
+  std::map<int32_t, int64_t> noKit = {{cobble, 40}, {emerald, 16}, {bucket, 1}};
+  leaveOutOfCarried(noKit, {cobble}, bucket, water, lava);
+  check(noKit.size() == 2 && noKit[bucket] == 1, "carried: where no bucket is left out, buckets are compared");
   check(readToldAway("multiplayer.disconnect.duplicate_login").what == Told::OtherLogin &&
             readToldAway("You logged in from another location").what == Told::OtherLogin,
         "told: logged in from another location");

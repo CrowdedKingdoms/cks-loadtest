@@ -5,6 +5,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // The parts of a bot that need no socket: wander headings, the altitude ramp, the rejoin
 // schedule, grid cells, and the `stats` reply. protocol_test steps these directly.
@@ -278,12 +279,23 @@ inline constexpr int kGiveUpAgainSpreadTicks = 30;
 // Same: nothing differs. Under way: the bot left with something under way (it had set a block or a fluid down or
 // thrown something in the tick before, or an action of its was not yet answered), no item differs by more than
 // one and no more than two items differ: the server did or did not take that action, and either is right (a
-// bucket poured is one water bucket less and one bucket more). Differs: anything else. A player's things must
+// block set down is one block less; a bucket poured is the same bucket, see bucketsAsOne). Differs: anything else. A player's things must
 // not change while they are away, so Differs is what a run looks for.
 enum class Carried : uint8_t { Same = 0, UnderWay = 1, Differs = 2 };
 Carried compareCarried(const std::map<int32_t, int64_t>& before, const std::map<int32_t, int64_t>& after, bool underWay);
 // The items that differ, in words: "emerald 16 to 15, cobblestone 40 to 64" (six at the most, then "and N more").
-std::string carriedDifference(const std::map<int32_t, int64_t>& before, const std::map<int32_t, int64_t>& after);
+// `anyBucket`: the item buckets are counted under (bucketsAsOne), named "bucket (full or empty)".
+std::string carriedDifference(const std::map<int32_t, int64_t>& before, const std::map<int32_t, int64_t>& after, int32_t anyBucket = -1);
+// A bucket is one thing, full or empty: the water and lava buckets are counted under the empty bucket's item, so
+// that a bucket poured or filled is no difference by itself (it was two items differing, each by one, and a
+// difference "otherwise" for a bot that left more than a tick after its pour). Items that are -1 are not known
+// and are left as they are.
+void bucketsAsOne(std::map<int32_t, int64_t>& carried, int32_t bucket, int32_t water, int32_t lava);
+// `carried-ignore`: those items are taken out. Where a full bucket is among them (a kit's), every bucket is: the
+// kit's bucket, poured, is an empty one, and the server that tops the kit up makes that slot a full one again at
+// the join, so an empty bucket there is the kit's own and differs as honestly as the full one does (the fifth
+// soak's one line that differed: "bucket 1 to 0"). Call it after bucketsAsOne.
+void leaveOutOfCarried(std::map<int32_t, int64_t>& carried, const std::vector<int32_t>& ignore, int32_t bucket, int32_t water, int32_t lava);
 
 // The mesh as a grid of square cells, one per server. Cell (0, 0) starts at the origin.
 struct Grid {
