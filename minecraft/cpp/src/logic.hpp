@@ -5,6 +5,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // The parts of a bot that need no socket: wander headings, the altitude ramp, the rejoin
 // schedule, grid cells, and the `stats` reply. protocol_test steps these directly.
