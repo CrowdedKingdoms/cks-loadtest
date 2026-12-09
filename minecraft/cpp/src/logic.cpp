@@ -297,7 +297,31 @@ Carried compareCarried(const std::map<int32_t, int64_t>& before, const std::map<
   return underWay && most <= 1 && differing <= 2 ? Carried::UnderWay : Carried::Differs;
 }
 
-std::string carriedDifference(const std::map<int32_t, int64_t>& before, const std::map<int32_t, int64_t>& after) {
+void bucketsAsOne(std::map<int32_t, int64_t>& carried, int32_t bucket, int32_t water, int32_t lava) {
+  if (bucket < 0) return;
+  for (int32_t full : {water, lava}) {
+    if (full < 0 || full == bucket) continue;
+    auto it = carried.find(full);
+    if (it == carried.end()) continue;
+    carried[bucket] += it->second;
+    carried.erase(full);
+  }
+}
+
+void leaveOutOfCarried(std::map<int32_t, int64_t>& carried, const std::vector<int32_t>& ignore, int32_t bucket, int32_t water, int32_t lava) {
+  bool buckets = false;
+  for (int32_t item : ignore) {
+    carried.erase(item);
+    if (item >= 0 && (item == water || item == lava || item == bucket)) buckets = true;
+  }
+  if (buckets) {
+    for (int32_t item : {bucket, water, lava}) {
+      if (item >= 0) carried.erase(item);
+    }
+  }
+}
+
+std::string carriedDifference(const std::map<int32_t, int64_t>& before, const std::map<int32_t, int64_t>& after, int32_t anyBucket) {
   std::map<int32_t, std::pair<int64_t, int64_t>> all;
   for (const auto& kv : before) all[kv.first].first = kv.second;
   for (const auto& kv : after) all[kv.first].second = kv.second;
@@ -311,7 +335,8 @@ std::string carriedDifference(const std::map<int32_t, int64_t>& before, const st
       continue;
     }
     if (!out.empty()) out += ", ";
-    out += (kv.first >= 0 && kv.first < kItemCount ? std::string(gen::kItems[kv.first].name) : "item " + std::to_string(kv.first)) + " " +
+    out += (kv.first >= 0 && kv.first == anyBucket ? std::string("bucket (full or empty)")
+            : kv.first >= 0 && kv.first < kItemCount ? std::string(gen::kItems[kv.first].name) : "item " + std::to_string(kv.first)) + " " +
            std::to_string(kv.second.first) + " to " + std::to_string(kv.second.second);
     shown++;
   }

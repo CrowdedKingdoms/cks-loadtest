@@ -2145,9 +2145,11 @@ void Bot::checkCarried() {
     return;
   }
   std::map<int32_t, int64_t> now = carriedNow();
-  for (int32_t item : shared_->carriedIgnore) {
-    carriedThen_.erase(item);
-    now.erase(item);
+  // A bucket is one thing, full or empty; and where the kit's buckets are left out, every bucket is.
+  const int32_t bucket = ids().itemBucket, water = ids().itemWaterBucket, lava = ids().itemLavaBucket;
+  for (std::map<int32_t, int64_t>* carried : {&carriedThen_, &now}) {
+    bucketsAsOne(*carried, bucket, water, lava);
+    leaveOutOfCarried(*carried, shared_->carriedIgnore, bucket, water, lava);
   }
   switch (compareCarried(carriedThen_, now, carriedUnderWay_)) {
     case Carried::Same:
@@ -2155,11 +2157,11 @@ void Bot::checkCarried() {
       break;
     case Carried::UnderWay:
       c.carriedUnderWay.fetch_add(1, std::memory_order_relaxed);
-      say(spec_.name + " carries what it carried when it left (" + carriedWhen_ + ") but for what it had under way: " + carriedDifference(carriedThen_, now));
+      say(spec_.name + " carries what it carried when it left (" + carriedWhen_ + ") but for what it had under way: " + carriedDifference(carriedThen_, now, bucket));
       break;
     case Carried::Differs:
       c.carriedDiffers.fetch_add(1, std::memory_order_relaxed);
-      say(spec_.name + " carries otherwise than when it left (" + carriedWhen_ + "): " + carriedDifference(carriedThen_, now));
+      say(spec_.name + " carries otherwise than when it left (" + carriedWhen_ + "): " + carriedDifference(carriedThen_, now, bucket));
       break;
   }
 }
