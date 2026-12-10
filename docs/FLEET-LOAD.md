@@ -77,7 +77,9 @@ bytes each session sent and received in each minute, for comparison with the bil
 5. **Walking.** A carried player sends an actor update `--update-hz` times a second and
    walks in a straight line that turns every 4 to 12 seconds. The walking speed is set
    so that the whole population crosses `--cross-rate` times a second, and a controller
-   corrects the speed from the crossings it counts.
+   trims the speed, a quarter either way at most, from the crossings the walk starts.
+   The players never walk faster because carries are slow, and no second starts more
+   new crossings than `--cross-rate`: see "The crossing bound" below.
 6. **Crossing.** When a player steps over a border, the old server stops sending for
    the player at once. The new server sends `FLEET_CARRY` and takes over the player's
    updates when the result says carried. The old server expects `FLEET_RELEASED` with
@@ -178,7 +180,7 @@ The progress line goes to stderr every 5 seconds, and the summary goes to stdout
 line is from a dry run:
 
 ```
-[fleet] t=45s sessions=100 players=3000/3000 | upd=14998/s notif=35016/s | cross=76.2/s (target 75.0) speed=0.353 | carry p50=0.1ms p99=0.3ms | released ok=3454 missing=0 r2=0 r5=0 | refused=0 own_state=0 | api busy=0 limited=0 crossing=0 | lag p99=1.12ms
+[fleet] t=45s sessions=100 players=3000/3000 | upd=14998/s notif=35016/s | cross=76.2/s (target 75.0) speed=0.353 | carry p50=0.1ms p99=0.3ms | released ok=3454 missing=0 r2=0 r5=0 | refused=0 own_state=0 | api busy=0 limited=0 crossing=0 | lag p99=1.12ms | carries att=76/s sent=76/s | crossings started=76.0/s
 ```
 
 ### What a run leaves on the tier, and how to remove it
@@ -306,6 +308,7 @@ The rule check leaves its six players and the block between `a` and `b` on the t
 | `--duration-s` | 1800 | Measured seconds, counted from when every player has joined. 0 runs until Ctrl-C |
 | `--update-hz` | 5 | Actor updates a second for each carried player |
 | `--cross-rate` | 75 | Target crossings a second over all players. 0 keeps each player inside their region |
+| `--cross-rate-bound` | true | Start at most `--cross-rate` new crossings in any second, skip and count what a second did not start, and never walk faster because carries are slow. `--cross-rate-bound=false` is the behaviour before 2026-12-10, kept for comparison: the walking speed rises, up to eight times, until completed crossings reach the target |
 | `--signin-rate` | 20 | `mintManagedPlayerToken` (or `deleteManagedPlayer`) calls a second |
 | `--region-chunks` | 16 | Side of a region in chunks |
 | `--seed` | 1 | Seed for where players start and how they walk |
@@ -339,6 +342,40 @@ With the default replication distance of 8 chunks, a 16-chunk region puts every 
 within 8 chunks of a border. A player that close to a border is in range of players
 standing just across it, so each server keeps receiving updates from its neighbours'
 players. A larger region lowers that traffic, and a smaller one raises it.
+
+## The crossing bound
+
+A fleet of real game servers starts a crossing when a player walks over a border, at
+the pace its players walk, and sends an unanswered `FLEET_CARRY` again on its schedule.
+It does not walk its players faster because the platform is slow. Since 2026-12-10 the
+client does the same by default (`--cross-rate-bound`, on):
+
+- **No second starts more new crossings than `--cross-rate`.** A player who reaches a
+  border after the second's plan is used turns back and walks on inside the region.
+  Nothing is sent for that player, and nothing waits to cross later
+  (`turned_back_at_the_rate`).
+- **A second that starts fewer is not made up.** What it did not start is counted
+  (`crossings_skipped_client_behind`) and never passed to a later second.
+- **The walking speed follows the crossings started, not the crossings completed,** and
+  moves at most a quarter from the formula's speed. How fast the platform answers no
+  longer changes how fast the players walk.
+- **A carry that is not answered is sent again exactly as before:** after 250 ms, then
+  after twice as long each time up to 2 seconds, given up after 5 seconds and started
+  again a second later. The bound changes nothing a realtime server sees of one carry.
+
+On 2026-12-10 a run of 10,000 players met realtime servers that had slowed. The
+controller then counted completed crossings, saw too few, and raised the walking speed
+by a quarter every 5 seconds to eight times the plan's: 172,926 crossings started
+where the plan was about 250 a second, and 282,228 carry attempts in 234 seconds.
+`--cross-rate-bound=false` runs that behaviour, for comparison only.
+
+Players reach borders at random, so a second's count varies by about its square root
+and a healthy run skips a small share by chance: about 0.4 divided by the square root
+of the rate (2.5% at 250 a second, 3.3% at 150, 6.3% at 40). The summary's
+`crossing_bound.ran_the_plan` is false when more than a tenth of the planned crossings
+were skipped (or twice the chance share, where that is more). **It is not a pass
+condition.** A run that passes its seven conditions with `ran_the_plan` false passed a
+smaller plan than the one asked for, and should be reported so.
 
 ## A load run passes on seven conditions
 
@@ -529,8 +566,28 @@ player sends a new `FLEET_CARRY` with it at once.
 | `unaccounted` | `attempted` minus the three above. Must be 0 |
 | `latency` | From the step over the border to the new server's result |
 | `target_per_s`, `achieved_per_s` | The crossing rate asked for, and the rate measured over the measured phase |
-| `start_speed_chunks_per_s`, `speed_chunks_per_s` | The walking speed the run started with, and the speed the controller ended on |
+| `start_speed_chunks_per_s`, `speed_chunks_per_s`, `max_speed_chunks_per_s` | The walking speed the run started with, the speed the controller ended on, and the fastest it set |
 | `api_calls` | API calls made because of a crossing. Must be 0 |
+
+### `crossing_bound`
+
+The plan for new crossings against what the client asked of the realtime servers.
+
+| Field | Meaning |
+|---|---|
+| `in_force`, `option` | Whether the bound was in force, and the option that says so |
+| `walking_speed_follows` | `crossings started` with the bound, `crossings completed` without |
+| `walking_speed_may_reach_times_the_plans`, `walking_speed_reached_times_the_plans` | How far the controller may raise the speed (1.25 with the bound, 8 without), and how far it did |
+| `measured_phase.crossings_planned` | `--cross-rate` times the measured phase, in whole crossings a second |
+| `measured_phase.crossings_started` | Crossings started in the measured phase |
+| `measured_phase.crossings_skipped_client_behind` | Planned in a second and not started in it. Not made up later, and not a lost crossing |
+| `measured_phase.skipped_share_of_planned`, `skipped_share_expected_from_chance` | The share skipped, and the share chance alone gives at this rate |
+| `measured_phase.turned_back_at_the_rate` | Players who reached a border after the second's plan was used, and turned back |
+| `measured_phase.peak_crossings_started_per_s`, `peak_carry_attempts_per_s`, `peak_carry_frames_per_s` | The busiest second of the measured phase: new crossings, carry attempts, and `FLEET_CARRY` sent with re-sends |
+| `whole_run.carry_attempts`, `carry_attempts_started_again_after_giving_up`, `carry_resends`, `carry_frames_sent` | Carry attempts in all, those that are a carry started again after its 5 seconds, `FLEET_CARRY` sent again, and `FLEET_CARRY` sent in all (attempts sent plus re-sends) |
+| `whole_run.peak_*` | The busiest second of the whole run. The join is in it, so its peak of attempts is at least the sign-in rate |
+| `ran_the_plan`, `skipped_share_limit` | False when the skipped share is over the limit: a tenth, or twice the chance share where that is more. Not a pass condition |
+| `per_second`, `per_second_columns` | One row a second in which anything happened: the plan, crossings started, players turned back, carry attempts, `FLEET_CARRY` sent, and results received. This is the record to read when carries slow down |
 
 ### `released`
 
@@ -792,9 +849,9 @@ ctest --test-dir build -R fleet --output-on-failure
 | Test | Covers |
 |---|---|
 | `fleet_wire_test` | `FLEET_CARRY`, `FLEET_RELEASE`, the keepalive, a player's heartbeat, the capabilities with and without a nonce, and a carried player's update against bytes computed outside this code; the contract's golden vectors; the proof against an HMAC built from SHA-256 by hand; 51, 52, and 53 in both forms, a wrong HMAC, and the 1,242-byte datagram; the move commands 22, 28, 44, 45, and the acknowledgement 46; the marker |
-| `fleet_world_test` | The grid, neighbours, a crossing detected exactly once, the speed formula, and the cross-rate controller |
+| `fleet_world_test` | The grid, neighbours, a crossing detected exactly once, the speed formula, the cross-rate controller, and the crossing plan (a second starts its plan and no more; what it did not start is skipped) |
 | `fleet_api_test` | Each GraphQL document and input, the retries, the counts by kind and cause, the roster file, and the org token's handling |
-| `fleet_run_test` | The whole client against the stand-in: a clean run with the stand-in's own count of what it was sent; sessions told to move; a session authorized again on the same server; an ended sign-in; an idle release; lost datagrams; token refresh; slow carry results, a late new token, and a slow refresh answer around a token refresh; state held back across a handoff; a stray copy with no HMAC; both frame forms and a frame whose HMAC fails; the carry rate; the release-first plan; a `FLEET_DELIVERY` and a communication outside one; own state; statuses 2, 3, and 4; an interrupt; roster reuse; the org token that owns a session; `--delete-players`; `--rules-check` |
+| `fleet_run_test` | The whole client against the stand-in: a clean run with the stand-in's own count of what it was sent; sessions told to move; a session authorized again on the same server; an ended sign-in; an idle release; lost datagrams; token refresh; slow carry results, a late new token, and a slow refresh answer around a token refresh; state held back across a handoff; a stray copy with no HMAC; both frame forms and a frame whose HMAC fails; the carry rate; the crossing bound against a stand-in that stops answering, with the bound and without; the release-first plan; a `FLEET_DELIVERY` and a communication outside one; own state; statuses 2, 3, and 4; an interrupt; roster reuse; the org token that owns a session; `--delete-players`; `--rules-check` |
 | `fleet_self_test`, `fleet_dry_run`, `fleet_rules_dry_run`, `fleet_needs_org_token` | The binary itself |
 
 The stand-in (`src/fleet/FakeRealtime.*`) is written from the public wire formats

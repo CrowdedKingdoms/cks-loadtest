@@ -933,6 +933,113 @@ void testCarryRate() {
     }
 }
 
+void testCrossRateBound() {
+    // The realtime side stops answering one second into the measured phase, as on
+    // the night of 2026-12-10 when carries went unanswered. A fleet of real game
+    // servers goes on starting crossings at the pace its players walk and sends
+    // each unanswered carry again on its schedule; it does not walk its players
+    // faster. With the bound (the default) this client does the same. Without it
+    // the controller, which counts COMPLETED crossings, walks them up to eight
+    // times as fast.
+    std::atomic<bool> stop{false};
+    FleetConfig cfg = base();
+    cfg.servers = 9;
+    cfg.players = 180;
+    cfg.crossRate = 30;
+    cfg.dryRunS = 8.0;
+    cfg.drainS = 1;
+    FakeRealtime::Options opt;
+    auto silentAfterOneSecond = [&cfg](bool& done) {
+        return [&cfg, &done](double t, FakeRealtime& fake) {
+            if (done || t < 1.0) return;
+            done = true;
+            for (int i = 0; i < cfg.servers; ++i) fake.goSilent(i);
+        };
+    };
+    const double rate = cfg.crossRate;
+    uint64_t boundAttempts = 0, boundStarted = 0;
+    {
+        const int before = g_failures;
+        bool done = false;
+        const FakeRunResult r = runAgainstFake(cfg, opt, stop, nullptr, silentAfterOneSecond(done));
+        const json& s = r.summary;
+        const json& b = s["crossing_bound"];
+        const json& m = b["measured_phase"];
+        const json& w = b["whole_run"];
+        check(done && r.exitCode == 1 && u(s["carries"]["gave_up_after_5s"]) > 0,
+              "bound: the stand-in stopped answering, carries were given up, and the run does not pass");
+        check(b["in_force"] == true && s["config"]["cross_rate_bound"] == true,
+              "bound: in force by default, and the summary says so");
+        check(u(m["peak_crossings_started_per_s"]) <= static_cast<uint64_t>(rate),
+              "bound: no second of the measured phase started more new crossings than --cross-rate");
+        check(b["walking_speed_reached_times_the_plans"].get<double>() <= 1.25 + 1e-9,
+              "bound: the players never walked more than a quarter faster than the plan");
+        check(u(m["crossings_started"]) <= u(m["crossings_planned"]) &&
+                  u(m["crossings_planned"]) >= static_cast<uint64_t>(rate * 7.5) &&
+                  u(m["crossings_planned"]) <= static_cast<uint64_t>(rate * 8.5),
+              "bound: started is at most planned, and planned is the rate times the measured phase");
+        check(u(m["crossings_started"]) + u(m["crossings_skipped_client_behind"]) >= u(m["crossings_planned"]),
+              "bound: what was planned and not started is counted as skipped");
+        // Attempts are the plan plus what a real server sends again: every attempt
+        // is a join, a new crossing, or a carry started again after its give-up.
+        const uint64_t attempts = u(w["carry_attempts"]);
+        const uint64_t again = u(w["carry_attempts_started_again_after_giving_up"]);
+        const uint64_t recarry = u(s["carries"]["attempts_by_cause"]["recarry"]);
+        check(attempts <= static_cast<uint64_t>(cfg.players) + u(w["crossings_started"]) + again + recarry,
+              "bound: carry attempts are the joins, the crossings started and the carries started again, no more");
+        check(u(m["peak_carry_attempts_per_s"]) < static_cast<uint64_t>(4 * rate),
+              "bound: carry attempts a second stayed under four times the plan while nothing answered");
+        check(u(w["carry_resends"]) > 0 && u(w["carry_frames_sent"]) == attempts + u(w["carry_resends"]),
+              "bound: an unanswered carry is still sent again on its schedule (frames are attempts plus re-sends)");
+        check(b["per_second"].size() >= 8 && b["per_second_columns"].size() == b["per_second"][0].size(),
+              "bound: the summary carries attempts, frames and results second by second");
+        boundAttempts = attempts;
+        boundStarted = u(m["crossings_started"]);
+        dumpOnFailure(r, before);
+    }
+    {
+        // The same stand-in with the bound off: the behaviour before 2026-12-10.
+        const int before = g_failures;
+        FleetConfig old = cfg;
+        old.crossRateBound = false;
+        bool done = false;
+        const FakeRunResult r = runAgainstFake(old, opt, stop, nullptr, silentAfterOneSecond(done));
+        const json& s = r.summary;
+        const json& b = s["crossing_bound"];
+        const json& m = b["measured_phase"];
+        check(b["in_force"] == false && s["config"]["cross_rate_bound"] == false,
+              "bound off: the summary says the bound was not in force");
+        check(b["walking_speed_reached_times_the_plans"].get<double>() > 2.5,
+              "bound off: with nothing answered the controller walked the players more than 2.5 times as fast");
+        check(u(m["peak_crossings_started_per_s"]) > static_cast<uint64_t>(2 * rate) &&
+                  u(m["crossings_started"]) > 2 * boundStarted,
+              "bound off: new crossings started at more than twice the asked rate");
+        check(u(b["whole_run"]["carry_attempts"]) > boundAttempts + boundStarted,
+              "bound off: the same silence drew far more carry attempts than with the bound");
+        dumpOnFailure(r, before);
+    }
+    {
+        // A healthy run with the bound: it runs its plan.
+        const int before = g_failures;
+        FleetConfig healthy = cfg;
+        healthy.dryRunS = 6.0;
+        const FakeRunResult r = runAgainstFake(healthy, opt, stop, nullptr);
+        const json& b = r.summary["crossing_bound"];
+        const json& m = b["measured_phase"];
+        check(r.exitCode == 0 && b["ran_the_plan"] == true,
+              "bound: a healthy run passes and ran its plan");
+        check(u(m["peak_crossings_started_per_s"]) <= static_cast<uint64_t>(rate) &&
+                  u(m["crossings_started"]) >= static_cast<uint64_t>(0.8 * rate * 6.0),
+              "bound: a healthy run starts at least four fifths of its plan and never more than the rate a second");
+        std::printf("   healthy: planned %llu started %llu skipped %llu turned back %llu\n",
+                    static_cast<unsigned long long>(u(m["crossings_planned"])),
+                    static_cast<unsigned long long>(u(m["crossings_started"])),
+                    static_cast<unsigned long long>(u(m["crossings_skipped_client_behind"])),
+                    static_cast<unsigned long long>(u(m["turned_back_at_the_rate"])));
+        dumpOnFailure(r, before);
+    }
+}
+
 void testReleaseFirstPlan() {
     const int before = g_failures;
     std::atomic<bool> stop{false};
@@ -1400,6 +1507,7 @@ int main() {
     testOwnState();
     testFrameForms();
     testCarryRate();
+    testCrossRateBound();
     testReleaseFirstPlan();
     testComingBack();
     testDeliveriesAndPlainCommunications();

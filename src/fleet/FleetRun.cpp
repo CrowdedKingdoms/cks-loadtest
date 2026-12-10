@@ -291,6 +291,7 @@ void FleetRun::onApiRequest(const ApiRequest& r) {
 
 void FleetRun::housekeeping() {
     const int64_t now = nowNs();
+    if (world_) world_->plan.tick(now); // a second with no crossing is still a second of the plan
     if (now - lastHousekeepingNs_ < SEC) return;
     lastHousekeepingNs_ = now;
     const int64_t nowMs = epochMs();
@@ -369,6 +370,17 @@ void FleetRun::progress(double windowS) {
     lastCrossings_ = crossings;
     lastUpdates_ = updates;
     lastNotifications_ = notifications;
+    // What the client asked of the realtime servers in this interval: carry
+    // attempts, FLEET_CARRY sent (re-sends included) and new crossings started.
+    const uint64_t att = sum(stats_.carryAttempts);
+    const uint64_t sent = get(stats_.carryDatagrams);
+    const uint64_t started = get(stats_.crossingsAttempted);
+    const double attPs = dt > 0 ? static_cast<double>(att - lastAttempts_) / dt : 0.0;
+    const double sentPs = dt > 0 ? static_cast<double>(sent - lastCarryFrames_) / dt : 0.0;
+    const double startedPs = dt > 0 ? static_cast<double>(started - lastStarted_) / dt : 0.0;
+    lastAttempts_ = att;
+    lastCarryFrames_ = sent;
+    lastStarted_ = started;
 
     const uint64_t busy = sum(stats_.api.platformBusy);
     const uint64_t limited = sum(stats_.api.rateLimited);
@@ -385,7 +397,8 @@ void FleetRun::progress(double windowS) {
             "cross=%.1f/s (target %.1f) speed=%.3f | carry p50=%.1fms p99=%.1fms | "
             "released ok=%" PRIu64 " missing=%" PRIu64 " r2=%" PRIu64 " r5=%" PRIu64
             " | refused=%" PRIu64 " own_state=%" PRIu64
-            " | api busy=%" PRIu64 " limited=%" PRIu64 " crossing=%" PRIu64 " | lag p99=%.2fms\n",
+            " | api busy=%" PRIu64 " limited=%" PRIu64 " crossing=%" PRIu64 " | lag p99=%.2fms"
+            " | carries att=%.0f/s sent=%.0f/s | crossings started=%.1f/s\n",
             // A player in transit between two workers can be in both gauges for an instant.
             windowS, cfg_.servers, std::min(sumCarried(), cfg_.players), cfg_.players, updPs,
             notifPs, crossPs,
@@ -395,7 +408,7 @@ void FleetRun::progress(double windowS) {
             get(stats_.releasedByReason[5]), get(stats_.playerMessagesRefused),
             get(stats_.ownStateReceived), busy, limited,
             stats_.api.byCause(ApiCause::Crossing) + get(stats_.api.requestsFromCrossingPath),
-            stats_.sendLag.percentileMs(0.99));
+            stats_.sendLag.percentileMs(0.99), attPs, sentPs, startedPs);
     }
     std::fflush(log_);
 }
@@ -420,8 +433,16 @@ int FleetRun::run() {
     const double ceiling = grid.regionChunks * cfg_.updateHz * 0.5;
     startSpeed_ = std::min(wanted, ceiling);
     world_->speed.store(startSpeed_);
+    // With the bound (--cross-rate-bound, the default) the controller only trims
+    // the formula's speed, a quarter either way, and it is fed the crossings the
+    // walk STARTS, which do not depend on how fast the platform answers. Without
+    // it the controller is fed the crossings COMPLETED and may walk the players
+    // eight times as fast, which is what multiplied a slow moment on 2026-12-10.
+    const double widest = cfg_.crossRateBound ? kBoundSpeedTrim : 8.0;
     controller_ = std::make_unique<CrossRateController>(
-        cfg_.crossRate, startSpeed_, startSpeed_ / 8.0, std::min(startSpeed_ * 8.0, ceiling));
+        cfg_.crossRate, startSpeed_, startSpeed_ / widest,
+        std::min(startSpeed_ * widest, ceiling));
+    maxSpeed_ = startSpeed_;
     if (log_) {
         std::fprintf(log_,
                      "[fleet] %d servers on a %d x %d grid of %d-chunk regions, %d players, "
@@ -431,6 +452,14 @@ int FleetRun::run() {
                      wanted > ceiling ? ", capped: the target needs a faster walk than half a "
                                         "region an update"
                                       : "");
+        std::fprintf(log_, "[fleet] %s\n",
+                     cfg_.crossRateBound
+                         ? "--cross-rate-bound is in force: at most the target of new crossings "
+                           "starts in any second, a second that starts fewer is not made up, and "
+                           "the players do not walk faster when carries are slow"
+                         : "--cross-rate-bound=false: the players walk up to eight times as fast "
+                           "until COMPLETED crossings reach the target (the behaviour before "
+                           "2026-12-10; for comparison only)");
     }
 
     // The roster first: a refused roster should stop the run before anything is opened.
@@ -564,6 +593,7 @@ int FleetRun::run() {
         windowStartNs_ = nowNs();
         world_->windowStartNs.store(windowStartNs_, std::memory_order_relaxed);
         stats_.api.windowOpen.store(true);
+        world_->plan.openWindow(windowStartNs_);
         crossingsAtWindowStart_ = get(stats_.crossingsCompleted);
         updatesAtWindowStart_ = get(stats_.updatesSent);
         notificationsAtWindowStart_ = notificationsReceived(stats_);
@@ -575,7 +605,11 @@ int FleetRun::run() {
         // How often the controller looks: long enough to count a few hundred crossings.
         const double controlS = measureS > 0 ? std::clamp(measureS / 10.0, 1.0, 5.0) : 5.0;
         int64_t lastControlNs = windowStartNs_;
-        uint64_t lastControlCrossings = crossingsAtWindowStart_;
+        // What the controller counts: see where it is made.
+        auto controlCount = [this] {
+            return cfg_.crossRateBound ? world_->plan.arrivals() : get(stats_.crossingsCompleted);
+        };
+        uint64_t lastControlCrossings = controlCount();
         if (log_) {
             std::fprintf(log_, "[fleet] every player has joined (%d carried of %d): measuring%s\n",
                          sumCarried(), cfg_.players,
@@ -586,12 +620,14 @@ int FleetRun::run() {
             const double elapsed = static_cast<double>(now - windowStartNs_) * 1e-9;
             if (measureS > 0 && elapsed >= measureS) break;
             if (deps_.onTick) deps_.onTick(elapsed);
+            world_->plan.tick(now);
             housekeeping();
             peakCarried_ = std::max(peakCarried_, std::min(sumCarried(), cfg_.players));
             if (static_cast<double>(now - lastControlNs) * 1e-9 >= controlS) {
-                const uint64_t c = get(stats_.crossingsCompleted);
+                const uint64_t c = controlCount();
                 const double dt = static_cast<double>(now - lastControlNs) * 1e-9;
                 world_->speed.store(controller_->update(c - lastControlCrossings, dt));
+                maxSpeed_ = std::max(maxSpeed_, world_->speed.load());
                 lastControlNs = now;
                 lastControlCrossings = c;
             }
@@ -600,6 +636,7 @@ int FleetRun::run() {
             sleepMs(20);
         }
         windowEndNs_ = nowNs();
+        world_->plan.closeWindow(windowEndNs_);
         stats_.api.windowOpen.store(false);
         crossingsAtWindowEnd_ = get(stats_.crossingsCompleted);
         updatesAtWindowEnd_ = get(stats_.updatesSent);
@@ -856,6 +893,7 @@ void FleetRun::buildSummary(int exitCode, const std::vector<std::string>& failur
         {"duration_s", cfg_.dryRun ? cfg_.dryRunS : static_cast<double>(cfg_.durationS)},
         {"update_hz", cfg_.updateHz},
         {"cross_rate", cfg_.crossRate},
+        {"cross_rate_bound", cfg_.crossRateBound},
         {"signin_rate", cfg_.signinRate},
         {"region_chunks", grid.regionChunks},
         {"grid_cols", grid.cols},
@@ -957,8 +995,87 @@ void FleetRun::buildSummary(int exitCode, const std::vector<std::string>& failur
         {"achieved_per_s", rate(crossingsAtWindowEnd_, crossingsAtWindowStart_)},
         {"speed_chunks_per_s", world_->speed.load()},
         {"start_speed_chunks_per_s", startSpeed_},
+        {"max_speed_chunks_per_s", maxSpeed_},
         {"api_calls", st.api.byCause(ApiCause::Crossing) + get(st.api.requestsFromCrossingPath)},
     };
+
+    // The plan against what the client asked of the realtime servers
+    // (src/fleet/CrossPlan.hpp). Not a pass condition: `ran_the_plan` says
+    // whether a pass is a pass of the plan that was asked for.
+    world_->plan.tick(nowNs());
+    const CrossPlan::Totals plan = world_->plan.totals();
+    const double skippedShare =
+        plan.planned ? static_cast<double>(plan.skipped) / static_cast<double>(plan.planned) : 0.0;
+    const double shareLimit = skippedShareLimit(cfg_.crossRate);
+    const bool ranThePlan = windowStartNs_ != 0 && skippedShare <= shareLimit;
+    nlohmann::json perSecond = nlohmann::json::array();
+    for (const CrossPlan::Second& s : plan.seconds) {
+        perSecond.push_back({s.t, s.measured ? 1 : 0, s.planned, s.started, s.turnedBack,
+                             s.attempts, s.frames, s.results});
+    }
+    j["crossing_bound"] = {
+        {"in_force", plan.bound},
+        {"option", plan.bound ? "--cross-rate-bound (the default)" : "--cross-rate-bound=false"},
+        {"walking_speed_follows", plan.bound ? "crossings started" : "crossings completed"},
+        {"walking_speed_may_reach_times_the_plans", plan.bound ? kBoundSpeedTrim : 8.0},
+        {"walking_speed_reached_times_the_plans", startSpeed_ > 0 ? maxSpeed_ / startSpeed_ : 0.0},
+        {"measured_phase",
+         {
+             {"crossings_planned", plan.planned},
+             {"crossings_started", plan.started},
+             {"crossings_skipped_client_behind", plan.skipped},
+             {"skipped_share_of_planned", skippedShare},
+             {"skipped_share_expected_from_chance", skippedShareFromChance(cfg_.crossRate)},
+             {"turned_back_at_the_rate", plan.turnedBack},
+             {"peak_crossings_started_per_s", plan.peakStartedPerS},
+             {"peak_carry_attempts_per_s", plan.peakAttemptsPerS},
+             {"peak_carry_frames_per_s", plan.peakFramesPerS},
+         }},
+        {"whole_run",
+         {
+             {"crossings_started", plan.startedRun},
+             {"turned_back_at_the_rate", plan.turnedBackRun},
+             {"carry_attempts", sum(st.carryAttempts)},
+             {"carry_attempts_started_again_after_giving_up", get(st.carryRetries)},
+             {"carry_resends", get(st.carryResends)},
+             {"carry_frames_sent", get(st.carryDatagrams)},
+             {"peak_crossings_started_per_s", plan.peakStartedPerSRun},
+             {"peak_carry_attempts_per_s", plan.peakAttemptsPerSRun},
+             {"peak_carry_frames_per_s", plan.peakFramesPerSRun},
+         }},
+        {"ran_the_plan", ranThePlan},
+        {"ran_the_plan_means",
+         "crossings skipped in the measured phase are at most a tenth of those planned (or twice "
+         "what chance alone gives, where that is more)"},
+        {"skipped_share_limit", shareLimit},
+        {"per_second_columns",
+         {"t_s", "measured_phase", "crossings_planned", "crossings_started",
+          "turned_back_at_the_rate", "carry_attempts", "carry_frames_sent",
+          "carry_results_received"}},
+        {"per_second", perSecond},
+        {"per_second_not_recorded", plan.secondsNotRecorded},
+    };
+    if (log_ && windowStartNs_ != 0) {
+        std::fprintf(log_,
+                     "[fleet] crossings in the measured phase: planned %" PRIu64 ", started %" PRIu64
+                     ", skipped because the client was behind %" PRIu64 " (%.1f%%; chance alone "
+                     "gives about %.1f%%), turned back at the rate %" PRIu64
+                     " | carry attempts %" PRIu64 " (started again after giving up %" PRIu64
+                     "), re-sends %" PRIu64 ", peak %" PRIu64 " attempts and %" PRIu64
+                     " FLEET_CARRY a second | the bound was %s\n",
+                     plan.planned, plan.started, plan.skipped, 100.0 * skippedShare,
+                     100.0 * skippedShareFromChance(cfg_.crossRate), plan.turnedBack,
+                     sum(st.carryAttempts), get(st.carryRetries), get(st.carryResends),
+                     plan.peakAttemptsPerSRun, plan.peakFramesPerSRun,
+                     plan.bound ? "in force" : "OFF (--cross-rate-bound=false)");
+        if (!ranThePlan) {
+            std::fprintf(log_,
+                         "[fleet] NOTE: this run did NOT run its plan: %.1f%% of the planned "
+                         "crossings were skipped (the limit is %.0f%%). Whatever the pass "
+                         "conditions say, it is not a pass of %.1f crossings a second\n",
+                         100.0 * skippedShare, 100.0 * shareLimit, cfg_.crossRate);
+        }
+    }
 
     // FLEET_RELEASED.
     j["released"] = {

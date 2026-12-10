@@ -2,6 +2,7 @@
 // crossings, and the controller that holds the crossing rate on its target
 // (src/fleet/Grid.hpp, src/fleet/CrossRate.hpp).
 
+#include "fleet/CrossPlan.hpp"
 #include "fleet/CrossRate.hpp"
 #include "fleet/Grid.hpp"
 
@@ -320,9 +321,80 @@ void testController() {
     check(steady.update(10, 0.0) == s, "controller: an interval of no length is ignored");
 }
 
+void testCrossPlan() {
+    const int64_t S = 1000000000LL;
+    const int64_t t0 = 5 * S;
+    {
+        // With the bound: a second starts its plan and no more, and what it did
+        // not start is skipped, not passed on.
+        CrossPlan p(10.0, true);
+        p.tick(t0 - S); // the join: before the measured phase
+        p.openWindow(t0);
+        int ok = 0, refused = 0;
+        for (int i = 0; i < 12; ++i) (p.tryStart(t0 + i * 1000) ? ok : refused)++;
+        check(ok == 10 && refused == 2, "plan: a second starts 10 crossings at 10 a second, and turns back the rest");
+        ok = 0;
+        for (int i = 0; i < 3; ++i) ok += p.tryStart(t0 + S + i) ? 1 : 0;
+        check(ok == 3, "plan: a quiet second starts what comes");
+        ok = refused = 0;
+        for (int i = 0; i < 15; ++i) (p.tryStart(t0 + 2 * S + i) ? ok : refused)++;
+        check(ok == 10 && refused == 5,
+              "plan: the 7 the quiet second did not start are NOT made up in the next (no catching up)");
+        // Second 3: nothing at all. The window closes at 4 s.
+        p.closeWindow(t0 + 4 * S);
+        const CrossPlan::Totals t = p.totals();
+        check(t.planned == 40 && t.started == 23 && t.skipped == 17 && t.turnedBack == 7,
+              "plan: 40 planned, 23 started, 17 skipped (7 and a whole second of 10), 7 turned back");
+        check(t.peakStartedPerS == 10, "plan: no second started more than the rate");
+        check(p.arrivals() == 30, "plan: the walk brought 30 to a border (started and turned back)");
+    }
+    {
+        // Without it nothing is refused, and the books show the burst.
+        CrossPlan p(10.0, false);
+        p.openWindow(t0);
+        int ok = 0;
+        for (int i = 0; i < 40; ++i) ok += p.tryStart(t0 + i) ? 1 : 0;
+        p.closeWindow(t0 + S);
+        const CrossPlan::Totals t = p.totals();
+        check(ok == 40 && t.peakStartedPerS == 40 && t.turnedBack == 0 && t.skipped == 0 && !t.bound,
+              "plan: with the bound off, 40 crossings start in a second planned for 10");
+    }
+    {
+        // A rate with a fraction: whole crossings a second that sum to the rate.
+        CrossPlan p(2.5, true);
+        uint32_t sum = 0, most = 0;
+        for (int k = 0; k < 4; ++k) {
+            sum += p.planFor(k);
+            most = std::max(most, p.planFor(k));
+        }
+        check(sum == 10 && most == 3, "plan: 2.5 a second is 2 or 3 a second, 10 in four seconds");
+        check(CrossPlan(0.0, true).planFor(0) == 0, "plan: a rate of 0 plans nothing");
+    }
+    {
+        // The carry books: attempts, FLEET_CARRY sent and results, a second.
+        CrossPlan p(10.0, true);
+        p.openWindow(t0);
+        for (int i = 0; i < 7; ++i) p.noteAttempt(t0 + i);
+        for (int i = 0; i < 20; ++i) p.noteFrame(t0 + i);
+        for (int i = 0; i < 4; ++i) p.noteAttempt(t0 + S + i);
+        p.noteResult(t0 + S + 5);
+        // A part of a second is planned for that part.
+        p.closeWindow(t0 + S + S / 2);
+        const CrossPlan::Totals t = p.totals();
+        check(t.peakAttemptsPerS == 7 && t.peakFramesPerS == 20, "plan: the peak carry attempts and frames a second");
+        check(t.planned == 15 && t.skipped == 15, "plan: a window of 1.5 s plans 15, and with no crossing all are skipped");
+        check(t.seconds.size() == 2 && t.seconds[0].attempts == 7 && t.seconds[1].results == 1,
+              "plan: the per-second record has both seconds");
+    }
+    check(std::fabs(skippedShareFromChance(250.0) - 0.0253) < 0.001 &&
+              skippedShareLimit(250.0) == 0.10 && skippedShareLimit(10.0) > 0.25,
+          "plan: chance alone skips 2.5% at 250 a second; the limit is a tenth, more at a low rate");
+}
+
 } // namespace
 
 int main() {
+    testCrossPlan();
     testGridShape();
     testRegionAt();
     testNeighbours();
