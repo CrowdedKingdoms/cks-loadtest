@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Wire.hpp"
+#include "fleet/CrossPlan.hpp"
 #include "fleet/FleetApi.hpp"
 #include "fleet/FleetConfig.hpp"
 #include "fleet/FleetStats.hpp"
@@ -118,6 +119,7 @@ struct World {
     std::atomic<int64_t> windowStartNs{0};   // when the measured phase opened (0 before)
     std::atomic<double> speed{0.0};          // chunks a second
     std::atomic<bool> moving{true};          // false while the run drains
+    CrossPlan plan;                          // new crossings a second, and the carry books
     uint16_t runTag;                         // marks this run's actor updates
     int sampleStride;                        // every Nth player's updates carry a send time
 

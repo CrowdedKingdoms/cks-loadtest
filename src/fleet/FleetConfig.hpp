@@ -18,6 +18,13 @@ struct FleetConfig {
     int durationS = 1800;         // --duration-s: the measured window, after every player has joined
     double updateHz = 5.0;        // --update-hz: actor updates a second for each carried player
     double crossRate = 75.0;      // --cross-rate: target crossings a second over all players
+    // True (the default): a second starts at most --cross-rate new crossings, what
+    // it did not start is skipped and not made up, and the walking speed follows
+    // the crossings STARTED, a quarter either way at most. False: the behaviour
+    // before 2026-12-10, where the speed follows the crossings COMPLETED, up to
+    // eight times the plan's, so a platform that is slow to answer is asked for
+    // more crossings (src/fleet/CrossPlan.hpp).
+    bool crossRateBound = true;   // --cross-rate-bound
     double signinRate = 20.0;     // --signin-rate: mintManagedPlayerToken calls a second
     // Region side in chunks. A player within `distance` chunks of a border is in
     // replication range of players standing just across it. With the default

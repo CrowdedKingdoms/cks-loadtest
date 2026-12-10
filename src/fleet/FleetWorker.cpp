@@ -136,7 +136,8 @@ PlayerToken SharedCreds::snapshot() const {
 World::World(const FleetConfig& c, FleetStats& s, int workerCount)
     : cfg(c), stats(s), grid(Grid::forServers(c.servers, c.regionChunks)),
       workers(std::max(1, std::min(workerCount, c.servers))),
-      creds(static_cast<size_t>(c.players)), shared(static_cast<size_t>(c.players)) {
+      creds(static_cast<size_t>(c.players)), shared(static_cast<size_t>(c.players)),
+      plan(c.crossRate, c.crossRateBound) {
     // A tag for this run, so an update left over from another run of the tool in
     // the same app is not read as this run's.
     runTag = static_cast<uint16_t>(
@@ -499,13 +500,28 @@ void FleetWorker::tickSession(Session& s, int64_t now) {
             }
             const double dt = static_cast<double>(now - p.lastMoveNs) * 1e-9;
             p.lastMoveNs = now;
+            const Walker before = p.walk;
             if (moving) {
                 stepWalker(p.walk, world_.grid, speed, dt, p.rng, confined ? s.index : -1);
             }
             const int region = world_.grid.regionAt(p.walk.x, p.walk.y);
             if (region != s.index) {
-                depart(s, i, region, now); // the player at slot i is now another one
-                continue;
+                if (world_.plan.tryStart(now)) {
+                    depart(s, i, region, now); // the player at slot i is now another one
+                    continue;
+                }
+                // This second has started its plan of crossings (--cross-rate-bound):
+                // the player turns back at the border and walks on in this region.
+                // Nothing is sent for it, and nothing waits to cross later.
+                if (world_.grid.regionAt(before.x, before.y) == s.index) {
+                    p.walk = before;
+                    p.walk.dx = -before.dx;
+                    p.walk.dy = -before.dy;
+                } else {
+                    // It was never inside (it cannot be turned back): it crosses.
+                    depart(s, i, region, now);
+                    continue;
+                }
             }
             if (p.carried) sendUpdate(s, p, now, scheduled);
         }
@@ -795,8 +811,10 @@ void FleetWorker::sendCarry(Session& s, Player& p, int64_t now) {
     uint8_t buf[FLEET_CARRY_SIZE];
     const size_t len = buildCarry(buf, world_.cfg.appId, s.info.gameTokenId, p.carry.id,
                                   p.lastCarryMs, p.carry.token, s.seq, s.token);
-    if (len && sendOn(s, buf, len, SendKind::Carry, p.carry.id, now))
+    if (len && sendOn(s, buf, len, SendKind::Carry, p.carry.id, now)) {
         inc(world_.stats.carryDatagrams);
+        world_.plan.noteFrame(now);
+    }
 }
 
 void FleetWorker::sendUpdate(Session& s, Player& p, int64_t now, int64_t scheduledNs) {
@@ -858,6 +876,7 @@ void FleetWorker::startCarry(Session& s, Player& p, CarryCause cause, int64_t no
     p.retryAtNs = 0;
     s.byId[id] = &p;
     inc(world_.stats.carryAttempts[static_cast<size_t>(cause)]);
+    world_.plan.noteAttempt(now);
     // Sent now if the session's carry rate allows, otherwise at its turn (tickCarry).
     if (takeCarryToken(s, now)) {
         sendCarry(s, p, now);
@@ -1559,6 +1578,7 @@ void FleetWorker::onActorLeft(Session& s, const wire::InboundView& m, Where wher
 
 void FleetWorker::onCarryResult(Session& s, const CarryResult& r, int64_t now) {
     const FleetConfig& cfg = world_.cfg;
+    world_.plan.noteResult(now);
     FleetStats& st = world_.stats;
     const int64_t id = r.playerGameTokenId;
     auto it = s.byId.find(id);

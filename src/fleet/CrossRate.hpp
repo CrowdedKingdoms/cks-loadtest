@@ -31,6 +31,11 @@ inline double speedForCrossRate(const Grid& g, int players, double target) {
     return target / perUnitSpeed;
 }
 
+/// How far the controller may move the speed from the formula's when the
+/// crossing bound is in force (FleetConfig::crossRateBound): a quarter either
+/// way. Runs on the test tier ended within 5% of the formula.
+constexpr double kBoundSpeedTrim = 1.25;
+
 /// Holds the achieved crossing rate on the target by scaling the walking speed.
 ///
 /// Each interval it is told how many crossings happened. It smooths the measured

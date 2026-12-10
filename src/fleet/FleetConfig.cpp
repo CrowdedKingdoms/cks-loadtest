@@ -28,6 +28,7 @@ FleetConfig FleetConfig::load(int argc, char** argv) {
         ("duration-s", "Measured seconds, counted from when every player has joined (0 = until Ctrl-C)", cxxopts::value<int>())
         ("update-hz", "Actor updates a second for each carried player", cxxopts::value<double>())
         ("cross-rate", "Target crossings a second over all players (0 keeps players inside their region)", cxxopts::value<double>())
+        ("cross-rate-bound", "Start at most --cross-rate new crossings in any second, skip (and count) what a second did not start, and never walk faster because carries are slow (default). --cross-rate-bound=false is the behaviour before 2026-12-10: the walking speed rises, up to eight times, until COMPLETED crossings reach the target", cxxopts::value<bool>()->default_value("true"))
         ("signin-rate", "mintManagedPlayerToken calls a second", cxxopts::value<double>())
         ("region-chunks", "Side of a server's region in chunks", cxxopts::value<int>())
         ("seed", "Seed for placement and walks", cxxopts::value<uint64_t>())
@@ -117,6 +118,7 @@ FleetConfig FleetConfig::load(int argc, char** argv) {
     num("carry-burst", c.carryBurst);
     num("carry-resend-ms", c.carryResendMs);
     c.signedBundles = cli["signed-bundles"].as<bool>();
+    c.crossRateBound = cli["cross-rate-bound"].as<bool>();
     c.boundControl = cli["bound-control"].as<bool>();
     num("distance", c.distance);
     num("decay", c.decay);

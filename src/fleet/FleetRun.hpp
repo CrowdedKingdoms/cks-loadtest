@@ -110,6 +110,10 @@ private:
     std::vector<int64_t> keepNotBeforeMs_;       // by session
     std::unique_ptr<CrossRateController> controller_;
     double startSpeed_ = 0;
+    double maxSpeed_ = 0;                        // the fastest the controller set
+    uint64_t lastAttempts_ = 0;                  // the progress line's marks
+    uint64_t lastCarryFrames_ = 0;
+    uint64_t lastStarted_ = 0;
 
     // Marks for the summary.
     int64_t startNs_ = 0;
