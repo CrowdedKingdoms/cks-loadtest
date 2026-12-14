@@ -288,10 +288,10 @@ void Bot::onHurt(int32_t entity, uint32_t cause) {
 }
 
 void Bot::onSpawnInfo(Reader& in) {
-  // The dimension type (an id), the dimension's name, the seed, the game mode.
+  // 26.4 CommonPlayerSpawnInfo: the dimension type (an id), the dimension's name, the game mode
+  // (26.4 removed the 8-byte hashed seed between dimension and game mode).
   in.var();
   std::string_view dimension = in.utf();
-  in.i64();
   uint32_t mode = in.var();
   if (!in.ok) return;
   creative_ = mode == 1;

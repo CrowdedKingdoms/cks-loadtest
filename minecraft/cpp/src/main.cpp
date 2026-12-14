@@ -21,7 +21,7 @@ void onSignal(int) { gRun = false; }
 
 void usage() {
   std::cerr
-      << "ck-mc-load: many flying Minecraft 26.3 clients in one process\n"
+      << "ck-mc-load: many flying Minecraft 26.4 clients in one process\n"
       << "  --control host:port     line protocol: add, stop, stop-all, quit, stats, list,\n"
       << "                          bounds, rally, unrally, speed, altitude, grid,\n"
       << "                          activity, activity-rate, activity-flow, activity-points,\n"

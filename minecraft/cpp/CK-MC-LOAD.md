@@ -1,6 +1,6 @@
 # ck-mc-load
 
-One process that plays many offline Minecraft 26.3 clients. It replaces a pile of LoadWalker JVMs for a mesh climb. Each bot is one TCP connection inside this process. A `seam` or `triangle` bot flies. A `wander` bot walks on the ground, and flies when it is rallied or an `altitude` is set. A `stand` bot stands on the ground. A bot that walks keeps off what a player would ("Hazards"), and knows when the server holds it in one place ("Held in one place"). A bot on the ground can be given a role: it digs and builds, pours and takes up water and lava, throws levers and lays redstone dust, hits mobs, or drops and picks up items ("Activities"). The process does not chat, run commands, or speak CK's UDP protocol.
+One process that plays many offline Minecraft 26.4 clients. It replaces a pile of LoadWalker JVMs for a mesh climb. Each bot is one TCP connection inside this process. A `seam` or `triangle` bot flies. A `wander` bot walks on the ground, and flies when it is rallied or an `altitude` is set. A `stand` bot stands on the ground. A bot that walks keeps off what a player would ("Hazards"), and knows when the server holds it in one place ("Held in one place"). A bot on the ground can be given a role: it digs and builds, pours and takes up water and lava, throws levers and lays redstone dust, hits mobs, or drops and picks up items ("Activities"). The process does not chat, run commands, or speak CK's UDP protocol.
 
 The source is `cks-loadtest/minecraft/cpp`. Linux waits with epoll and an eventfd. macOS waits with kqueue and a pipe.
 
@@ -216,15 +216,15 @@ activity off
 - **Entities.** Only for `mobs` (types with health) and `items` (item entities), at most 512, with type and position. A bot of another role reads no entity packet. The role is known from the moment the bot is added, so the entities a server sends with the join are kept. A role given later (`activity` on bots already in the world) starts with none: entities that were there before are not known until they are sent again.
 - **Game mode.** From the login and respawn packets and the game event.
 
-**Ids.** `include/GameIds.hpp` holds the block states (35,723, as runs of flags: in the heightmap, air, replaceable, whole cube, collides, fluid, source, block entity, taller than a block), the blocks (first state, state count, default state, hardness, needs a tool), the items (the block each places), the entity types (has health, size), the data component types and the menus, each in the order the game's registries number them on the wire. It is written by `tools/DumpGameIds.java`, which starts the game's own registries and prints them; the heightmap flag comes from the block tag files in the jar. To write it again for another version:
+**Ids.** `include/GameIds.hpp` holds the block states (37,840, as runs of flags: in the heightmap, air, replaceable, whole cube, collides, fluid, source, block entity, taller than a block), the blocks (first state, state count, default state, hardness, needs a tool), the items (the block each places), the entity types (has health, size), the data component types and the menus, each in the order the game's registries number them on the wire. It is written by `tools/DumpGameIds.java`, which starts the game's own registries and prints them; the heightmap flag comes from the block tag files in the jar. To write it again for another version:
 
 ```bash
 S=<a server folder that has started once>
-java -cp "$S/versions/26.3/server-26.3.jar:$(find $S/libraries -name '*.jar' | tr '\n' ':')" \
+java -cp "$S/versions/26.4/server-26.4.jar:$(find $S/libraries -name '*.jar' | tr '\n' ':')" \
      minecraft/cpp/tools/DumpGameIds.java > minecraft/cpp/include/GameIds.hpp
 ```
 
-It needs the Java the game runs on (25). `protocol_test unit` fails when the file is for another protocol than `PacketIds.hpp`. The packet layouts were read from the 26.3 server's handlers and codecs, decompiled from the jar Fabric Loom keeps for the mod.
+It needs the Java the game runs on (25). `protocol_test unit` fails when the file is for another protocol than `PacketIds.hpp`. The packet layouts were read from the 26.4 server's handlers and codecs, decompiled from the jar Fabric Loom keeps for the mod.
 
 **Limits.**
 
@@ -478,7 +478,7 @@ With no `CMAKE_BUILD_TYPE` the build is `RelWithDebInfo` (optimized, with symbol
 
 Do not compile the Linux epoll path on a Mac. It will not build.
 
-Packet ids are already in `include/PacketIds.hpp` for protocol 777 (Minecraft 26.3). Do not regenerate them unless `minecraft_version` in the mod is no longer 26.3. The generator, if you ever need it, is `dump_packet_ids.py` against that version's deobfuscated common jar.
+Packet ids are already in `include/PacketIds.hpp` for protocol 778 (Minecraft 26.4). Do not regenerate them unless `minecraft_version` in the mod is no longer 26.4. The generator, if you ever need it, is `dump_packet_ids.py` against that version's deobfuscated common jar.
 
 ## Tests
 

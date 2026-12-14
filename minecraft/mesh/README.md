@@ -1182,6 +1182,16 @@ or block cache kept from before it holds edits CK no longer has: start those ser
   runs measured servers with mob spawning on, not players fighting mobs. `payload --ground` and the ladder's steps
   are for that.
 
+## Dynamic meshing (`--dynamic`)
+
+`mesh.py` and `holdlog.py` also support dynamic quadtree meshing topologies alongside fixed grids:
+
+- `mesh.py plan --dynamic`: writes `mesh.json` and `cluster.json` with `coordinator` (`host`/`port`/`state_dir`), `chunkstore` (`host`/`port`/`data_dir`/optional `s3_bucket`), 1..N `--proxy` nodes, and a `sim` pool (`--active-sims`, `--standby-sims`, `--base-cell-shift`, `--max-players`, `--max-loaded-chunks`, `--target-mspt`).
+- `mesh.py payload --dynamic`: packages the server mod jar, `--coordinator-jar`, `--chunkstore-jar`, proxy config (`cluster.role="proxy"`, `cluster.coordinator=...`), sim config (`cluster.role="sim"`, `cluster.coordinator=...`, `cluster.chunkStore=...`), and per-node configs (`config/nodes/<id>.json`).
+- `mesh.py up` / `down`: starts Coordinator -> Chunk Store -> Sim Pool -> Proxies in strict dependency order, and stops them in reverse order (Proxies -> Sim Pool -> Chunk Store -> Coordinator), locally or remotely over Tailscale SSH (`EnvironmentFile` for Coordinator/Chunk Store secrets).
+- `mesh.py watch`: reads Coordinator, Chunk Store, Sim, and Proxy logs and displays `activeCells`, `standbySims`, `loadedChunks` per sim, `chunkStoreCommitP99Ms`, `STALE_EPOCH` count, and `proxyClients`.
+- `holdlog.py`: parses and reports `activeCells`, `standbySims`, `loadedChunks`, `cellMigrations`, `cutoverMs`, `chunkStoreCommitP99Ms`, and `staleEpochCount` (flagging any `staleEpochCount > 0` as a failure and exiting non-zero).
+
 ## Testing these tools
 
 ```

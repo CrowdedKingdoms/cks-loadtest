@@ -243,6 +243,7 @@ void Bot::closeSocket() {
 void Bot::resetConnection() {
   established_ = false;
   compression_ = -1;
+  pendingCompression_ = -1;
   phase_ = Phase::Login;
   placed_ = false;
   connPlaced_ = false;
@@ -710,6 +711,7 @@ void Bot::writeSocket() {
     handshake.wVar(static_cast<uint32_t>(handshakeState_));
     // Handshake is uncompressed and uses its own id, then login hello on the same socket.
     compression_ = -1;
+    pendingCompression_ = -1;
     send(pid(SbHandshake::CLIENT_INTENTION), handshake.b);
     send(pid(SbLogin::HELLO), hello.b);
   }
@@ -812,14 +814,43 @@ void Bot::handle(int packetId, const uint8_t* body, size_t len) {
 }
 
 void Bot::handleLogin(int packetId, const uint8_t* body, size_t len) {
-  if (packetId == pid(CbLogin::LOGIN_COMPRESSION)) {
+  // ConnectionOptionsPacket flags (MC 26.4).
+  constexpr uint8_t kOptionEncryption = 0x01;
+  constexpr uint8_t kOptionCompression = 0x02;
+
+  if (packetId == pid(CbLogin::SETUP_COMPRESSION)) {
+    // 26.4 records the threshold here without activating compression on the wire yet;
+    // compression activates when APPLY_OPTIONS or LOGIN_FINISHED carries kOptionCompression.
     Buf b = bufFrom(body, len);
-    compression_ = static_cast<int>(b.rVar());
+    pendingCompression_ = static_cast<int>(b.rVar());
     if (!b.ok) fail("compression");
     return;
   }
-  if (packetId == pid(CbLogin::HELLO)) {
+  if (packetId == pid(CbLogin::KEY)) {
     fail("encryption requested");
+    return;
+  }
+  if (packetId == pid(CbLogin::APPLY_OPTIONS)) {
+    Buf b = bufFrom(body, len);
+    uint8_t options = b.rU8();
+    if (!b.ok) {
+      fail("apply options");
+      return;
+    }
+    if ((options & kOptionEncryption) != 0) {
+      fail("encryption requested");
+      return;
+    }
+    // Ack goes out under the prior framing; the new options take effect for both
+    // subsequent outbound packets and the next inbound frame decoded in readSocket().
+    sendEmpty(pid(SbLogin::OPTIONS_APPLIED));
+    if ((options & kOptionCompression) != 0) {
+      if (pendingCompression_ < 0) {
+        fail("compression enabled without threshold");
+        return;
+      }
+      compression_ = pendingCompression_;
+    }
     return;
   }
   if (packetId == pid(CbLogin::LOGIN_DISCONNECT)) {
@@ -849,7 +880,38 @@ void Bot::handleLogin(int packetId, const uint8_t* body, size_t len) {
     return;
   }
   if (packetId == pid(CbLogin::LOGIN_FINISHED)) {
+    // 26.4 ClientboundLoginFinishedPacket: GameProfile (UUID, name, PropertyMap), sessionId (UUID), options byte.
+    Buf b = bufFrom(body, len);
+    uint8_t uuid[16];
+    b.rRaw(uuid, 16);
+    b.rUtf();
+    uint32_t props = b.rVar();
+    for (uint32_t i = 0; i < props && b.ok; i++) {
+      b.rUtf();
+      b.rUtf();
+      if (b.rBool()) b.rUtf();
+    }
+    uint8_t sessionId[16];
+    b.rRaw(sessionId, 16);
+    uint8_t options = b.rU8();
+    if (!b.ok) {
+      fail("login finished");
+      return;
+    }
+    if ((options & kOptionEncryption) != 0) {
+      fail("encryption requested");
+      return;
+    }
+    // 26.4 enables compression from LOGIN_FINISHED options after sending LOGIN_ACKNOWLEDGED
+    // under the prior framing (matching ClientHandshakePacketListenerImpl.applyConnectionOptions).
     sendEmpty(pid(SbLogin::LOGIN_ACKNOWLEDGED));
+    if ((options & kOptionCompression) != 0) {
+      if (pendingCompression_ < 0) {
+        fail("compression enabled without threshold");
+        return;
+      }
+      compression_ = pendingCompression_;
+    }
     phase_ = Phase::Config;
     Buf brand;
     brand.wUtf("minecraft:brand");

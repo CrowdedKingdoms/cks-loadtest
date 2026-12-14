@@ -270,7 +270,7 @@ static void testLeaveAndJoinAgain() {
   std::vector<uint8_t> packet;
   if (!readFrame(last.fd, last.acc, -1, packet)) fail("leave: handshake");
   if (!readFrame(last.fd, last.acc, -1, packet)) fail("leave: hello");
-  sendAll(last.fd, encodeFrame(-1, pid(CbLogin::HELLO), Buf{}));
+  sendAll(last.fd, encodeFrame(-1, pid(CbLogin::KEY), Buf{}));
   waitFor([&] { return journalHasPrefix("Lv1 never got back after it left (standing): encryption requested"); }, kPatienceMs, "leave: never got back");
   FleetStats ended = fleet.stats();
   check(ended.rejoinAsked - before.rejoinAsked == 2 && ended.rejoinIn - before.rejoinIn == 1 && ended.rejoinFailed - before.rejoinFailed == 1 &&

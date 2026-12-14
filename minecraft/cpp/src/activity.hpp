@@ -50,7 +50,7 @@ struct ActivityCounters {
 
 ActivityCounters& activityCounters();
 
-// ----- packet bodies, as the 26.3 server reads them -----
+// ----- packet bodies, as the 26.4 server reads them -----
 
 // ServerboundPlayerActionPacket: the action (VarInt), the block (a long), the face (a
 // byte), the sequence (VarInt).
