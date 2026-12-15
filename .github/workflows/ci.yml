@@ -30,3 +30,14 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Content policy (source + build artefacts)
         run: bash scripts/check-content-policy.sh
+
+  # The join ramp's pure parts (spread modes, the stall rule, pacing). No network and no
+  # install: the test file imports nothing but the library beside it.
+  join-ramp-unit:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Unit tests
+        working-directory: join-ramp
+        run: node --version && node --test

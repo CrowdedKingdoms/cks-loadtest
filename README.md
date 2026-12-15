@@ -132,8 +132,12 @@ visible and moving, dots distributed, no straight line.
   `grantAppAccess` (run `cks-loadtest` once first so the accounts exist).
 - **Email note.** Registration sends one confirmation email per new account.
   With the default plus-addressing pattern they all land in the `LT_EMAIL`
-  inbox on the first run. Confirmation is *not* required for the load test to
-  run.
+  inbox on the first run. On dev and test, where the accounts register with the
+  provisioning token, confirmation is *not* required. Elsewhere, since ck-api
+  v2.65.0 (2026-11-11), a password account made from that date gets no app
+  token until it confirms its email: `mintAppToken` answers
+  `EMAIL_CONFIRMATION_REQUIRED`. Run there with accounts made earlier, or open
+  the links in the `LT_EMAIL` inbox first.
 - **The organization owning the app must be funded, or exempt from billing.**
   This is a precondition, not a step the harness performs, and it is worth
   stating plainly because an unfunded org does not fail cleanly — usage is
@@ -426,6 +430,12 @@ loopback without `LT_CONTROL_TOKEN` is a refusal at startup.
 
 ## Interpreting results
 
+- **A standing-still run is released after the app's idle timeout.** Since 2026-11-10 the
+  realtime servers end a session that sends no gameplay input for the app's idle timeout (15
+  minutes unless the app sets `idleTimeoutSeconds`), and an actor update that repeats an
+  unchanged state does not count. This client ignores the release, so a long run at walk speed 0,
+  or any run meant to measure idle clients, keeps sending into released sessions after 15 minutes.
+  Set the test app's `idleTimeoutSeconds` to 0 with `updateApp` first, and back afterwards.
 - **tx pps** should equal `clients x update-hz` once the ramp completes. If it
   lags, the load generator host is saturated — add threads, or add hosts and
   partition `LT_INDEX_BASE` (see Progressive fleet).
@@ -552,6 +562,37 @@ loopback without `LT_CONTROL_TOKEN` is a refusal at startup.
 - Exit code 3 means the RX health check tripped: traffic was sent but nothing
   was received (bad address, UDP blocked, or sessions never installed).
 
+## Fleet sessions: `ck-fleet-load`
+
+A fleet session is one realtime session that an organization's game server opens for
+itself, in which it carries its players. `ck-fleet-load` is a second binary in this
+repository that simulates such servers: 100 sessions carrying 3,000 players who cross
+between servers about 75 times a second, by default. A run shows whether any crossing
+lost a player and how many Application API calls the crossings caused, which should be
+none. Fleet sessions are in development and run on the dev tier only.
+
+```bash
+./build/ck-fleet-load --self-test   # built-in checks, no network
+./build/ck-fleet-load --dry-run     # the full population against a stand-in, no network
+```
+
+`--rules-check` checks the per-player rules on carried players (a block, a player
+under 18's voice, the idle release, another player's actor), and `--delete-players`
+removes the players the client made.
+
+[docs/FLEET-LOAD.md](docs/FLEET-LOAD.md) says what a run proves, how to run one
+against a tier and what it needs set up first, what it leaves behind, what each number
+in the summary means, and when a run passes.
+
+## New players joining at a rate: `join-ramp`
+
+`join-ramp/join-ramp.mjs` (Node, with CrowdyJS) makes new players arrive at a fixed rate
+and times every step of each join: the managed sign-in, the actor record, the reads, the
+carry on a fleet session and the first hub call. It records what the sign-in line told
+each waiting player, and which Application API instance served or refused each sign-in.
+[docs/JOIN-RAMP.md](docs/JOIN-RAMP.md) says how to run it, how it spreads sign-ins over
+the API's instances and what each way models, its stop rules, and what it writes.
+
 ## Scope
 
 The tool exercises the public GraphQL APIs and the public UDP wire protocol —
@@ -574,7 +615,25 @@ src/
   Harness.*           long-lived generator: hot-add, rungs, workers
   ControlServer.*     HTTP JSON control port
   ctl.cpp             cks-loadtest-ctl (status/add/wait/rung/aggregate)
-tests/                wire, config, stats merge, hot-add, HTTP control
+  fleet/              ck-fleet-load, the fleet session load client
+    main.cpp          options, signals, live run or dry run
+    FleetConfig.*     the options
+    FleetWire.hpp     FLEET_CARRY / FLEET_RELEASE builders, 51/52/53 parsers, the marker
+    Grid.hpp          the region grid, the walk, crossing detection
+    CrossRate.hpp     the speed for a crossing rate, and its controller
+    FleetApi.*        the Application API calls, counted by kind and cause
+    Roster.*          the player-token roster file (mode 0600)
+    FleetWorker.*     worker threads: sessions, carries, crossings, epoll RX + tick TX
+    FleetRun.*        one run: setup, measured window, teardown, summary, exit code
+    FleetStats.*      counters and latency histograms
+    FakeRealtime.*    the in-process stand-in behind --dry-run, --self-test and the tests
+    DryRun.*          a run against the stand-in
+    Modes.*           --delete-players
+    RulesCheck.cpp    --rules-check: the per-player rules on carried players
+    SelfTest.cpp      --self-test
+tests/                wire, config, stats merge, hot-add, HTTP control; fleet_* for ck-fleet-load
+docs/FLEET-LOAD.md    ck-fleet-load: what it proves, how to run it, the summary
+join-ramp/            join-ramp.mjs: new players joining at a rate (Node); docs/JOIN-RAMP.md
 ```
 
 ## Versioning
