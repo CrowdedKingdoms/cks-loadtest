@@ -55,6 +55,11 @@ MAX_BASE_CELL_SHIFT = 10
 DEFAULT_MAX_PLAYERS = 200
 DEFAULT_MAX_LOADED_CHUNKS = 2048
 DEFAULT_TARGET_MSPT = 35.0
+DEFAULT_PROXY_COMPRESSION_THRESHOLD = 256
+DEFAULT_SIM_COMPRESSION_THRESHOLD = -1
+DEFAULT_STATIC_COMPRESSION_THRESHOLD = 256
+MIN_PROXY_COMPRESSION_LEVEL = 1
+MAX_PROXY_COMPRESSION_LEVEL = 12
 # The load clients' control port; CK_MC_CONTROL_PORT names another (two local meshes on one machine).
 CONTROL_PORT = int(os.environ.get("CK_MC_CONTROL_PORT", "9100"))
 REMOTE_DIR = "/opt/mc-mesh"
@@ -106,6 +111,38 @@ def load(run):
 
 def is_dynamic(mesh):
     return bool(mesh.get("dynamic") or mesh.get("topology") == "dynamic")
+
+
+def dynamic_compression(mesh):
+    """Return normalized compression settings for a dynamic mesh (defaulting cleanly on older plans)."""
+    raw = mesh.get("compression") if isinstance(mesh, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    proxy_threshold = raw.get("proxy_threshold")
+    if proxy_threshold is None:
+        proxy_threshold = DEFAULT_PROXY_COMPRESSION_THRESHOLD
+    sim_threshold = raw.get("sim_threshold")
+    if sim_threshold is None:
+        sim_threshold = DEFAULT_SIM_COMPRESSION_THRESHOLD
+    proxy_level = raw.get("proxy_level")
+    native_compression = raw.get("native_compression")
+    if native_compression is None:
+        native_compression = True
+    return {
+        "proxy_threshold": proxy_threshold,
+        "sim_threshold": sim_threshold,
+        "proxy_level": proxy_level,
+        "native_compression": bool(native_compression),
+    }
+
+
+def compression_threshold(mesh, server):
+    """Role-specific network-compression-threshold for server.properties."""
+    if not is_dynamic(mesh):
+        return DEFAULT_STATIC_COMPRESSION_THRESHOLD
+    comp = dynamic_compression(mesh)
+    if server.get("role") == "proxy":
+        return comp["proxy_threshold"]
+    return comp["sim_threshold"]
 
 
 def dynamic_remote_dir(node):
@@ -397,6 +434,19 @@ def plan_dynamic(args):
     if (args.wal_soft_limit_mb is not None and args.wal_hard_limit_mb is not None
             and args.wal_hard_limit_mb < args.wal_soft_limit_mb):
         sys.exit(f"plan --dynamic: --wal-hard-limit-mb ({args.wal_hard_limit_mb}) must be >= --wal-soft-limit-mb ({args.wal_soft_limit_mb})")
+    proxy_comp_threshold = args.proxy_compression_threshold
+    sim_comp_threshold = args.sim_compression_threshold
+    proxy_comp_level = args.proxy_compression_level
+    native_compression = not bool(args.no_native_compression)
+    if proxy_comp_threshold < -1:
+        sys.exit(f"plan --dynamic: --proxy-compression-threshold must be >= -1, got {proxy_comp_threshold}")
+    if sim_comp_threshold < -1:
+        sys.exit(f"plan --dynamic: --sim-compression-threshold must be >= -1, got {sim_comp_threshold}")
+    if proxy_comp_level is not None and not (MIN_PROXY_COMPRESSION_LEVEL <= proxy_comp_level <= MAX_PROXY_COMPRESSION_LEVEL):
+        sys.exit(
+            f"plan --dynamic: --proxy-compression-level must be in "
+            f"{MIN_PROXY_COMPRESSION_LEVEL}..{MAX_PROXY_COMPRESSION_LEVEL}, got {proxy_comp_level}"
+        )
 
     raw_proxies = list(args.proxy or [])
     if not raw_proxies:
@@ -607,6 +657,12 @@ def plan_dynamic(args):
         "active": active_sims,
         "standby": standby_sims,
     }
+    compression = {
+        "proxy_threshold": proxy_comp_threshold,
+        "sim_threshold": sim_comp_threshold,
+        "proxy_level": proxy_comp_level,
+        "native_compression": native_compression,
+    }
     mesh = {
         "name": args.name,
         "topology": "dynamic",
@@ -619,6 +675,7 @@ def plan_dynamic(args):
         "rows": rows,
         "originChunkX": args.origin_chunk_x,
         "originChunkZ": args.origin_chunk_z,
+        "compression": compression,
         "coordinator": coordinator,
         "chunkstore": chunkstore,
         "chunkstores": chunkstores,
@@ -711,12 +768,18 @@ def plan_dynamic(args):
                       + ", ".join(f"{cs['id']}={cs['host']}:{cs['port']}" for cs in chunkstores)
                       + (f"; s3={chunkstore['s3_bucket']}" if chunkstore["s3_bucket"] else "")
                       + ")")
+    comp_parts = [f"proxy={proxy_comp_threshold}", f"sim={sim_comp_threshold}"]
+    if proxy_comp_level is not None:
+        comp_parts.append(f"level={proxy_comp_level}")
+    if not native_compression:
+        comp_parts.append("native=off")
     print(f"{args.name} (dynamic): coordinator {coordinator['id']} ({coordinator['host']}:{coordinator['port']}), "
           f"{cs_summary}, "
           f"{len(proxies)} proxy ({', '.join(p['id'] for p in proxies)}), "
           f"sim pool {len(active_sims)} active + {len(standby_sims)} standby "
           f"(base_cell_shift={shift} [{cell_chunks}x{cell_chunks} chunks], max_players={args.max_players}, "
           f"max_loaded_chunks={args.max_loaded_chunks}, target_mspt={args.target_mspt:g}); "
+          f"compression({', '.join(comp_parts)}); "
           f"{'local' if local else 'remote'}")
 
 
@@ -855,7 +918,8 @@ def cmd_layout(args):
         if args.json:
             print(json.dumps({"name": mesh["name"], "topology": "dynamic", "coordinator": coord,
                               "chunkstore": cs0, "chunkstores": chunkstores,
-                              "proxies": mesh["proxies"], "sim_pool": pool}))
+                              "proxies": mesh["proxies"], "sim_pool": pool,
+                              "compression": dynamic_compression(mesh)}))
             return
         cell_chunks = 1 << pool["base_cell_shift"]
         print(f"{mesh['name']} (dynamic): base_cell_shift={pool['base_cell_shift']} ({cell_chunks}x{cell_chunks} chunks), "
@@ -1589,7 +1653,8 @@ def cmd_payload(args):
                        **({"topology": "dynamic", "chunkstores": len(mesh_chunkstores(mesh)),
                            "proxies": len(mesh.get("proxies") or []), "sims": len(mesh.get("sims") or []),
                            "activeSims": len(mesh["sim_pool"]["active"]), "standbySims": len(mesh["sim_pool"]["standby"]),
-                           "baseCellShift": mesh["sim_pool"]["base_cell_shift"]} if dynamic else {})},
+                           "baseCellShift": mesh["sim_pool"]["base_cell_shift"],
+                           "compression": dynamic_compression(mesh)} if dynamic else {})},
               "server": {"xmx": args.xmx, "viewDistance": args.view_distance, "simulationDistance": args.simulation_distance,
                          "difficulty": args.difficulty, "flags": args.flag or []},
               "bots": args.bots, "botPrefix": args.bot_prefix, "tooling": tooling_commit()}
@@ -1625,11 +1690,12 @@ def cmd_payload(args):
 
 
 def properties(mesh, settings, server):
+    threshold = compression_threshold(mesh, server)
     return "\n".join([
         f"server-ip={server['bind']}", f"server-port={server['port']}", "online-mode=false", "white-list=true", "enforce-whitelist=true",
         "allow-flight=true", f"view-distance={settings['viewDistance']}", f"simulation-distance={settings['simulationDistance']}",
         "max-players=4000", f"level-seed={SEED}", "level-name=world", f"motd={mesh['name']} {server['id']}", "spawn-protection=0",
-        "network-compression-threshold=256", "sync-chunk-writes=false", "accepts-transfers=true", "prevent-proxy-connections=false",
+        f"network-compression-threshold={threshold}", "sync-chunk-writes=false", "accepts-transfers=true", "prevent-proxy-connections=false",
         "enable-status=true", f"difficulty={settings['difficulty']}", "gamemode=survival", "pvp=true", "pause-when-empty-seconds=-1",
         "enable-rcon=false", "enable-query=false", "player-idle-timeout=0", ""])
 
@@ -1774,6 +1840,7 @@ def dynamic_server_java_args(mesh, settings, folder, server):
     cs = chunkstores[0]
     cs_addr = chunkstore_data_spec(chunkstores)
     shift = mesh.get("base_cell_shift", DEFAULT_BASE_CELL_SHIFT)
+    comp = dynamic_compression(mesh)
     args = [f"-Xms{xmx}", f"-Xmx{xmx}", "-XX:+UseG1GC", "-XX:MaxGCPauseMillis=40", "-Djava.awt.headless=true",
             "-Dminecraft.api.discovery.host=http://127.0.0.1:9/",
             f"-Dcrowdedkingdoms.server.clusterId={server['id']}",
@@ -1792,12 +1859,16 @@ def dynamic_server_java_args(mesh, settings, folder, server):
         args.append(f"-Dcrowdedkingdoms.server.relayStartLimitMs={coord['relay_start_limit_ms']}")
     if role == "proxy":
         args.append("-Dcrowdedkingdoms.server.role=proxy")
+        if comp["proxy_level"] is not None:
+            args.append(f"-Dcrowdedkingdoms.server.compressionLevel={comp['proxy_level']}")
     else:
         args += [f"-Dcrowdedkingdoms.server.chunkStore={cs_addr}",
                  f"-Dcrowdedkingdoms.server.chunkStoreId={cs['id']}",
                  "-Dcrowdedkingdoms.server.dynamicLeasing=true"]
         if coord.get("idle_release_ms") is not None:
             args.append(f"-Dcrowdedkingdoms.server.idleCellReleaseMs={coord['idle_release_ms']}")
+    if not comp["native_compression"]:
+        args.append("-Dcrowdedkingdoms.server.nativeCompression=false")
     if settings["fake"]:
         args += ["-Dcrowdedkingdoms.server.fakeCk=true", f"-Dcrowdedkingdoms.server.fakeHubDir={settings.get('fakeHubDir', folder + '/fake-hub')}"]
     args += settings.get("flags", [])
@@ -5233,6 +5304,14 @@ def main(argv=None):
     p.add_argument("--max-handshakes", type=int, help="dynamic: max concurrent handshakes on Coordinator/ChunkStore")
     p.add_argument("--outbound-queue", type=int, help="dynamic: per-peer outbound frame queue capacity on Coordinator")
     p.add_argument("--relay-start-limit-ms", type=int, help="dynamic: RelaySwitch take-on timeout ms on Proxy/Sims")
+    p.add_argument("--proxy-compression-threshold", type=int, default=DEFAULT_PROXY_COMPRESSION_THRESHOLD,
+                   help=f"dynamic: network-compression-threshold for proxy server.properties (-1 disables, >= 0 sets threshold; default {DEFAULT_PROXY_COMPRESSION_THRESHOLD})")
+    p.add_argument("--sim-compression-threshold", type=int, default=DEFAULT_SIM_COMPRESSION_THRESHOLD,
+                   help=f"dynamic: network-compression-threshold for sim server.properties (-1 disables, >= 0 sets threshold; default {DEFAULT_SIM_COMPRESSION_THRESHOLD})")
+    p.add_argument("--proxy-compression-level", type=int, default=None,
+                   help=f"dynamic: optional compression level {MIN_PROXY_COMPRESSION_LEVEL}..{MAX_PROXY_COMPRESSION_LEVEL} forwarded to proxy JVMs (-Dcrowdedkingdoms.server.compressionLevel)")
+    p.add_argument("--no-native-compression", action="store_true",
+                   help="dynamic: disable native compression on proxy and sim JVMs (-Dcrowdedkingdoms.server.nativeCompression=false)")
 
     p = add("payload", cmd_payload)
     p.add_argument("--tier", choices=ALLOWED_TIERS, default=PAYLOAD_TIER,
