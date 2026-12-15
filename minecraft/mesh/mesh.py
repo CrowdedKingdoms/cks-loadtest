@@ -1501,7 +1501,10 @@ def java_args(settings, folder, server):
 
 
 def first_steps(mesh):
-    """Console commands every server runs as it starts: the world's edge at the grid's, when the grid is square."""
+    """Console commands every server runs as it starts: the world's edge at the grid's, when the grid is square.
+    In dynamic meshing the world expands unboundedly via spiral spawn cells, so do NOT clamp worldborder to the seed box."""
+    if is_dynamic(mesh):
+        return []
     x0, z0, x1, z1 = bounds(mesh)
     steps = []
     if mesh["cols"] == mesh["rows"]:
@@ -1733,6 +1736,24 @@ def dynamic_remote_up(run, mesh, settings, only, args):
     stages = dynamic_start_stages(mesh, only)
     peers = sorted({n["host"] for n in dynamic_nodes(mesh)} | allowed(run))
     allow = " ".join(peers)
+
+    # On --fresh with coordinator in scope, stop existing proxies and sims FIRST so still-running sims from a prior run
+    # cannot immediately reconnect to the wiped coordinator and re-seed its GlobalStateStore with a stale whitelist!
+    if args.fresh and any(st == "coordinator" for st, _ in stages):
+        for stop_stage, stop_nodes in dynamic_stop_stages(mesh, only):
+            if stop_stage not in ("proxy", "sim"):
+                continue
+            each(
+                stop_nodes,
+                lambda n, uc=True: ssh(
+                    n,
+                    remote_stop(15, unit=dynamic_unit_name(n), remote_dir=dynamic_remote_dir(n), use_console=uc) + "echo stopped",
+                    timeout=60,
+                ),
+                f"pre-stop:{stop_stage}",
+                workers=args.workers,
+            )
+            print(f"up [--fresh pre-stop {stop_stage}]: {len(stop_nodes)} stopped")
 
     for stage, nodes in stages:
         def bring(node, _stage=stage):
