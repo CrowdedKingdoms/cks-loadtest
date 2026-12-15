@@ -553,19 +553,60 @@ def rounds_report(script, folder, grid, start, end, every=56):
     return out, lines
 
 
+def _natural_sort_key(name):
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)]
+
+
+def _discover_chunkstore_logs(grid, folder, exclude_ids=()):
+    """Locate all ChunkStore shard logs from mesh.json `chunkstores` and conventional `chunkstore*.log[.gz]` files."""
+    found = []
+    seen = set(exclude_ids)
+    for cs in mesh.mesh_chunkstores(grid):
+        sid = cs.get("id")
+        if not sid or sid in seen:
+            continue
+        text = read_log(folder, sid)
+        if text is not None:
+            found.append((sid, text))
+            seen.add(sid)
+
+    log_dir = Path(folder)
+    if log_dir.is_dir():
+        extra_ids = set()
+        for entry in log_dir.iterdir():
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if not name.startswith("chunkstore"):
+                continue
+            if name.endswith(".log.gz"):
+                sid = name[:-7]
+            elif name.endswith(".log"):
+                sid = name[:-4]
+            else:
+                continue
+            if sid and sid not in seen:
+                extra_ids.add(sid)
+        for sid in sorted(extra_ids, key=_natural_sort_key):
+            text = read_log(folder, sid)
+            if text is not None:
+                found.append((sid, text))
+                seen.add(sid)
+    return found
+
+
 def dynamic_metrics(grid, folder, start="00:00:00", end="99:99:99"):
-    """Parse dynamic meshing metrics from coordinator, chunkstore, sim, and proxy logs in [start, end].
+    """Parse dynamic meshing metrics from coordinator, all chunkstore shards, sim, and proxy logs in [start, end].
 
     Returns a dict with: activeCells, standbySims, loadedChunks (per-sim dict), loadedChunksTotal, loadedChunksMax,
     cellMigrations, cutoverMs (list + p50/p95/max), chunkStoreCommitP99Ms, staleEpochCount (and by-source/lines),
-    proxyConnectedClients, plus failed=True whenever staleEpochCount > 0."""
+    walBytesMax, walCheckpoints, walEscalations, chunkstoreShards, proxyConnectedClients,
+    plus failed=True whenever staleEpochCount > 0."""
     is_dyn = mesh.is_dynamic(grid)
     coord = grid.get("coordinator") or {}
-    cs = grid.get("chunkstore") or {}
     coord_id = coord.get("id")
-    cs_id = cs.get("id")
 
-    # Locate coordinator and chunkstore logs (also detect conventional filenames even on an untagged plan).
+    # Locate coordinator and all chunkstore shard logs (also detect conventional filenames even on an untagged plan).
     coord_text = None
     for cand in ([coord_id] if coord_id else []) + ["coordinator", "coord-1"]:
         t = read_log(folder, cand)
@@ -573,18 +614,15 @@ def dynamic_metrics(grid, folder, start="00:00:00", end="99:99:99"):
             coord_id = cand
             coord_text = t
             break
-    cs_text = None
-    for cand in ([cs_id] if cs_id else []) + ["chunkstore", "chunkstore-1"]:
-        t = read_log(folder, cand)
-        if t is not None:
-            cs_id = cand
-            cs_text = t
-            break
 
     sims = list(grid.get("sims") or [s for s in grid.get("servers") or [] if s.get("role") != "proxy" and not s.get("default")])
     proxies = list(grid.get("proxies") or [s for s in grid.get("servers") or [] if s.get("role") == "proxy"])
+    exclude = {s["id"] for s in sims + proxies}
+    if coord_id:
+        exclude.add(coord_id)
+    cs_logs = _discover_chunkstore_logs(grid, folder, exclude_ids=exclude)
 
-    present = is_dyn or coord_text is not None or cs_text is not None
+    present = is_dyn or coord_text is not None or bool(cs_logs)
     active_cells = None
     active_cells_max = None
     standby_sims = None
@@ -598,6 +636,10 @@ def dynamic_metrics(grid, folder, start="00:00:00", end="99:99:99"):
     stale_lines = []
     coord_migrations = 0
     sim_migrations = 0
+    wal_bytes_max = None
+    wal_checkpoints = 0
+    wal_escalations = 0
+    chunkstore_shards = {}
 
     def note_stale(source_id, parsed):
         if parsed["staleEpochCount"] > 0:
@@ -615,11 +657,24 @@ def dynamic_metrics(grid, folder, start="00:00:00", end="99:99:99"):
         cutover_ms.extend(cp["cutoverMs"])
         note_stale(coord_id, cp)
 
-    if cs_text is not None:
+    for cs_sid, cs_text in cs_logs:
         csp = mesh.parse_dynamic_log(cs_text, role="chunkstore", start=start, end=end)
         commit_p99_samples.extend(csp["commitP99Samples"])
         commit_single_samples.extend(csp["commitSingleSamples"])
-        note_stale(cs_id, csp)
+        note_stale(cs_sid, csp)
+        if csp["walBytesMax"] is not None:
+            wal_bytes_max = csp["walBytesMax"] if wal_bytes_max is None else max(wal_bytes_max, csp["walBytesMax"])
+        if csp["walCheckpoints"] is not None:
+            wal_checkpoints += csp["walCheckpoints"]
+        if csp["walEscalations"] is not None:
+            wal_escalations += csp["walEscalations"]
+        chunkstore_shards[cs_sid] = {
+            "chunkStoreCommitP99Ms": csp["chunkStoreCommitP99Ms"],
+            "staleEpochCount": csp["staleEpochCount"],
+            "walBytesMax": csp["walBytesMax"],
+            "walCheckpoints": csp["walCheckpoints"],
+            "walEscalations": csp["walEscalations"],
+        }
 
     for sim in sims:
         sid = sim["id"]
@@ -693,6 +748,10 @@ def dynamic_metrics(grid, folder, start="00:00:00", end="99:99:99"):
         "cutoverMsMax": round(max(cutover_ms), 2) if cutover_ms else None,
         "chunkStoreCommitP99Ms": commit_p99,
         "chunkStoreCommitP99Samples": commit_p99_samples,
+        "chunkstoreShards": chunkstore_shards,
+        "walBytesMax": wal_bytes_max,
+        "walCheckpoints": wal_checkpoints,
+        "walEscalations": wal_escalations,
         "staleEpochCount": stale_total,
         "staleEpochBySource": stale_by_source,
         "staleEpochLines": stale_lines[:50],
@@ -718,7 +777,19 @@ def dynamic_report(dyn):
     else:
         out.append(f"- **cellMigrations**: {dyn['cellMigrations']:,}; **cutoverMs**: no samples in window")
     commit_s = f"{dyn['chunkStoreCommitP99Ms']} ms" if dyn["chunkStoreCommitP99Ms"] is not None else "n/a"
-    out.append(f"- **chunkStoreCommitP99Ms**: {commit_s}")
+    shards = dyn.get("chunkstoreShards") or {}
+    if len(shards) > 1:
+        shard_p99 = ", ".join(
+            f"{sid} {info['chunkStoreCommitP99Ms']} ms" if info.get("chunkStoreCommitP99Ms") is not None else f"{sid} n/a"
+            for sid, info in sorted(shards.items(), key=lambda kv: _natural_sort_key(kv[0]))
+        )
+        out.append(f"- **chunkStoreCommitP99Ms**: {commit_s} ({len(shards)} shards: {shard_p99})")
+    else:
+        out.append(f"- **chunkStoreCommitP99Ms**: {commit_s}")
+    if dyn.get("walBytesMax") is not None or dyn.get("walCheckpoints") or dyn.get("walEscalations"):
+        wal_max_s = f"{dyn['walBytesMax']:,} B" if dyn.get("walBytesMax") is not None else "n/a"
+        out.append(f"- **chunkStore WAL**: `walBytesMax` {wal_max_s}, `walCheckpoints` {dyn.get('walCheckpoints', 0):,}, "
+                   f"`walEscalations` {dyn.get('walEscalations', 0):,}")
     if dyn["staleEpochCount"] > 0:
         sources = ", ".join(f"{src} {cnt}" for src, cnt in sorted(dyn["staleEpochBySource"].items()))
         out.append(f"- **FAILURE: STALE_EPOCH count (`staleEpochCount`): {dyn['staleEpochCount']:,} (must be 0; {sources})**")
