@@ -1,6 +1,6 @@
 # ck-mc-load
 
-One process, many offline Minecraft **26.3** clients. Each client logs in and moves as a
+One process, many offline Minecraft **26.4** clients. Each client logs in and moves as a
 player's game does. A `seam` or `triangle` bot flies above the last server feet position
 and sends the movement, sprint and arm-swing inputs. A `wander` bot walks on the ground:
 it reads each chunk's heightmap and the blocks around its surface, falls onto it, and rises
@@ -57,13 +57,13 @@ bot needs the items for its role in its hotbar: a server gives it none unless it
 kit for load accounts. Roles, limits and how each action is confirmed are in
 CK-MC-LOAD.md, "Activities".
 
-Packet ids are generated from the deobfuscated 26.3 common jar, and the block states,
+Packet ids are generated from the deobfuscated 26.4 common jar, and the block states,
 items and entity types from the game's own registries:
 
 ```bash
-python3 dump_packet_ids.py --jar /path/to/minecraft-common-deobf-26.3.jar --out include/PacketIds.hpp
+python3 dump_packet_ids.py --jar /path/to/minecraft-common-deobf-26.4.jar --out include/PacketIds.hpp
 S=<a server folder that has started once>
-java -cp "$S/versions/26.3/server-26.3.jar:$(find $S/libraries -name '*.jar' | tr '\n' ':')" \
+java -cp "$S/versions/26.4/server-26.4.jar:$(find $S/libraries -name '*.jar' | tr '\n' ':')" \
      tools/DumpGameIds.java > include/GameIds.hpp
 ```
 

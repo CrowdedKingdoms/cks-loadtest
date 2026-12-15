@@ -332,7 +332,8 @@ def pct(values, q):
 def read_window(grid, folder, start, end):
     """Every server's part of the window: {id: row or None}, and the lists of lines under the pace and over the
     p95 line, as (at, id, tps, p95, longest, players, why)."""
-    places = {s["id"]: ("default" if s.get("default") else None) for s in grid["servers"]}
+    places = {s["id"]: ("default" if s.get("default") else s.get("role") if mesh.is_dynamic(grid) else None)
+              for s in grid["servers"]}
     near = mesh.neighbours(grid)
     for sid, beside in near.items():
         lines = sum(1 for side in ("west", "east", "north", "south") if beside.get(side))
@@ -552,13 +553,191 @@ def rounds_report(script, folder, grid, start, end, every=56):
     return out, lines
 
 
-def report(grid, rows, under, over, stopped, start, end, rounds=None, record=None):
+def dynamic_metrics(grid, folder, start="00:00:00", end="99:99:99"):
+    """Parse dynamic meshing metrics from coordinator, chunkstore, sim, and proxy logs in [start, end].
+
+    Returns a dict with: activeCells, standbySims, loadedChunks (per-sim dict), loadedChunksTotal, loadedChunksMax,
+    cellMigrations, cutoverMs (list + p50/p95/max), chunkStoreCommitP99Ms, staleEpochCount (and by-source/lines),
+    proxyConnectedClients, plus failed=True whenever staleEpochCount > 0."""
+    is_dyn = mesh.is_dynamic(grid)
+    coord = grid.get("coordinator") or {}
+    cs = grid.get("chunkstore") or {}
+    coord_id = coord.get("id")
+    cs_id = cs.get("id")
+
+    # Locate coordinator and chunkstore logs (also detect conventional filenames even on an untagged plan).
+    coord_text = None
+    for cand in ([coord_id] if coord_id else []) + ["coordinator", "coord-1"]:
+        t = read_log(folder, cand)
+        if t is not None:
+            coord_id = cand
+            coord_text = t
+            break
+    cs_text = None
+    for cand in ([cs_id] if cs_id else []) + ["chunkstore", "chunkstore-1"]:
+        t = read_log(folder, cand)
+        if t is not None:
+            cs_id = cand
+            cs_text = t
+            break
+
+    sims = list(grid.get("sims") or [s for s in grid.get("servers") or [] if s.get("role") != "proxy" and not s.get("default")])
+    proxies = list(grid.get("proxies") or [s for s in grid.get("servers") or [] if s.get("role") == "proxy"])
+
+    present = is_dyn or coord_text is not None or cs_text is not None
+    active_cells = None
+    active_cells_max = None
+    standby_sims = None
+    standby_sims_min = None
+    loaded_chunks = {}
+    proxy_clients = {}
+    cutover_ms = []
+    commit_p99_samples = []
+    commit_single_samples = []
+    stale_by_source = {}
+    stale_lines = []
+    coord_migrations = 0
+    sim_migrations = 0
+
+    def note_stale(source_id, parsed):
+        if parsed["staleEpochCount"] > 0:
+            stale_by_source[source_id] = stale_by_source.get(source_id, 0) + parsed["staleEpochCount"]
+            for line in parsed["staleEpochLines"]:
+                stale_lines.append(f"{source_id}: {line}")
+
+    if coord_text is not None:
+        cp = mesh.parse_dynamic_log(coord_text, role="coordinator", start=start, end=end)
+        active_cells = cp["activeCells"]
+        active_cells_max = cp["activeCellsMax"]
+        standby_sims = cp["standbySims"]
+        standby_sims_min = cp["standbySimsMin"]
+        coord_migrations = cp["cellMigrations"]
+        cutover_ms.extend(cp["cutoverMs"])
+        note_stale(coord_id, cp)
+
+    if cs_text is not None:
+        csp = mesh.parse_dynamic_log(cs_text, role="chunkstore", start=start, end=end)
+        commit_p99_samples.extend(csp["commitP99Samples"])
+        commit_single_samples.extend(csp["commitSingleSamples"])
+        note_stale(cs_id, csp)
+
+    for sim in sims:
+        sid = sim["id"]
+        text = read_log(folder, sid)
+        if text is None:
+            continue
+        sp = mesh.parse_dynamic_log(text, role="sim", start=start, end=end)
+        if sp["loadedChunks"] is not None:
+            loaded_chunks[sid] = sp["loadedChunks"]
+        if sp["activeCells"] is not None or sp["standbySims"] is not None or sp["cellMigrations"] or sp["cutoverMs"] or sp["staleEpochCount"]:
+            present = True
+        if active_cells is None and sp["activeCells"] is not None:
+            active_cells = sp["activeCells"]
+            active_cells_max = sp["activeCellsMax"]
+        if standby_sims is None and sp["standbySims"] is not None:
+            standby_sims = sp["standbySims"]
+            standby_sims_min = sp["standbySimsMin"]
+        sim_migrations += sp["cellMigrations"]
+        cutover_ms.extend(sp["cutoverMs"])
+        commit_p99_samples.extend(sp["commitP99Samples"])
+        commit_single_samples.extend(sp["commitSingleSamples"])
+        note_stale(sid, sp)
+
+    for proxy in proxies:
+        pid = proxy["id"]
+        text = read_log(folder, pid)
+        if text is None:
+            continue
+        pp = mesh.parse_dynamic_log(text, role="proxy", start=start, end=end)
+        if pp["proxyConnectedClients"] is not None:
+            proxy_clients[pid] = pp["proxyConnectedClients"]
+        note_stale(pid, pp)
+
+    if active_cells is None and is_dyn:
+        active_cells = len((grid.get("sim_pool") or {}).get("active") or [])
+        active_cells_max = active_cells
+    if standby_sims is None and is_dyn:
+        standby_sims = len((grid.get("sim_pool") or {}).get("standby") or [])
+        standby_sims_min = standby_sims
+
+    cell_migrations = coord_migrations if coord_migrations else sim_migrations
+    if cell_migrations == 0 and cutover_ms:
+        cell_migrations = len(cutover_ms)
+
+    if commit_p99_samples:
+        commit_p99 = round(max(commit_p99_samples), 2)
+    elif commit_single_samples:
+        commit_p99 = round(pct(commit_single_samples, 0.99), 2)
+    else:
+        commit_p99 = None
+
+    stale_total = sum(stale_by_source.values())
+    failures = []
+    if stale_total > 0:
+        sources = ", ".join(f"{src}={cnt}" for src, cnt in sorted(stale_by_source.items()))
+        failures.append(f"STALE_EPOCH violation: staleEpochCount={stale_total} (must be 0; sources: {sources})")
+
+    return {
+        "present": present,
+        "activeCells": active_cells or 0,
+        "activeCellsMax": active_cells_max or 0,
+        "standbySims": standby_sims or 0,
+        "standbySimsMin": standby_sims_min if standby_sims_min is not None else (standby_sims or 0),
+        "loadedChunks": loaded_chunks,
+        "loadedChunksTotal": sum(loaded_chunks.values()),
+        "loadedChunksMax": max(loaded_chunks.values(), default=0),
+        "cellMigrations": cell_migrations,
+        "cutoverMs": cutover_ms,
+        "cutoverMsP50": round(pct(cutover_ms, 0.5), 2) if cutover_ms else None,
+        "cutoverMsP95": round(pct(cutover_ms, 0.95), 2) if cutover_ms else None,
+        "cutoverMsMax": round(max(cutover_ms), 2) if cutover_ms else None,
+        "chunkStoreCommitP99Ms": commit_p99,
+        "chunkStoreCommitP99Samples": commit_p99_samples,
+        "staleEpochCount": stale_total,
+        "staleEpochBySource": stale_by_source,
+        "staleEpochLines": stale_lines[:50],
+        "proxyConnectedClients": proxy_clients,
+        "proxyConnectedClientsTotal": sum(proxy_clients.values()),
+        "failed": bool(failures),
+        "failures": failures,
+    }
+
+
+def dynamic_report(dyn):
+    """Markdown section for dynamic meshing metrics; flags any staleEpochCount > 0 as a failure."""
+    out = ["\n### Dynamic meshing\n"]
+    chunks_detail = ", ".join(f"{sid} {cnt:,}" for sid, cnt in sorted(dyn["loadedChunks"].items())) or "none"
+    proxy_detail = ", ".join(f"{pid} {cnt:,}" for pid, cnt in sorted(dyn["proxyConnectedClients"].items())) or "none"
+    out.append(f"- **activeCells**: {dyn['activeCells']:,} (max {dyn['activeCellsMax']:,}); "
+               f"**standbySims**: {dyn['standbySims']:,} (min {dyn['standbySimsMin']:,})")
+    out.append(f"- **loadedChunks**: total {dyn['loadedChunksTotal']:,}, max per sim {dyn['loadedChunksMax']:,} ({chunks_detail})")
+    out.append(f"- **proxyConnectedClients**: total {dyn['proxyConnectedClientsTotal']:,} ({proxy_detail})")
+    if dyn["cutoverMs"]:
+        out.append(f"- **cellMigrations**: {dyn['cellMigrations']:,}; "
+                   f"**cutoverMs**: {len(dyn['cutoverMs'])} sample(s), p50 {dyn['cutoverMsP50']} ms, p95 {dyn['cutoverMsP95']} ms, max {dyn['cutoverMsMax']} ms")
+    else:
+        out.append(f"- **cellMigrations**: {dyn['cellMigrations']:,}; **cutoverMs**: no samples in window")
+    commit_s = f"{dyn['chunkStoreCommitP99Ms']} ms" if dyn["chunkStoreCommitP99Ms"] is not None else "n/a"
+    out.append(f"- **chunkStoreCommitP99Ms**: {commit_s}")
+    if dyn["staleEpochCount"] > 0:
+        sources = ", ".join(f"{src} {cnt}" for src, cnt in sorted(dyn["staleEpochBySource"].items()))
+        out.append(f"- **FAILURE: STALE_EPOCH count (`staleEpochCount`): {dyn['staleEpochCount']:,} (must be 0; {sources})**")
+        for line in dyn["staleEpochLines"][:20]:
+            out.append(f"  - `{line}`")
+    else:
+        out.append("- **STALE_EPOCH count (`staleEpochCount`)**: 0 (PASS)")
+    return out
+
+
+def report(grid, rows, under, over, stopped, start, end, rounds=None, record=None, dynamic=None):
     """The window as markdown lines. `record` is the run's run.json, for what the payload asked of a switch."""
     out = []
     game = {sid: r for sid, r in rows.items() if r and r["place"] != "default"}
     silent = [sid for sid, r in rows.items() if r is None]
     out.append(f"## {start} to {end}: {len(game)} game servers read (no meter line in the window: {', '.join(silent) or 'none'})\n")
     if not game:
+        if dynamic and dynamic.get("present"):
+            out.extend(dynamic_report(dynamic))
         return out
     clean = [sid for sid, r in game.items() if not r["under"] and not r["over"]]
     missed = sorted(((sid, r) for sid, r in game.items() if r["under"] or r["over"]), key=lambda item: -(item[1]["under"] + item[1]["over"]))
@@ -894,6 +1073,8 @@ def report(grid, rows, under, over, stopped, start, end, rounds=None, record=Non
         share = [r["stepPct"] for r in part if r["stepPct"] is not None]
         out.append(f"| {place} | {len(part)} | {players:.1f} | {sum(r['tick'] for r in part) / len(part):.2f} | {busy:.2f} | {busy / max(1e-9, players):.3f} | {min(r['lowest'] for r in part)} | "
                    f"{pct([r['p95Median'] for r in part], 0.5)}, {max(r['p95Worst'] for r in part)} | " + (f"{pct(share, 0.5):.1f}, {min(share):.1f} ({len(share)} with timed ticks)" if share else "no timed tick") + " |")
+    if dynamic and dynamic.get("present"):
+        out.extend(dynamic_report(dynamic))
     return out
 
 
@@ -909,10 +1090,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     grid = mesh.load(args.run)
     rows, under, over, stopped = read_window(grid, args.logs, args.start, args.end)
+    dyn = dynamic_metrics(grid, args.logs, args.start, args.end)
     rounds = lines = None
     if args.seam_rounds:
         rounds, lines = rounds_report(args.seam_rounds, args.logs, grid, args.start, args.end)
-    print("\n".join(report(grid, rows, under, over, stopped, args.start, args.end, rounds, mesh.run_record(args.run))))
+    print("\n".join(report(grid, rows, under, over, stopped, args.start, args.end, rounds, mesh.run_record(args.run), dynamic=dyn)))
     if lines:
         print("\n### The rings' rounds, a watched block a line (tools/seam-rounds.py)\n\n```\n" + "\n".join(lines) + "\n```")
     if args.fleet_watch:
@@ -925,9 +1107,16 @@ def main(argv=None):
             result = subprocess.run([sys.executable, args.fleet_watch, tmp, args.start, args.end], capture_output=True, text=True, timeout=1800)
         print("\n### Fleet sessions, by the fleet agent's own script\n\n" + (result.stdout.strip() or f"(it printed nothing; exit {result.returncode}: {result.stderr.strip()[-300:]})"))
     if args.json:
-        Path(args.json).write_text(json.dumps({"from": args.start, "to": args.end, "rows": rows, "under": under, "over": over, "stopped": stopped, "rounds": rounds}, indent=1))
+        payload_out = {"from": args.start, "to": args.end, "rows": rows, "under": under, "over": over, "stopped": stopped, "rounds": rounds}
+        if dyn["present"]:
+            payload_out["dynamic"] = dyn
+        Path(args.json).write_text(json.dumps(payload_out, indent=1))
+    if dyn["failed"]:
+        for msg in dyn["failures"]:
+            print(f"holdlog: FAILURE: {msg}", file=sys.stderr)
+        return 1
     game = [r for r in rows.values() if r and r["place"] != "default"]
-    return 0 if game else 1
+    return 0 if (game or dyn["present"]) else 1
 
 
 if __name__ == "__main__":

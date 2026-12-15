@@ -3165,6 +3165,15 @@ def test_managed_players_guard():
             seen.extend(said + [repr(state)])
             check(said[0] == "deleting 1 managed player(s) of organization 84056495811584 on dev (ck.dev.crowdedkingdoms.com)" and recorder.asked[-1] == ("https://ck.dev.crowdedkingdoms.com/graphql", True),
                   f"a runner's own call with dev's origin goes on as it did (the recorded procedure of 2026-12-06), and says its first line: {said}")
+            # Explicit --tier test works ONLY with test's origin, and prod is refused even when passed explicitly.
+            code, out, err = run("count", "--secrets-env", str(secrets(tmp, "https://ck.test.crowdedkingdoms.com")), *window, "--tier", "test")
+            check(code == 0 and out.startswith("on test (ck.test.crowdedkingdoms.com), organization 84056495811584: 1 of"), f"--tier test counts on test: {code} {out} {err}")
+            code, out, err = run("count", "--secrets-env", str(secrets(tmp, "https://ck.prod.crowdedkingdoms.com")), *window, "--tier", "prod")
+            check(code == 3 and "REFUSED:" in err, f"prod is always refused even with --tier prod: {code} {err}")
+            check(refused(mesh.place_origin, "https://ck.prod.crowdedkingdoms.com", "prod.env", target_tier="prod") != "",
+                  "place_origin permanently refuses target_tier='prod'")
+            check(mesh.place_origin("https://ck.test.crowdedkingdoms.com", "test.env", target_tier="test") == {"host": "ck.test.crowdedkingdoms.com", "tier": "test"},
+                  "place_origin accepts test origin when target_tier='test'")
         finally:
             managed_players.OPENER = kept_opener
 
@@ -3512,6 +3521,466 @@ def test_ladder_walk():
             bots.close()
 
 
+def test_dynamic_plan():
+    """plan --dynamic: roles (coordinator, chunkstore, 1..N proxies, active+standby sim pool), local & remote, layout."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "dyn-local"
+        with quiet() as (out, _):
+            mesh.main([
+                "plan", "--dynamic", "--run", str(run), "--name", "dyn-test",
+                "--coordinator-id", "coord-a", "--coordinator-state-dir", str(tmp / "cstate"),
+                "--chunkstore-id", "cs-a", "--chunkstore-data-dir", str(tmp / "csdata"),
+                "--chunkstore-s3-bucket", "ck-test-chunks",
+                "--proxy", "edge-1", "--proxy", "edge-2",
+                "--active-sims", "3", "--standby-sims", "2",
+                "--base-cell-shift", "4", "--max-players", "150",
+                "--max-loaded-chunks", "1024", "--target-mspt", "32.5",
+                "--local-port", "26000",
+            ])
+        check("dyn-test (dynamic):" in out.getvalue() and "s3=ck-test-chunks" in out.getvalue(), f"plan summary: {out.getvalue()}")
+        plan = mesh.load(run)
+        cluster = json.loads((run / "cluster.json").read_text())
+        check(mesh.is_dynamic(plan) and plan["topology"] == "dynamic" and plan["local"] is True, "dynamic local flags")
+        equal((plan["coordinator"]["id"], plan["coordinator"]["port"], plan["coordinator"]["state_dir"], plan["coordinator"]["base_cell_shift"]),
+              ("coord-a", 26000, str(tmp / "cstate"), 4), "coordinator node")
+        equal((plan["chunkstore"]["id"], plan["chunkstore"]["port"], plan["chunkstore"]["data_dir"], plan["chunkstore"]["s3_bucket"]),
+              ("cs-a", 26010, str(tmp / "csdata"), "ck-test-chunks"), "chunkstore node")
+        equal([p["id"] for p in plan["proxies"]], ["edge-1", "edge-2"], "two proxies")
+        equal([s["id"] for s in plan["sim_pool"]["active"]], ["sim-1", "sim-2", "sim-3"], "three active sims")
+        equal([s["id"] for s in plan["sim_pool"]["standby"]], ["standby-1", "standby-2"], "two standby sims")
+        equal((plan["sim_pool"]["base_cell_shift"], plan["sim_pool"]["max_players"],
+               plan["sim_pool"]["max_loaded_chunks"], plan["sim_pool"]["target_mspt"], plan["cell"]),
+              (4, 150, 1024, 32.5, 16), "sim pool policy and cell size (1 << 4 = 16 chunks)")
+        # All local ports distinct
+        ports = [plan["coordinator"]["port"], plan["chunkstore"]["port"]] + [s["port"] for s in plan["servers"]]
+        equal(len(ports), len(set(ports)), f"all local ports distinct: {ports}")
+        # cluster.json reflects all roles and active cell ranges
+        equal((cluster["topology"], cluster["base_cell_shift"], cluster["coordinator"]["id"], cluster["chunkstore"]["s3_bucket"]),
+              ("dynamic", 4, "coord-a", "ck-test-chunks"), "cluster.json dynamic metadata")
+        equal(len(cluster["proxies"]), 2, "cluster.json proxies")
+        equal(len(cluster["servers"]), 5, "cluster.json active + standby sims")
+        check(len(cluster["servers"][0]["ranges"]) == 1 and len(cluster["servers"][0]["cells"]) == 1, "active sim has initial range & cell")
+        equal((cluster["servers"][3]["pool_state"], cluster["servers"][3]["ranges"]), ("standby", []), "standby sim has empty ranges")
+
+        # layout works on dynamic plans (text and --json)
+        with quiet() as (lout, _):
+            mesh.main(["layout", "--run", str(run)])
+        check("coord-a" in lout.getvalue() and "cs-a" in lout.getvalue() and "edge-1" in lout.getvalue() and "warm standby" in lout.getvalue(),
+              f"dynamic layout text: {lout.getvalue()}")
+        with quiet() as (jout, _):
+            mesh.main(["layout", "--run", str(run), "--json"])
+        jdata = json.loads(jout.getvalue())
+        equal((jdata["topology"], len(jdata["proxies"]), len(jdata["sim_pool"]["active"]), len(jdata["sim_pool"]["standby"])),
+              ("dynamic", 2, 3, 2), "dynamic layout --json")
+
+        # Remote dynamic plan with --hosts and explicit --proxy host:port
+        hosts = tmp / "hosts.txt"
+        hosts.write_text("\n".join([
+            "vm-coord 192.0.2.1 100.64.0.1",
+            "vm-cs 192.0.2.2 100.64.0.2",
+            "vm-p1 192.0.2.3 100.64.0.3",
+            "vm-s1 192.0.2.4 100.64.0.4",
+            "vm-s2 192.0.2.5 100.64.0.5",
+            "vm-sb1 192.0.2.6 100.64.0.6",
+        ]) + "\n")
+        rem = tmp / "dyn-remote"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(rem), "--hosts", str(hosts),
+                       "--proxy", "p1", "--proxy", "p2=192.0.2.99:25566@100.64.0.99",
+                       "--active-sims", "2", "--standby-sims", "1"])
+        rplan = mesh.load(rem)
+        equal((rplan["local"], rplan["coordinator"]["ssh"], rplan["chunkstore"]["ssh"],
+               rplan["proxies"][0]["host"], rplan["proxies"][1]["host"], rplan["proxies"][1]["port"], rplan["proxies"][1]["ssh"],
+               rplan["sims"][0]["vm"], rplan["sims"][2]["pool_state"]),
+              (False, "100.64.0.1", "100.64.0.2", "192.0.2.3", "192.0.2.99", 25566, "100.64.0.99", "vm-s1", "standby"),
+              "remote dynamic host placement and explicit proxy endpoint")
+
+        # Validation guards
+        check("base-cell-shift" in str(exits(mesh.main, ["plan", "--dynamic", "--run", str(tmp / "bad1"), "--base-cell-shift", "11"])),
+              "invalid base_cell_shift refused")
+        check("at least 1 proxy" in str(exits(mesh.main, ["plan", "--dynamic", "--run", str(tmp / "bad2"), "--proxies", "0"])),
+              "0 proxies refused")
+        check("needs 6" in str(exits(mesh.main, ["plan", "--dynamic", "--run", str(tmp / "bad3"), "--hosts", str(hosts),
+                                                  "--proxies", "2", "--active-sims", "3", "--standby-sims", "1"])) or
+              "names 6 hosts" in str(exits(mesh.main, ["plan", "--dynamic", "--run", str(tmp / "bad3"), "--hosts", str(hosts),
+                                                        "--proxies", "2", "--active-sims", "3", "--standby-sims", "1"])),
+              "too few hosts refused")
+        check("--cols and --rows are required" in str(exits(mesh.main, ["plan", "--run", str(tmp / "bad4")])),
+              "fixed-grid plan still requires --cols and --rows")
+
+
+def test_dynamic_payload():
+    """payload --dynamic: packages server, coordinator, chunkstore jars, proxy config, sim config, and per-node configs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "dyn"
+        with quiet():
+            mesh.main([
+                "plan", "--dynamic", "--run", str(run), "--name", "dyn-pay",
+                "--proxy", "proxy-1", "--proxy", "proxy-2",
+                "--active-sims", "2", "--standby-sims", "1",
+                "--base-cell-shift", "5", "--max-players", "180",
+                "--max-loaded-chunks", "1600", "--target-mspt", "30",
+            ])
+        (tmp / "api.jar").write_bytes(b"fabric-api")
+        (tmp / "launch.jar").write_bytes(b"fabric-launch")
+        (tmp / "coord.jar").write_bytes(b"coordinator-jar-bytes")
+        (tmp / "cs.jar").write_bytes(b"chunkstore-jar-bytes")
+        mod = fake_jar(tmp / "mod.jar", fleet_config=True, fake_fleet=True, locator=True)
+        base = ["payload", "--dynamic", "--run", str(run), "--mod-jar", str(mod),
+                "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"),
+                "--bots", "10", "--fake"]
+
+        # Missing coordinator/chunkstore jars refused
+        check("--coordinator-jar is required" in str(exits(mesh.main, base + ["--chunkstore-jar", str(tmp / "cs.jar")])),
+              "missing --coordinator-jar refused")
+        check("--chunkstore-jar is required" in str(exits(mesh.main, base + ["--coordinator-jar", str(tmp / "coord.jar")])),
+              "missing --chunkstore-jar refused")
+        # --dynamic on a fixed-grid plan refused
+        fixed_run, _ = local_mesh(tmp / "fixed")
+        check("requires a dynamic plan" in str(exits(mesh.main, [
+            "payload", "--dynamic", "--run", str(fixed_run), "--mod-jar", str(mod),
+            "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"),
+            "--coordinator-jar", str(tmp / "coord.jar"), "--chunkstore-jar", str(tmp / "cs.jar"), "--fake",
+        ])), "--dynamic refused on fixed-grid plan")
+
+        with quiet():
+            mesh.main(base + ["--coordinator-jar", str(tmp / "coord.jar"), "--chunkstore-jar", str(tmp / "cs.jar"),
+                              "--coordinator-xmx", "512M", "--chunkstore-xmx", "1536M", "--proxy-xmx", "768M"])
+        pay = run / "payload"
+        check((pay / "mods" / "crowdycraft-server.jar").is_file(), "server mod jar packaged")
+        check((pay / "coordinator" / "crowdycraft-coordinator.jar").read_bytes() == b"coordinator-jar-bytes", "coordinator jar packaged")
+        check((pay / "chunkstore" / "crowdycraft-chunkstore.jar").read_bytes() == b"chunkstore-jar-bytes", "chunkstore jar packaged")
+
+        proxy_cfg = json.loads((pay / "config" / "crowdedkingdoms-proxy.json").read_text())
+        sim_cfg = json.loads((pay / "config" / "crowdedkingdoms-sim.json").read_text())
+        equal((proxy_cfg["cluster"]["role"], proxy_cfg["cluster"]["coordinator"], proxy_cfg["cluster"]["coordinatorId"],
+               proxy_cfg["cluster"]["fleetSession"], "chunkStore" in proxy_cfg["cluster"]),
+              ("proxy", "127.0.0.1:25700", "coord-1", False, False), "proxy config role, coordinator, no fleet session, no chunkStore")
+        equal((sim_cfg["cluster"]["role"], sim_cfg["cluster"]["coordinator"], sim_cfg["cluster"]["chunkStore"],
+               sim_cfg["cluster"]["baseCellShift"], sim_cfg["cluster"]["maxPlayers"],
+               sim_cfg["cluster"]["maxLoadedChunks"], sim_cfg["cluster"]["targetMspt"]),
+              ("sim", "127.0.0.1:25700", "127.0.0.1:25710", 5, 180, 1600, 30.0), "sim config role, coordinator, chunkStore, and pool policy")
+
+        # Per-node configs exist for every proxy and sim
+        for nid, want_role in (("proxy-1", "proxy"), ("proxy-2", "proxy"), ("sim-1", "sim"), ("sim-2", "sim"), ("standby-1", "sim")):
+            ncfg = json.loads((pay / "config" / "nodes" / f"{nid}.json").read_text())
+            equal((ncfg["cluster"]["role"], ncfg["cluster"]["serverId"]), (want_role, nid), f"node config for {nid}")
+        equal(json.loads((pay / "config" / "nodes" / "standby-1.json").read_text())["cluster"]["poolState"], "standby", "standby poolState")
+
+        # payload.tar contains all jars and configs
+        tar_list = subprocess.run(["tar", "-tf", str(run / "payload.tar")], capture_output=True, text=True, check=True).stdout
+        for member in ("coordinator/crowdycraft-coordinator.jar", "chunkstore/crowdycraft-chunkstore.jar",
+                       "config/crowdedkingdoms-proxy.json", "config/crowdedkingdoms-sim.json", "config/nodes/proxy-1.json"):
+            check(member in tar_list, f"{member} in payload.tar")
+
+        record = mesh.run_record(run)
+        equal((record["mesh"]["topology"], record["mesh"]["proxies"], record["mesh"]["activeSims"], record["mesh"]["standbySims"],
+               record["coordinatorJar"]["file"], record["chunkstoreJar"]["file"]),
+              ("dynamic", 2, 2, 1, "coord.jar", "cs.jar"), "run.json records dynamic topology and jar digests")
+        check("CROWDY" not in json.dumps(record) and "secret" not in json.dumps(record).lower(), "no secret in run.json")
+
+
+def test_dynamic_up_down():
+    """Dynamic up/down dependency order (Coordinator -> Chunk Store -> Sim Pool -> Proxies, and reverse for down)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        hosts = tmp / "hosts.txt"
+        hosts.write_text("\n".join([
+            "vm-coord 192.0.2.1 100.64.0.1",
+            "vm-cs 192.0.2.2 100.64.0.2",
+            "vm-p1 192.0.2.3 100.64.0.3",
+            "vm-s1 192.0.2.4 100.64.0.4",
+            "vm-sb1 192.0.2.5 100.64.0.5",
+        ]) + "\n")
+        run = tmp / "dyn-rem"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(run), "--hosts", str(hosts),
+                       "--chunkstore-s3-bucket", "ck-bucket", "--proxy", "proxy-1", "--active-sims", "1", "--standby-sims", "1"])
+        plan = mesh.load(run)
+        equal([stage for stage, _ in mesh.dynamic_start_stages(plan)], ["coordinator", "chunkstore", "sim", "proxy"],
+              "start stages strictly Coordinator -> Chunk Store -> Sim Pool -> Proxies")
+        equal([stage for stage, _ in mesh.dynamic_stop_stages(plan)], ["proxy", "sim", "chunkstore", "coordinator"],
+              "stop stages strictly Proxies -> Sim Pool -> Chunk Store -> Coordinator")
+
+        # Build a dynamic payload and test remote up/down via mocked Tailscale SSH
+        (tmp / "api.jar").write_bytes(b"a")
+        (tmp / "launch.jar").write_bytes(b"l")
+        (tmp / "coord.jar").write_bytes(b"c")
+        (tmp / "cs.jar").write_bytes(b"s")
+        mod = fake_jar(tmp / "mod.jar", fleet_config=True, fake_fleet=True, locator=True)
+        with quiet():
+            mesh.main(["payload", "--dynamic", "--run", str(run), "--mod-jar", str(mod),
+                       "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"),
+                       "--coordinator-jar", str(tmp / "coord.jar"), "--chunkstore-jar", str(tmp / "cs.jar"), "--fake"])
+
+        up_order, up_scripts = [], {}
+        down_order, down_cmds = [], {}
+        kept_ssh = mesh.ssh
+
+        def fake_up_ssh(node, command, timeout=120, input=None):
+            up_order.append((node["role"], node["id"]))
+            up_scripts[node["id"]] = input or command
+            return "started\n"
+
+        def fake_down_ssh(node, command, timeout=120, input=None):
+            down_order.append((node["role"], node["id"]))
+            down_cmds[node["id"]] = command
+            return "stopped\n"
+
+        # Test remote up (--restart-only skips tar subprocess so SSH mock captures everything cleanly)
+        mesh.ssh = fake_up_ssh
+        try:
+            with quiet() as (out, _):
+                mesh.main(["up", "--run", str(run), "--restart-only"])
+        finally:
+            mesh.ssh = kept_ssh
+
+        role_seq = [r for r, _ in up_order]
+        equal(role_seq, ["coordinator", "chunkstore", "sim", "sim", "proxy"], f"remote up executed in dependency order: {up_order}")
+        check("EnvironmentFile=/opt/mc-mesh/coord-1/crowdy.env" in up_scripts["coord-1"]
+              and "--base-shift 5" in up_scripts["coord-1"] and "CROWDY_CLUSTER_SECRET" not in up_scripts["coord-1"],
+              "coordinator unit uses EnvironmentFile and --base-shift without secret in ExecStart")
+        check("EnvironmentFile=/opt/mc-mesh/chunkstore-1/crowdy.env" in up_scripts["chunkstore-1"]
+              and "--s3-bucket ck-bucket" in up_scripts["chunkstore-1"],
+              "chunkstore unit uses EnvironmentFile and --s3-bucket")
+        check("-Dcrowdedkingdoms.server.clusterRole=sim" in up_scripts["sim-1"]
+              and "-Dcrowdedkingdoms.server.chunkStore=192.0.2.2:25710" in up_scripts["sim-1"]
+              and "cp config/nodes/sim-1.json config/crowdedkingdoms-server.json" in up_scripts["sim-1"],
+              "sim unit passes clusterRole=sim, chunkStore, and installs node config")
+        check("-Dcrowdedkingdoms.server.role=proxy" in up_scripts["proxy-1"]
+              and "-Dcrowdedkingdoms.server.clusterRole=proxy" in up_scripts["proxy-1"]
+              and "-Dcrowdedkingdoms.server.coordinator=192.0.2.1:25700" in up_scripts["proxy-1"]
+              and "cp config/nodes/proxy-1.json config/crowdedkingdoms-server.json" in up_scripts["proxy-1"],
+              "proxy unit passes role=proxy, coordinator, and installs proxy node config")
+
+        # Test remote down in reverse dependency order
+        mesh.ssh = fake_down_ssh
+        try:
+            with quiet() as (out, _):
+                mesh.main(["down", "--run", str(run), "--wait", "20"])
+        finally:
+            mesh.ssh = kept_ssh
+        equal([r for r, _ in down_order], ["proxy", "sim", "sim", "chunkstore", "coordinator"],
+              f"remote down executed in reverse dependency order: {down_order}")
+        check("console stop" in down_cmds["proxy-1"] and "console stop" in down_cmds["sim-1"], "proxies and sims get console stop")
+        check("console stop" not in down_cmds["coord-1"] and "console stop" not in down_cmds["chunkstore-1"]
+              and "systemctl stop mc-mesh-coord-1" in down_cmds["coord-1"], "coordinator and chunkstore stop via systemd directly")
+
+        # Test local dynamic up AND down with a stub `java` on PATH:
+        # verifies Coordinator -> Chunk Store -> Sim Pool -> Proxies startup order, env secret delivery (never argv),
+        # node config installation, and reverse shutdown order (Proxies -> Sim Pool -> Chunk Store -> Coordinator).
+        lrun = tmp / "dyn-loc"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(lrun), "--proxy", "proxy-1", "--active-sims", "1", "--standby-sims", "0",
+                       "--local-port", "26200"])
+        with quiet():
+            mesh.main(["payload", "--dynamic", "--run", str(lrun), "--mod-jar", str(mod),
+                       "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"),
+                       "--coordinator-jar", str(tmp / "coord.jar"), "--chunkstore-jar", str(tmp / "cs.jar"), "--fake"])
+        lplan = mesh.load(lrun)
+        start_log = tmp / "start_order.log"
+        stop_log = tmp / "stop_order.log"
+        env_log = tmp / "env_check.log"
+        fake_bin = tmp / "fakebin"
+        fake_bin.mkdir()
+        fake_java = fake_bin / "java"
+        fake_java.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, sys, time\n"
+            "argv = ' '.join(sys.argv[1:])\n"
+            "if 'crowdycraft-coordinator.jar' in argv:\n"
+            "    role = 'coordinator'\n"
+            "    print('CrowdyCraft Coordinator listening on 127.0.0.1:26200', flush=True)\n"
+            "elif 'crowdycraft-chunkstore.jar' in argv:\n"
+            "    role = 'chunkstore'\n"
+            "    print('CrowdyCraft ChunkStore listening on 127.0.0.1:26210', flush=True)\n"
+            "elif 'clusterRole=proxy' in argv:\n"
+            "    role = 'proxy'\n"
+            "    print('[12:00:00] [Server thread/INFO]: Done (0.1s)!', flush=True)\n"
+            "    print(\"[12:00:01] [Server thread/INFO]: Crowded Kingdoms proxy 'proxy-1': active\", flush=True)\n"
+            "else:\n"
+            "    role = 'sim'\n"
+            "    print('[12:00:00] [Server thread/INFO]: Done (0.1s)!', flush=True)\n"
+            "    print('[12:00:01] [Server thread/INFO]: Crowded Kingdoms meter: tps=20.0 msptAvg=1.0 msptP95=1.5 msptMax=2.0 players=0 links=0 heapMB=200', flush=True)\n"
+            f"open({str(start_log)!r}, 'a').write(role + '\\n')\n"
+            f"open({str(env_log)!r}, 'a').write(f'{{role}}:env={{bool(os.environ.get(\"CROWDY_CLUSTER_SECRET\"))}}:argv={{\"CROWDY_CLUSTER_SECRET\" in argv}}\\n')\n"
+            "def h(s, f):\n"
+            f"    open({str(stop_log)!r}, 'a').write(role + '\\n')\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, h)\n"
+            "while True: time.sleep(0.1)\n"
+        )
+        fake_java.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        old_popen = subprocess.Popen
+        spawned = []
+
+        def tracked_popen(*pargs, **pkwargs):
+            proc = old_popen(*pargs, **pkwargs)
+            if pargs and isinstance(pargs[0], list) and pargs[0] and pargs[0][0] == "java":
+                spawned.append(proc)
+                threading.Thread(target=proc.wait, daemon=True).start()
+            return proc
+
+        os.environ["PATH"] = f"{fake_bin}:{old_path}"
+        subprocess.Popen = tracked_popen
+        try:
+            with quiet():
+                mesh.main(["up", "--run", str(lrun)])
+            equal(start_log.read_text().splitlines(), ["coordinator", "chunkstore", "sim", "proxy"],
+                  "local dynamic up started roles in dependency order")
+            env_lines = set(env_log.read_text().splitlines())
+            check("coordinator:env=True:argv=False" in env_lines and "chunkstore:env=True:argv=False" in env_lines,
+                  f"coordinator and chunkstore receive CROWDY_CLUSTER_SECRET via env, never argv: {env_lines}")
+            # Verify each local MC node received its own role config in config/crowdedkingdoms-server.json
+            sim_installed = json.loads((mesh.local_folder(lrun, lplan["sims"][0]) / "config" / "crowdedkingdoms-server.json").read_text())
+            proxy_installed = json.loads((mesh.local_folder(lrun, lplan["proxies"][0]) / "config" / "crowdedkingdoms-server.json").read_text())
+            equal((sim_installed["cluster"]["role"], proxy_installed["cluster"]["role"]), ("sim", "proxy"),
+                  "local dynamic up installs role-specific configs for sim and proxy")
+            with quiet():
+                mesh.main(["down", "--run", str(lrun), "--wait", "5"])
+            for p in spawned:
+                p.wait(timeout=5)
+            equal(stop_log.read_text().splitlines(), ["proxy", "sim", "chunkstore", "coordinator"],
+                  "local dynamic down terminated roles in reverse dependency order")
+        finally:
+            subprocess.Popen = old_popen
+            os.environ["PATH"] = old_path
+            for p in spawned:
+                if p.poll() is None:
+                    p.kill()
+
+
+def test_dynamic_watch():
+    """watch displays dynamic mesh telemetry (active cells, standby count, loaded chunks/sim, commit p99, STALE_EPOCH, proxy clients)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "dyn-watch"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(run), "--proxy", "proxy-1", "--proxy", "proxy-2",
+                       "--active-sims", "2", "--standby-sims", "1"])
+        plan = mesh.load(run)
+        for node in mesh.dynamic_nodes(plan):
+            mesh.local_folder(run, node).mkdir(parents=True, exist_ok=True)
+        (mesh.local_folder(run, plan["coordinator"]) / "server.log").write_text(
+            "[12:00:05] [coord/INFO]: Crowded Kingdoms coordinator: activeCells=6 standbySims=1 cellMigrations=2 cutoverMs=18.4 staleEpochCount=0\n"
+        )
+        (mesh.local_folder(run, plan["chunkstore"]) / "server.log").write_text(
+            "[12:00:06] [cs/INFO]: Crowded Kingdoms chunkstore: commitP99Ms=4.7 staleEpochCount=0\n"
+        )
+        (mesh.local_folder(run, plan["sims"][0]) / "server.log").write_text(
+            meter(tps=20.0, p95=12.0, players=45, feat=late(kept={"chunksNow": 410}), at="12:00:10") + "\n"
+        )
+        (mesh.local_folder(run, plan["sims"][1]) / "server.log").write_text(
+            meter(tps=19.9, p95=14.0, players=55, feat=late(kept={"chunksNow": 520}), at="12:00:10") + "\n"
+        )
+        (mesh.local_folder(run, plan["sims"][2]) / "server.log").write_text(
+            meter(tps=20.0, p95=2.0, players=0, feat=late(kept={"chunksNow": 0}), at="12:00:10") + "\n"
+        )
+        (mesh.local_folder(run, plan["proxies"][0]) / "server.log").write_text(
+            meter(tps=20.0, p95=1.5, players=60, at="12:00:10") + "\n"
+        )
+        (mesh.local_folder(run, plan["proxies"][1]) / "server.log").write_text(
+            "[12:00:10] [Server thread/INFO]: Crowded Kingdoms proxy 'proxy-2': connectedClients=40\n"
+        )
+
+        one = mesh.sample(run, plan)
+        dyn = one["dynamic"]
+        equal((dyn["activeCells"], dyn["standbySims"], dyn["loadedChunks"]["total"], dyn["loadedChunks"]["perSim"],
+               dyn["chunkStoreCommitP99Ms"], dyn["staleEpochCount"], dyn["cellMigrations"], dyn["cutoverMsMax"],
+               dyn["proxyConnectedClients"]["total"], dyn["proxyConnectedClients"]["perProxy"]),
+              (6, 1, 930, {"sim-1": 410, "sim-2": 520, "standby-1": 0}, 4.7, 0, 2, 18.4, 100, {"proxy-1": 60, "proxy-2": 40}),
+              "Sampler extracts all dynamic telemetry fields")
+
+        with quiet() as (out, _):
+            mesh.main(["watch", "--run", str(run)])
+        text = out.getvalue()
+        check("activeCells=6" in text and "standbySims=1" in text and "proxyClients=100" in text
+              and "loadedChunks=930" in text and "sim-1=410" in text and "sim-2=520" in text
+              and "commitP99=4.7 ms" in text and "STALE_EPOCH=0" in text and "FAILURE" not in text,
+              f"watch prints healthy dynamic telemetry:\n{text}")
+
+        # Inject a STALE_EPOCH error in chunkstore log -> watch flags FAILURE
+        with open(mesh.local_folder(run, plan["chunkstore"]) / "server.log", "a") as f:
+            f.write("[12:00:15] [cs/WARN]: Crowded Kingdoms chunkstore: rejected PutChunk from sim-1: STALE_EPOCH (current=4)\n")
+        with quiet() as (out2, _):
+            mesh.main(["watch", "--run", str(run)])
+        check("STALE_EPOCH=1 [FAILURE: STALE_EPOCH > 0]" in out2.getvalue(),
+              f"watch highlights STALE_EPOCH failure:\n{out2.getvalue()}")
+
+
+def test_holdlog_dynamic():
+    """holdlog parses dynamic meshing metrics and fails (exit 1) whenever staleEpochCount > 0."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "dyn-hold"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(run), "--proxy", "proxy-1", "--active-sims", "2", "--standby-sims", "1"])
+        grid = mesh.load(run)
+        logs = tmp / "logs"
+        logs.mkdir()
+        (logs / "coord-1.log").write_text("\n".join([
+            "[11:55:00] [coord/WARN]: out-of-window STALE_EPOCH ignored",
+            "[12:00:00] [coord/INFO]: Crowded Kingdoms coordinator: activeCells=4 standbySims=1 cellMigrations=0 staleEpochCount=0",
+            "[12:00:10] [coord/INFO]: Crowded Kingdoms coordinator: migrated cell (0,0) sim-1 -> sim-2 in 14.5 ms",
+            "[12:00:20] [coord/INFO]: Crowded Kingdoms coordinator: cell migration completed cell=(1,0) cutoverMs=22.0",
+            "[12:00:30] [coord/INFO]: Crowded Kingdoms coordinator: activeCells=6 standbySims=0 cellMigrations=2 staleEpochCount=0",
+        ]) + "\n")
+        (logs / "chunkstore-1.log").write_text("\n".join([
+            "[12:00:05] [cs/INFO]: Crowded Kingdoms chunkstore: commitP99Ms=3.4 staleEpochCount=0",
+            "[12:00:25] [cs/INFO]: Crowded Kingdoms chunkstore: commitP99Ms=5.8 staleEpochCount=0",
+        ]) + "\n")
+        (logs / "sim-1.log").write_text("\n".join([
+            meter(at="12:00:00", players=40, feat=late(kept={"chunksNow": 350})),
+            meter(at="12:00:10", players=42, feat=late(kept={"chunksNow": 380})),
+        ]) + "\n")
+        (logs / "sim-2.log").write_text("\n".join([
+            meter(at="12:00:00", players=38, feat=late(kept={"chunksNow": 420})),
+            meter(at="12:00:10", players=40, feat=late(kept={"chunksNow": 460})),
+        ]) + "\n")
+        (logs / "standby-1.log").write_text(meter(at="12:00:00", players=0, feat=late(kept={"chunksNow": 0})) + "\n")
+        (logs / "proxy-1.log").write_text(meter(at="12:00:10", players=82) + "\n")
+
+        dyn = holdlog.dynamic_metrics(grid, logs, "12:00:00", "12:00:59")
+        equal((dyn["present"], dyn["activeCells"], dyn["activeCellsMax"], dyn["standbySims"], dyn["standbySimsMin"],
+               dyn["loadedChunks"], dyn["loadedChunksTotal"], dyn["loadedChunksMax"],
+               dyn["cellMigrations"], dyn["cutoverMs"], dyn["cutoverMsMax"],
+               dyn["chunkStoreCommitP99Ms"], dyn["staleEpochCount"], dyn["proxyConnectedClientsTotal"], dyn["failed"]),
+              (True, 6, 6, 0, 0, {"sim-1": 380, "sim-2": 460, "standby-1": 0}, 840, 460,
+               2, [14.5, 22.0], 22.0, 5.8, 0, 82, False),
+              "healthy dynamic window metrics (out-of-window STALE_EPOCH excluded, staleEpochCount=0 not miscounted)")
+
+        out_json = tmp / "report.json"
+        with quiet() as (out, err):
+            rc = holdlog.main(["--run", str(run), "--logs", str(logs), "--from", "12:00:00", "--to", "12:00:59", "--json", str(out_json)])
+        equal(rc, 0, f"healthy dynamic holdlog exits 0: {err.getvalue()}")
+        md = out.getvalue()
+        check("### Dynamic meshing" in md and "**activeCells**: 6" in md and "**standbySims**: 0" in md
+              and "**loadedChunks**: total 840" in md and "**cellMigrations**: 2" in md
+              and "**cutoverMs**: 2 sample(s)" in md and "**chunkStoreCommitP99Ms**: 5.8 ms" in md
+              and "**STALE_EPOCH count (`staleEpochCount`)**: 0 (PASS)" in md,
+              f"dynamic markdown report:\n{md[md.find('### Dynamic'):]}")
+        jdata = json.loads(out_json.read_text())
+        equal((jdata["dynamic"]["staleEpochCount"], jdata["dynamic"]["failed"], jdata["dynamic"]["chunkStoreCommitP99Ms"]),
+              (0, False, 5.8), "holdlog --json includes dynamic metrics")
+
+        # Now inject a STALE_EPOCH inside the window -> holdlog MUST flag failure and exit 1!
+        with open(logs / "chunkstore-1.log", "a") as f:
+            f.write("[12:00:28] [cs/ERROR]: BatchPut rejected for sim-1 (0,0): PutStatus.STALE_EPOCH expected=5 got=4\n")
+            f.write("[12:00:29] [cs/ERROR]: PutChunk rejected for sim-1 (0,1): STALE_EPOCH expected=5 got=4\n")
+        dyn_bad = holdlog.dynamic_metrics(grid, logs, "12:00:00", "12:00:59")
+        equal((dyn_bad["staleEpochCount"], dyn_bad["failed"], dyn_bad["staleEpochBySource"]),
+              (2, True, {"chunkstore-1": 2}), "staleEpochCount > 0 sets failed=True and attributes source")
+        with quiet() as (out_bad, err_bad):
+            rc_bad = holdlog.main(["--run", str(run), "--logs", str(logs), "--from", "12:00:00", "--to", "12:00:59"])
+        equal(rc_bad, 1, "holdlog exits 1 when staleEpochCount > 0")
+        check("FAILURE: STALE_EPOCH count (`staleEpochCount`): 2 (must be 0; chunkstore-1 2)" in out_bad.getvalue()
+              and "holdlog: FAILURE: STALE_EPOCH violation: staleEpochCount=2" in err_bad.getvalue(),
+              f"holdlog flags STALE_EPOCH failure in report and stderr:\n{out_bad.getvalue()[-600:]}\nERR:{err_bad.getvalue()}")
+
+
 SECTIONS = {
     "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_switches, test_config_switches, test_hosts, test_bots, test_look, test_boxes, test_watch, test_watch_places,
              test_down, test_remote_stop, test_stage],
@@ -3523,12 +3992,15 @@ SECTIONS = {
 }
 # (Added here and not in the line above it: that line is beside one another open change edits.)
 SECTIONS["holdlog"].append(test_unsaved_record)
+SECTIONS["holdlog"].append(test_holdlog_dynamic)
 SECTIONS["mesh"].append(test_tier_guard)
+SECTIONS["mesh"].extend([test_dynamic_plan, test_dynamic_payload, test_dynamic_up_down, test_dynamic_watch])
 SECTIONS["managed_players"].append(test_managed_players_guard)
 
 
 def main(argv=None):
-    wanted = (sys.argv[1:] if argv is None else argv) or list(SECTIONS)
+    raw = sys.argv[1:] if argv is None else argv
+    wanted = [arg for arg in raw if arg != "--self-test"] or list(SECTIONS)
     failed = 0
     for section in wanted:
         if section not in SECTIONS:

@@ -5,7 +5,7 @@
 // has started once has both: versions/<v>/server-<v>.jar and libraries/):
 //
 //   S=<server folder>
-//   java -cp "$S/versions/26.3/server-26.3.jar:$(find $S/libraries -name '*.jar' | tr '\n' ':')" \
+//   java -cp "$S/versions/26.4/server-26.4.jar:$(find $S/libraries -name '*.jar' | tr '\n' ':')" \
 //        minecraft/cpp/tools/DumpGameIds.java > minecraft/cpp/include/GameIds.hpp
 //
 // Nothing of the game is copied: only names and numbers the protocol itself carries.

@@ -1182,6 +1182,19 @@ or block cache kept from before it holds edits CK no longer has: start those ser
   runs measured servers with mob spawning on, not players fighting mobs. `payload --ground` and the ladder's steps
   are for that.
 
+## Dynamic meshing (`--dynamic`)
+
+`mesh.py`, `holdlog.py`, and `ck-mc-load` (upgraded to Minecraft `26.4`, protocol `778`, deferred login compression)
+support dynamic quadtree meshing topologies alongside fixed grids:
+
+- `mesh.py plan --dynamic`: writes `mesh.json` and `cluster.json` with `coordinator` (`host`/`port`/`state_dir`), `chunkstore` (`host`/`port`/`control_port`/`data_dir`/optional `s3_bucket`), 1..N `--proxy` nodes, and a `sim` pool (`--active-sims`, `--standby-sims`, `--base-cell-shift`, `--max-players`, `--max-loaded-chunks`, `--target-mspt`, `--idle-release-ms`, `--auto-balance`, `--split-players`, `--split-mspt`, `--split-sustained-ms`, `--min-split-dwell-ms`, `--merge-sustained-ms`).
+- `mesh.py payload --dynamic`: packages the server mod jar (with Linux native `crowdy_server.so`), runnable fat JARs `--coordinator-jar` and `--chunkstore-jar` (built via `:coordinator:fatJar` and `:chunkstore:fatJar`), proxy config (`cluster.role="proxy"`, `cluster.coordinator=...`, `cluster.fleetSession=false`), sim config (`cluster.role="sim"`, `cluster.coordinator=...`, `cluster.chunkStore=...`), and per-node configs (`config/nodes/<id>.json`).
+- `mesh.py up` / `down`: starts Coordinator -> Chunk Store (`--control-bind`, `--enable-native-access=ALL-UNNAMED`) -> Sim Pool (`-Dcrowdedkingdoms.server.dynamicLeasing=true`, omitting static `-Dcrowdedkingdoms.server.cluster=...`) -> Proxies in strict dependency order, and stops them in reverse order (Proxies -> Sim Pool -> Chunk Store -> Coordinator), locally or remotely over Tailscale SSH. Automatically strips `CROWDY_COORDINATOR_SECRET` from `crowdy.env` on sim and proxy VMs (least privilege).
+- `mesh.py bots --roam --process-box` + `mesh.py botctl bounds minX minZ maxX maxZ`: connects bots through `proxy-1` (public IP + `GeoLite2-Country.mmdb`) and allows live switching between Spawn convergence and wide sparse dispersion.
+- `mesh.py watch`: reads Coordinator, Chunk Store, Sim, and Proxy logs and displays `activeCells`, `standbySims`, `loadedChunks` per sim, `chunkStoreCommitP99Ms`, `STALE_EPOCH` count, and `proxyClients`.
+- `holdlog.py`: parses and reports `activeCells`, `standbySims`, `loadedChunks`, `cellMigrations`, `cutoverMs`, `chunkStoreCommitP99Ms`, and `staleEpochCount` (flagging any `staleEpochCount > 0` as a failure and exiting non-zero).
+- **Dev multi-VM proof (2026-12-15, OVH `US-EAST-VA-1`, 8 temporary `mc-dm-*` VMs against `dev` app `123159022046720`):** 240 live MC `26.4` bots converging on Spawn `0:0,0` (`baseShift=4`) automatically triggered quadtree subdivision across all 4 sims (`standbySims: 3 -> 0`, recovering overloaded sim from `8.7 -> 20.0 TPS`), expanded dynamically across `50` active cells (`1,280 x 1,280` blocks) on just 4 sim VMs at `20.0 TPS`, then coalesced via 14 automatic merge migrations (`40–93 ms`) and scaled cleanly back to `activeCells=0, standbySims=4` (`25` total migrations, `cutoverMs` p95 `199 ms` / max `462 ms`, `68,140` ChunkStore ops at `0.07 ms` p50 / `0.39 ms` steady p99, `0` crashes, `0` `STALE_EPOCH`).
+
 ## Testing these tools
 
 ```

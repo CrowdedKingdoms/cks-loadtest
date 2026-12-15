@@ -209,7 +209,7 @@ Counters& counters();
 inline constexpr int kPerformRespawn = 0;
 std::vector<uint8_t> clientCommandBody(int action);
 
-// One Minecraft 26.3 TCP client. One worker thread owns it and calls everything here.
+// One Minecraft 26.4 TCP client. One worker thread owns it and calls everything here.
 class Bot {
  public:
   explicit Bot(BotSpec spec, const Shared* shared = nullptr, std::shared_ptr<BotView> view = nullptr);
@@ -280,6 +280,9 @@ class Bot {
   uint64_t connGen_ = 0;
   bool established_ = false;
   int compression_ = -1;
+  // 26.4 ClientboundSetupCompressionPacket records the threshold here; compression activates
+  // only when ClientboundApplyOptionsPacket or ClientboundLoginFinishedPacket sets the compression bit.
+  int pendingCompression_ = -1;
   std::vector<uint8_t> in_;
   std::vector<uint8_t> out_;
   std::vector<std::pair<std::string, std::string>> cookies_;

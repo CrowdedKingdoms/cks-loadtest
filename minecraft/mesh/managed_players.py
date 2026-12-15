@@ -75,15 +75,15 @@ def secrets(path):
     return out
 
 
-def placed(origin, where="the API origin", loopback=False):
+def placed(origin, where="the API origin", loopback=False, target_tier=mesh.PAYLOAD_TIER):
     """Which tier an API origin is on, by the rule a payload is held to (mesh.place_origin): {"host", "tier"} for
-    dev's; with `loopback`, {"host", "tier": None, "loopback": True} for a CK on this machine. Raises mesh.Refused
-    for every other origin: test's and production's whatever is passed, a host that cannot be placed, none."""
-    return mesh.place_origin(origin, where, loopback, loopback)
+    `target_tier` (dev by default; test when explicitly requested; production is NEVER allowed); with `loopback`,
+    {"host", "tier": None, "loopback": True} for a CK on this machine."""
+    return mesh.place_origin(origin, where, loopback, loopback, target_tier=target_tier)
 
 
 def tier_name(place):
-    """A placed origin's tier as it is said and as --tier names it: `dev`, or `loopback` for a CK on this machine."""
+    """A placed origin's tier as it is said and as --tier names it: `dev`, `test`, or `loopback` for a CK on this machine."""
     return place["tier"] or "loopback"
 
 
@@ -98,11 +98,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(NoRedirect)
 
 
-def post(origin, token, document, variables, loopback=False):
+def post(origin, token, document, variables, loopback=False, target_tier=mesh.PAYLOAD_TIER):
     """One GraphQL request to the API at `origin`, which is placed on a tier first (`placed`): a request to an
-    origin that is not dev's (or, with `loopback`, this machine's) is never made. An error's words are the API's own
-    or name what went wrong; they never hold the token."""
-    placed(origin, loopback=loopback)
+    origin that is not `target_tier`'s (dev or test; production is never allowed) or, with `loopback`, this machine's
+    is never made. An error's words are the API's own or name what went wrong; they never hold the token."""
+    placed(origin, loopback=loopback, target_tier=target_tier)
     try:
         request = urllib.request.Request(origin.rstrip("/") + "/graphql", data=json.dumps({"query": document, "variables": variables}).encode(),
                                          headers={"content-type": "application/json", "authorization": "Bearer " + token})
@@ -134,10 +134,10 @@ def wait_named(extensions):
     return min(30.0, max(0.25, (extensions.get("retryAfterMs") or 1500) / 1000))
 
 
-def asked(origin, token, document, variables, tries=8, sleep=time.sleep, waited=None, loopback=False):
+def asked(origin, token, document, variables, tries=8, sleep=time.sleep, waited=None, loopback=False, target_tier=mesh.PAYLOAD_TIER):
     """The reply's data, waiting as long as the API says when it is busy. `waited` (a list) is given each wait."""
     for _ in range(tries):
-        reply = post(origin, token, document, variables, loopback)
+        reply = post(origin, token, document, variables, loopback, target_tier=target_tier)
         errors = reply.get("errors")
         if not errors:
             return reply.get("data") or {}
@@ -160,10 +160,10 @@ def when(text):
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
-def made_in(origin, token, org, since, until, loopback=False):
+def made_in(origin, token, org, since, until, loopback=False, target_tier=mesh.PAYLOAD_TIER):
     out, total, cursor = [], 0, None
     while True:
-        page = asked(origin, token, LIST, {"o": org, "a": cursor}, loopback=loopback)["managedPlayers"]
+        page = asked(origin, token, LIST, {"o": org, "a": cursor}, loopback=loopback, target_tier=target_tier)["managedPlayers"]
         for player in page["players"]:
             total += 1
             made = when(player["createdAt"])
@@ -179,13 +179,13 @@ def about_to(place, org, count):
     return f"deleting {count} managed player(s) of organization {org} on {tier_name(place)} ({place['host']})"
 
 
-def delete_bulk(origin, token, org, ids, batch=BATCH_MAX, rate=100.0, tries=40, sleep=time.sleep, say=print, loopback=False):
+def delete_bulk(origin, token, org, ids, batch=BATCH_MAX, rate=100.0, tries=40, sleep=time.sleep, say=print, loopback=False, target_tier=mesh.PAYLOAD_TIER):
     """Deletes ids through deleteManagedPlayers, `batch` a call, one call after another and no faster than `rate`
     players a second. Returns the counts: DELETED, NOT_FOUND, LEGAL_HOLD, failed (ids of calls that did not go
     through), calls, waits and waitedSeconds (what PLATFORM_BUSY cost). Raises NoBulk, having deleted nothing, when
-    the API has no such mutation; raises mesh.Refused, having made no call, when the origin is not dev's (or, with
-    `loopback`, this machine's). Its first line, to `say`, is the tier, the organization and the count."""
-    say(about_to(placed(origin, loopback=loopback), org, len(ids)))
+    the API has no such mutation; raises mesh.Refused, having made no call, when the origin does not match `target_tier`
+    (dev or test; production is always refused). Its first line, to `say`, is the tier, the organization and the count."""
+    say(about_to(placed(origin, loopback=loopback, target_tier=target_tier), org, len(ids)))
     state = {"DELETED": 0, "NOT_FOUND": 0, "LEGAL_HOLD": 0, "failed": 0, "calls": 0, "waits": 0, "waitedSeconds": 0.0, "held": []}
     batch = max(1, min(BATCH_MAX, batch))
     try:
@@ -194,7 +194,7 @@ def delete_bulk(origin, token, org, ids, batch=BATCH_MAX, rate=100.0, tries=40, 
             started = time.time()
             waited = []
             try:
-                data = asked(origin, token, BULK, {"i": {"orgId": org, "externalIds": part}}, tries=tries, sleep=sleep, waited=waited, loopback=loopback)
+                data = asked(origin, token, BULK, {"i": {"orgId": org, "externalIds": part}}, tries=tries, sleep=sleep, waited=waited, loopback=loopback, target_tier=target_tier)
             except NoBulk:
                 if not state["calls"]:
                     raise
@@ -234,10 +234,10 @@ def delete_bulk(origin, token, org, ids, batch=BATCH_MAX, rate=100.0, tries=40, 
     return state
 
 
-def delete_single(origin, token, org, ids, rate=10.0, say=print, loopback=False):
+def delete_single(origin, token, org, ids, rate=10.0, say=print, loopback=False, target_tier=mesh.PAYLOAD_TIER):
     """One deleteManagedPlayer a player, four at a time, no faster than `rate` a second: for an API without the bulk
     mutation. Returns the same counts as delete_bulk, says the same first line, and is held to the same origins."""
-    say(about_to(placed(origin, loopback=loopback), org, len(ids)))
+    say(about_to(placed(origin, loopback=loopback, target_tier=target_tier), org, len(ids)))
     lock, state = threading.Lock(), {"next": time.time(), "DELETED": 0, "NOT_FOUND": 0, "LEGAL_HOLD": 0, "failed": 0, "calls": 0, "held": []}
 
     def delete(external_id):
@@ -247,7 +247,7 @@ def delete_single(origin, token, org, ids, rate=10.0, say=print, loopback=False)
         if wait > 0:
             time.sleep(wait)
         try:
-            ok = asked(origin, token, DELETE, {"o": org, "e": external_id}, loopback=loopback).get("deleteManagedPlayer")
+            ok = asked(origin, token, DELETE, {"o": org, "e": external_id}, loopback=loopback, target_tier=target_tier).get("deleteManagedPlayer")
         except RuntimeError as e:
             ok = False
             with lock:
@@ -299,24 +299,34 @@ def main(argv=None):
         p.error(f"--batch is 1 to {BATCH_MAX}")
     # Which tier this is about, before any call: the file's origin as a payload reads it, placed by a payload's rule.
     loopback = args.allow_loopback_origin
+    target_tier = args.tier if args.tier in mesh.ALLOWED_TIERS else mesh.PAYLOAD_TIER
     try:
         origin = mesh.read_secrets(args.secrets_env)["origin"]
-        place = placed(origin, args.secrets_env, loopback)
+        host = mesh.origin_host(origin) if origin else None
+        actual_tier = mesh.TIER_HOSTS.get(host) if host else None
+        if args.tier == "test" and actual_tier == "dev":
+            print(f"managed_players: REFUSED: --tier {args.tier} was asked, and {args.secrets_env} points at {host}, which is {actual_tier}. Nothing was "
+                  "read or deleted. Check which tier's secrets file this is", file=sys.stderr)
+            return 3
+        place = placed(origin, args.secrets_env, loopback, target_tier=target_tier)
     except mesh.Refused as e:
         print(f"managed_players: REFUSED: {e}", file=sys.stderr)
+        return 3
+    if args.tier is not None and args.tier not in (*mesh.ALLOWED_TIERS, "loopback"):
+        print(f"managed_players: REFUSED: --tier {args.tier} is forbidden (only dev, test, or loopback allowed; never production)", file=sys.stderr)
         return 3
     token = secrets(args.secrets_env).get("CROWDY_ORG_TOKEN")
     if not token:
         print(f"managed_players: {args.secrets_env} has no CROWDY_ORG_TOKEN", file=sys.stderr)
         return 3
     tier = tier_name(place)
-    if args.command == "delete" and args.tier is not None and args.tier != tier:
+    if args.tier is not None and args.tier != tier:
         print(f"managed_players: REFUSED: --tier {args.tier} was asked, and {args.secrets_env} points at {place['host']}, which is {tier}. Nothing was "
               "read or deleted. Check which tier's secrets file this is", file=sys.stderr)
         return 3
     since = when(args.since)
     until = when(args.until) if args.until else datetime.datetime.now(datetime.timezone.utc)
-    ids, total = made_in(origin, token, args.org, since, until, loopback)
+    ids, total = made_in(origin, token, args.org, since, until, loopback, target_tier=target_tier)
     print(f"on {tier} ({place['host']}), organization {args.org}: {len(ids)} of the organization's {total} managed players were made from "
           f"{since.isoformat()} to {until.isoformat()}", flush=True)
     if args.command == "count":
@@ -332,11 +342,11 @@ def main(argv=None):
     state = None
     if not args.single:
         try:
-            state = delete_bulk(origin, token, args.org, ids, batch=args.batch, rate=args.rate, say=say, loopback=loopback)
+            state = delete_bulk(origin, token, args.org, ids, batch=args.batch, rate=args.rate, say=say, loopback=loopback, target_tier=target_tier)
         except NoBulk:
             say("this API has no deleteManagedPlayers; deleting one player a call")
     if state is None:
-        state = delete_single(origin, token, args.org, ids, rate=args.single_rate, say=say, loopback=loopback)
+        state = delete_single(origin, token, args.org, ids, rate=args.single_rate, say=say, loopback=loopback, target_tier=target_tier)
     # A run that is stopped still says how far it got: the count is what the next run's --since and --until need.
     line = f"deleted {state['DELETED']}, already gone {state['NOT_FOUND']}, held {state['LEGAL_HOLD']}, failed {state['failed']} of {len(ids)} in {state['calls']} call(s)"
     if state.get("stopped"):

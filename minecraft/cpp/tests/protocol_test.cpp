@@ -253,6 +253,18 @@ struct JoinOptions {
 // five runs in forty that way), and a late packet is not what these tests are about.
 static const int kPatienceMs = 30000;
 
+static Buf loginFinishedBody(std::string_view name, uint8_t options) {
+  auto uuid = offlineUuid(name);
+  Buf b;
+  b.wRaw(uuid.data(), uuid.size());
+  b.wUtf(name);
+  b.wVar(0);  // properties
+  uint8_t sessionId[16] = {};
+  b.wRaw(sessionId, sizeof(sessionId));
+  b.wU8(options);
+  return b;
+}
+
 // Handshake, login, configuration, then the play login packet and one position.
 static void joinWorld(Peer& p, JoinOptions& o) {
   setRecvTimeout(p.fd, kPatienceMs);
@@ -273,24 +285,30 @@ static void joinWorld(Peer& p, JoinOptions& o) {
   if (!readFrame(p.fd, p.acc, -1, packet)) fail("hello");
   Buf comp;
   comp.wVar(256);
-  sendAll(p.fd, encodeFrame(-1, pid(CbLogin::LOGIN_COMPRESSION), comp));
+  // 26.4 sends SETUP_COMPRESSION and LOGIN_FINISHED uncompressed; compression activates after LOGIN_ACKNOWLEDGED.
+  sendAll(p.fd, encodeFrame(-1, pid(CbLogin::SETUP_COMPRESSION), comp));
+  sendAll(p.fd, encodeFrame(-1, pid(CbLogin::LOGIN_FINISHED), loginFinishedBody("Test", 0x02)));
+  {
+    int id = -1;
+    Buf body;
+    if (!nextPacket(p, id, body) || id != pid(SbLogin::LOGIN_ACKNOWLEDGED)) {
+      fail("missing uncompressed login ack before compression activation");
+    }
+  }
   p.compression = 256;
-  sendPacket(p, pid(CbLogin::LOGIN_FINISHED), Buf{});
   bool info = false;
-  bool ack = false;
   bool brand = false;
-  for (int i = 0; i < 6 && !(info && ack && brand); i++) {
+  for (int i = 0; i < 6 && !(info && brand); i++) {
     int id = -1;
     Buf body;
     if (!nextPacket(p, id, body)) {
-      fail("config prelude: after " + std::to_string(i) + " packets, ack=" + std::to_string(ack) + " brand=" +
+      fail("config prelude: after " + std::to_string(i) + " packets, brand=" +
            std::to_string(brand) + " info=" + std::to_string(info));
     }
     if (id == pid(SbConfig::CLIENT_INFORMATION)) info = true;
-    if (id == pid(SbLogin::LOGIN_ACKNOWLEDGED)) ack = true;
     if (id == pid(SbConfig::CUSTOM_PAYLOAD)) brand = true;
   }
-  if (!info || !ack || !brand) fail("missing login ack, brand, or client information");
+  if (!info || !brand) fail("missing brand or client information");
   if (!o.storeKey.empty()) {
     Buf store;
     store.wUtf(o.storeKey);
@@ -1854,16 +1872,12 @@ static void turnAway(Peer& p, const std::string& words) {
   if (!readFrame(p.fd, p.acc, -1, packet)) fail("told: hello");
   Buf comp;
   comp.wVar(256);
-  sendAll(p.fd, encodeFrame(-1, pid(CbLogin::LOGIN_COMPRESSION), comp));
+  sendAll(p.fd, encodeFrame(-1, pid(CbLogin::SETUP_COMPRESSION), comp));
+  sendAll(p.fd, encodeFrame(-1, pid(CbLogin::LOGIN_FINISHED), loginFinishedBody("Test", 0x02)));
+  int id = -1;
+  Buf body;
+  if (!nextPacket(p, id, body) || id != pid(SbLogin::LOGIN_ACKNOWLEDGED)) fail("told: no uncompressed login acknowledged");
   p.compression = 256;
-  sendPacket(p, pid(CbLogin::LOGIN_FINISHED), Buf{});
-  bool ack = false;
-  for (int i = 0; i < 6 && !ack; i++) {
-    int id = -1;
-    Buf body;
-    if (!nextPacket(p, id, body)) fail("told: no login acknowledged");
-    if (id == pid(SbLogin::LOGIN_ACKNOWLEDGED)) ack = true;
-  }
   Buf text;
   text.wU8(8);
   text.wU16(static_cast<uint16_t>(words.size()));
@@ -2188,6 +2202,103 @@ static void testBasics() {
   ::close(lst2);
 }
 
+// MC 26.4 compression timing:
+// 1. SETUP_COMPRESSION + LOGIN_FINISHED(options=0x00) keeps compression off even though threshold arrived.
+// 2. SETUP_COMPRESSION + APPLY_OPTIONS(options=0x02) sends OPTIONS_APPLIED uncompressed, then LOGIN_FINISHED(0x00)
+//    and LOGIN_ACKNOWLEDGED + Config packets run compressed.
+// (SETUP_COMPRESSION + LOGIN_FINISHED(options=0x02) is exercised by joinWorld in every socket test.)
+static void testCompression264() {
+  int port = 0;
+  int lst = listenEphemeral(port);
+  Fleet fleet(1);
+  fleet.start();
+
+  // Case 1: SETUP_COMPRESSION followed by LOGIN_FINISHED with options=0 (compression NOT enabled).
+  {
+    BotSpec spec;
+    spec.name = "CompOff1";
+    spec.host = "127.0.0.1";
+    spec.port = port;
+    spec.path = "stand";
+    spec.maxSeconds = 30;
+    spec.logPath = "/dev/null";
+    fleet.add(spec);
+
+    Peer p;
+    p.fd = acceptWithin(lst, kPatienceMs);
+    if (p.fd < 0) fail("comp264 off: no connection");
+    setRecvTimeout(p.fd, kPatienceMs);
+    std::vector<uint8_t> packet;
+    if (!readFrame(p.fd, p.acc, -1, packet)) fail("comp264 off: handshake");
+    if (!readFrame(p.fd, p.acc, -1, packet)) fail("comp264 off: hello");
+    Buf comp;
+    comp.wVar(256);
+    // Write SETUP_COMPRESSION and LOGIN_FINISHED(0x00) in one write to ensure SETUP_COMPRESSION does not flip framing early.
+    auto f1 = encodeFrame(-1, pid(CbLogin::SETUP_COMPRESSION), comp);
+    auto f2 = encodeFrame(-1, pid(CbLogin::LOGIN_FINISHED), loginFinishedBody("CompOff1", 0x00));
+    f1.insert(f1.end(), f2.begin(), f2.end());
+    sendAll(p.fd, f1);
+    int id = -1;
+    Buf body;
+    if (!nextPacket(p, id, body) || id != pid(SbLogin::LOGIN_ACKNOWLEDGED)) fail("comp264 off: ack");
+    bool brand = false, info = false;
+    for (int i = 0; i < 4 && !(brand && info); i++) {
+      if (!nextPacket(p, id, body)) fail("comp264 off: config packets must stay uncompressed");
+      if (id == pid(SbConfig::CUSTOM_PAYLOAD)) brand = true;
+      if (id == pid(SbConfig::CLIENT_INFORMATION)) info = true;
+    }
+    check(brand && info, "comp264 off: expected uncompressed brand and client info");
+    fleet.stopBot("CompOff1");
+    ::close(p.fd);
+  }
+
+  // Case 2: SETUP_COMPRESSION + APPLY_OPTIONS(0x02), then compressed LOGIN_FINISHED(0x00).
+  {
+    BotSpec spec;
+    spec.name = "CompApply1";
+    spec.host = "127.0.0.1";
+    spec.port = port;
+    spec.path = "stand";
+    spec.maxSeconds = 30;
+    spec.logPath = "/dev/null";
+    fleet.add(spec);
+
+    Peer p;
+    p.fd = acceptWithin(lst, kPatienceMs);
+    if (p.fd < 0) fail("comp264 apply: no connection");
+    setRecvTimeout(p.fd, kPatienceMs);
+    std::vector<uint8_t> packet;
+    if (!readFrame(p.fd, p.acc, -1, packet)) fail("comp264 apply: handshake");
+    if (!readFrame(p.fd, p.acc, -1, packet)) fail("comp264 apply: hello");
+    Buf comp;
+    comp.wVar(256);
+    Buf opt;
+    opt.wU8(0x02);
+    auto f1 = encodeFrame(-1, pid(CbLogin::SETUP_COMPRESSION), comp);
+    auto f2 = encodeFrame(-1, pid(CbLogin::APPLY_OPTIONS), opt);
+    f1.insert(f1.end(), f2.begin(), f2.end());
+    sendAll(p.fd, f1);
+    int id = -1;
+    Buf body;
+    if (!nextPacket(p, id, body) || id != pid(SbLogin::OPTIONS_APPLIED)) fail("comp264 apply: uncompressed options applied");
+    p.compression = 256;
+    sendPacket(p, pid(CbLogin::LOGIN_FINISHED), loginFinishedBody("CompApply1", 0x00));
+    if (!nextPacket(p, id, body) || id != pid(SbLogin::LOGIN_ACKNOWLEDGED)) fail("comp264 apply: compressed login ack");
+    bool brand = false, info = false;
+    for (int i = 0; i < 4 && !(brand && info); i++) {
+      if (!nextPacket(p, id, body)) fail("comp264 apply: compressed config packets");
+      if (id == pid(SbConfig::CUSTOM_PAYLOAD)) brand = true;
+      if (id == pid(SbConfig::CLIENT_INFORMATION)) info = true;
+    }
+    check(brand && info, "comp264 apply: expected compressed brand and client info");
+    fleet.stopBot("CompApply1");
+    ::close(p.fd);
+  }
+
+  fleet.stop();
+  ::close(lst);
+}
+
 #include "activity_tests.inc"
 #include "hazard_tests.inc"
 #include "rejoin_tests.inc"
@@ -2232,7 +2343,10 @@ int main(int argc, char** argv) {
     testHazardLooks();
     std::cout << "protocol_test: unit tests ok\n";
   }
-  if (wanted("basics")) testBasics();
+  if (wanted("basics")) {
+    testCompression264();
+    testBasics();
+  }
   if (wanted("ground")) {
     testGroundWalk();
     std::cout << "protocol_test: ground ok\n";
