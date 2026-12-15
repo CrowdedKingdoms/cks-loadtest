@@ -1781,7 +1781,7 @@ def dynamic_remote_up(run, mesh, settings, only, args):
                 mc_setup = ""
             else:
                 exec_args = dynamic_server_java_args(mesh, settings, rdir, node)
-                extra_dir = "mkdir -p world/crowdedkingdoms/ages\ncp -n ages/*.json world/crowdedkingdoms/ages/ 2>/dev/null || true"
+                extra_dir = "mkdir -p world/crowdedkingdoms/ages\ncp -rn ages/. world/crowdedkingdoms/ages/ 2>/dev/null || true"
                 env_line = ["Environment=CK_SEAM_METER=0"]
                 ports = f"{node['port']},{node['link']}"
                 fallback_cfg = "crowdedkingdoms-proxy.json" if _stage == "proxy" else "crowdedkingdoms-sim.json"
@@ -2133,7 +2133,7 @@ cd {REMOTE_DIR}
 {'true' if args.restart_only else 'tar -xf /tmp/mc-mesh-payload.tar -C ' + REMOTE_DIR}
 {'rm -rf world server.log steps.txt' if args.fresh else 'true'}
 mkdir -p world/crowdedkingdoms/ages
-cp -n ages/*.json world/crowdedkingdoms/ages/ 2>/dev/null || true
+cp -rn ages/. world/crowdedkingdoms/ages/ 2>/dev/null || true
 chmod 600 crowdy.env
 cat > server.properties <<'PROP'
 {properties(mesh, settings, server)}PROP
