@@ -10,6 +10,7 @@ step file the way the mod's script does (reads the lines past its count, logs ea
 load client's control port, and an HTTP server that answers like the API's GraphQL.
 """
 import contextlib
+import copy
 import gzip
 import http.server
 import io
@@ -4534,6 +4535,273 @@ def test_holdlog_dynamic_multishard():
               "holdlog auto-discovers conventional chunkstore-*.log files even on legacy mesh.json")
 
 
+def test_dynamic_compression_flags():
+    """Role-specific network-compression-threshold and proxy/sim compression JVM flags across dynamic & static plans."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        sample_settings = {
+            "fake": True, "xmx": "2G", "proxyXmx": "1G", "coordinatorXmx": "1G", "chunkstoreXmx": "2G",
+            "viewDistance": 8, "simulationDistance": 6, "difficulty": "normal", "flags": [],
+        }
+
+        # 1) Dynamic plan defaults: proxy=256, sim=-1, no compressionLevel, nativeCompression enabled (no =false flag)
+        run_def = tmp / "dyn-default"
+        with quiet() as (out, _):
+            mesh.main(["plan", "--dynamic", "--run", str(run_def), "--proxy", "proxy-1",
+                       "--active-sims", "1", "--standby-sims", "1", "--local-port", "26400"])
+        check("compression(proxy=256, sim=-1)" in out.getvalue(), f"default plan summary mentions compression: {out.getvalue()}")
+        plan_def = mesh.load(run_def)
+        equal(plan_def["compression"],
+              {"proxy_threshold": 256, "sim_threshold": -1, "proxy_level": None, "native_compression": True},
+              "default dynamic mesh.json compression block")
+        with quiet() as (ljout, _):
+            mesh.main(["layout", "--run", str(run_def), "--json"])
+        equal(json.loads(ljout.getvalue())["compression"], plan_def["compression"], "layout --json exposes compression")
+
+        proxy_props_def = mesh.properties(plan_def, sample_settings, plan_def["proxies"][0]).splitlines()
+        sim_props_def = mesh.properties(plan_def, sample_settings, plan_def["sims"][0]).splitlines()
+        standby_props_def = mesh.properties(plan_def, sample_settings, plan_def["sims"][1]).splitlines()
+        check("network-compression-threshold=256" in proxy_props_def, "default dynamic proxy server.properties uses threshold 256")
+        check("network-compression-threshold=-1" in sim_props_def, "default dynamic active sim server.properties disables compression (-1)")
+        check("network-compression-threshold=-1" in standby_props_def, "default dynamic standby sim server.properties disables compression (-1)")
+
+        proxy_argv_def = mesh.dynamic_server_java_args(plan_def, sample_settings, "/opt/p", plan_def["proxies"][0])
+        sim_argv_def = mesh.dynamic_server_java_args(plan_def, sample_settings, "/opt/s", plan_def["sims"][0])
+        check(not any(a.startswith("-Dcrowdedkingdoms.server.compressionLevel=") for a in proxy_argv_def),
+              "default proxy JVM args omit compressionLevel")
+        check("-Dcrowdedkingdoms.server.nativeCompression=false" not in proxy_argv_def,
+              "default proxy JVM args omit nativeCompression=false")
+        check(not any(a.startswith("-Dcrowdedkingdoms.server.compressionLevel=") for a in sim_argv_def),
+              "default sim JVM args omit compressionLevel")
+        check("-Dcrowdedkingdoms.server.nativeCompression=false" not in sim_argv_def,
+              "default sim JVM args omit nativeCompression=false")
+
+        # Legacy dynamic mesh.json without 'compression' key falls back cleanly to defaults
+        legacy_dyn = copy.deepcopy(plan_def)
+        legacy_dyn.pop("compression", None)
+        check("network-compression-threshold=256" in mesh.properties(legacy_dyn, sample_settings, legacy_dyn["proxies"][0]).splitlines(),
+              "legacy dynamic plan without compression key defaults proxy threshold to 256")
+        check("network-compression-threshold=-1" in mesh.properties(legacy_dyn, sample_settings, legacy_dyn["sims"][0]).splitlines(),
+              "legacy dynamic plan without compression key defaults sim threshold to -1")
+
+        # 2) Boundary valid values: threshold=0 (must not be treated as falsy), proxy=-1, level=1 and level=12
+        run_zero = tmp / "dyn-zero"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(run_zero),
+                       "--proxy-compression-threshold", "0", "--sim-compression-threshold", "0",
+                       "--proxy-compression-level", "1", "--local-port", "26430"])
+        plan_zero = mesh.load(run_zero)
+        check("network-compression-threshold=0" in mesh.properties(plan_zero, sample_settings, plan_zero["proxies"][0]).splitlines(),
+              "proxy threshold 0 preserved (not overwritten by default)")
+        check("network-compression-threshold=0" in mesh.properties(plan_zero, sample_settings, plan_zero["sims"][0]).splitlines(),
+              "sim threshold 0 preserved (not overwritten by default)")
+        check("-Dcrowdedkingdoms.server.compressionLevel=1" in mesh.dynamic_server_java_args(
+            plan_zero, sample_settings, "/opt/p", plan_zero["proxies"][0]), "proxy level=1 forwarded")
+        check(not any(a.startswith("-Dcrowdedkingdoms.server.compressionLevel=") for a in mesh.dynamic_server_java_args(
+            plan_zero, sample_settings, "/opt/s", plan_zero["sims"][0])), "sim never receives compressionLevel")
+
+        run_hi = tmp / "dyn-hi"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(run_hi),
+                       "--proxy-compression-threshold", "-1", "--sim-compression-threshold", "512",
+                       "--proxy-compression-level", "12", "--local-port", "26460"])
+        plan_hi = mesh.load(run_hi)
+        check("network-compression-threshold=-1" in mesh.properties(plan_hi, sample_settings, plan_hi["proxies"][0]).splitlines(),
+              "proxy threshold -1 disables proxy compression")
+        check("network-compression-threshold=512" in mesh.properties(plan_hi, sample_settings, plan_hi["sims"][0]).splitlines(),
+              "sim threshold 512 overrides default -1")
+        check("-Dcrowdedkingdoms.server.compressionLevel=12" in mesh.dynamic_server_java_args(
+            plan_hi, sample_settings, "/opt/p", plan_hi["proxies"][0]), "proxy level=12 forwarded")
+
+        # 3) Custom flags propagate end-to-end into REMOTE up (server.properties + systemd ExecStart)
+        hosts = tmp / "hosts.txt"
+        hosts.write_text("\n".join([
+            "vm-coord 192.0.2.1 100.64.0.1",
+            "vm-cs 192.0.2.2 100.64.0.2",
+            "vm-p1 192.0.2.3 100.64.0.3",
+            "vm-s1 192.0.2.4 100.64.0.4",
+            "vm-sb1 192.0.2.5 100.64.0.5",
+        ]) + "\n")
+        rem = tmp / "dyn-rem-comp"
+        with quiet() as (rout, _):
+            mesh.main([
+                "plan", "--dynamic", "--run", str(rem), "--hosts", str(hosts),
+                "--proxy", "proxy-1", "--active-sims", "1", "--standby-sims", "1",
+                "--proxy-compression-threshold", "512",
+                "--sim-compression-threshold", "128",
+                "--proxy-compression-level", "6",
+                "--no-native-compression",
+            ])
+        check("compression(proxy=512, sim=128, level=6, native=off)" in rout.getvalue(),
+              f"custom compression summary: {rout.getvalue()}")
+        rplan = mesh.load(rem)
+        equal(rplan["compression"],
+              {"proxy_threshold": 512, "sim_threshold": 128, "proxy_level": 6, "native_compression": False},
+              "remote dynamic mesh.json persists custom compression flags")
+
+        (tmp / "api.jar").write_bytes(b"a")
+        (tmp / "launch.jar").write_bytes(b"l")
+        (tmp / "coord.jar").write_bytes(b"c")
+        (tmp / "cs.jar").write_bytes(b"s")
+        mod = fake_jar(tmp / "mod.jar", fleet_config=True, fake_fleet=True, locator=True)
+        with quiet():
+            mesh.main(["payload", "--dynamic", "--run", str(rem), "--mod-jar", str(mod),
+                       "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"),
+                       "--coordinator-jar", str(tmp / "coord.jar"), "--chunkstore-jar", str(tmp / "cs.jar"), "--fake"])
+        equal(mesh.run_record(rem)["mesh"]["compression"], rplan["compression"], "run.json records dynamic compression config")
+
+        up_scripts = {}
+        kept_ssh = mesh.ssh
+
+        def fake_up_ssh(node, command, timeout=120, input=None):
+            if input is not None:
+                up_scripts[node["id"]] = input
+            return "started\n"
+
+        mesh.ssh = fake_up_ssh
+        try:
+            with quiet():
+                mesh.main(["up", "--run", str(rem), "--restart-only"])
+        finally:
+            mesh.ssh = kept_ssh
+
+        check("network-compression-threshold=512" in up_scripts["proxy-1"]
+              and "-Dcrowdedkingdoms.server.compressionLevel=6" in up_scripts["proxy-1"]
+              and "-Dcrowdedkingdoms.server.nativeCompression=false" in up_scripts["proxy-1"],
+              "remote proxy up writes threshold=512, compressionLevel=6, nativeCompression=false")
+        for sid in ("sim-1", "standby-1"):
+            check("network-compression-threshold=128" in up_scripts[sid]
+                  and "-Dcrowdedkingdoms.server.nativeCompression=false" in up_scripts[sid]
+                  and "-Dcrowdedkingdoms.server.compressionLevel=" not in up_scripts[sid],
+                  f"remote {sid} up writes threshold=128, nativeCompression=false, no compressionLevel")
+        for svc in ("coord-1", "chunkstore-1"):
+            check("-Dcrowdedkingdoms.server.compressionLevel=" not in up_scripts[svc]
+                  and "-Dcrowdedkingdoms.server.nativeCompression=false" not in up_scripts[svc],
+                  f"remote {svc} does not receive Minecraft server compression JVM flags")
+
+        # 4) Custom flags AND defaults propagate end-to-end into LOCAL dynamic up (on-disk server.properties + java argv)
+        for label, extra_flags, want_proxy_th, want_sim_th, want_level, want_no_native, lport in (
+            ("defaults", [], 256, -1, None, False, "26500"),
+            ("custom", ["--proxy-compression-threshold", "512", "--sim-compression-threshold", "128",
+                        "--proxy-compression-level", "6", "--no-native-compression"], 512, 128, 6, True, "26540"),
+        ):
+            lrun = tmp / f"dyn-loc-comp-{label}"
+            with quiet():
+                mesh.main(["plan", "--dynamic", "--run", str(lrun), "--proxy", "proxy-1",
+                           "--active-sims", "1", "--standby-sims", "1", "--local-port", lport] + extra_flags)
+            with quiet():
+                mesh.main(["payload", "--dynamic", "--run", str(lrun), "--mod-jar", str(mod),
+                           "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"),
+                           "--coordinator-jar", str(tmp / "coord.jar"), "--chunkstore-jar", str(tmp / "cs.jar"), "--fake"])
+            lplan = mesh.load(lrun)
+            args_log = tmp / f"comp-args-{label}.log"
+            fake_bin = tmp / f"fakebin-comp-{label}"
+            fake_bin.mkdir()
+            fake_java = fake_bin / "java"
+            fake_java.write_text(
+                f"#!{sys.executable}\n"
+                "import signal, sys, time\n"
+                "argv_list = sys.argv[1:]\n"
+                "argv = ' '.join(argv_list)\n"
+                "def prop(prefix):\n"
+                "    for a in argv_list:\n"
+                "        if a.startswith(prefix): return a[len(prefix):]\n"
+                "    return ''\n"
+                "def flag_val(name):\n"
+                "    return argv_list[argv_list.index(name) + 1] if name in argv_list else ''\n"
+                "if 'crowdycraft-coordinator.jar' in argv:\n"
+                "    nid = flag_val('--id')\n"
+                "    print(f'CrowdyCraft Coordinator listening on {flag_val(\"--bind\")}', flush=True)\n"
+                "elif 'crowdycraft-chunkstore.jar' in argv:\n"
+                "    nid = flag_val('--id')\n"
+                "    print(f'CrowdyCraft ChunkStore listening on {flag_val(\"--bind\")}', flush=True)\n"
+                "elif 'clusterRole=proxy' in argv:\n"
+                "    nid = prop('-Dcrowdedkingdoms.server.clusterId=')\n"
+                "    print('[12:00:00] [Server thread/INFO]: Done (0.1s)!', flush=True)\n"
+                "    print(f\"[12:00:01] [Server thread/INFO]: Crowded Kingdoms proxy '{nid}': active\", flush=True)\n"
+                "else:\n"
+                "    nid = prop('-Dcrowdedkingdoms.server.clusterId=')\n"
+                "    print('[12:00:00] [Server thread/INFO]: Done (0.1s)!', flush=True)\n"
+                "    print('[12:00:01] [Server thread/INFO]: Crowded Kingdoms meter: tps=20.0 msptAvg=1.0 msptP95=1.5 msptMax=2.0 players=0 links=0 heapMB=200', flush=True)\n"
+                f"open({str(args_log)!r}, 'a').write(f'{{nid}}|{{argv}}\\n')\n"
+                "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))\n"
+                "while True: time.sleep(0.1)\n"
+            )
+            fake_java.chmod(0o755)
+            old_path = os.environ.get("PATH", "")
+            old_popen = subprocess.Popen
+            spawned = []
+
+            def tracked_popen(*pargs, **pkwargs):
+                proc = old_popen(*pargs, **pkwargs)
+                if pargs and isinstance(pargs[0], list) and pargs[0] and pargs[0][0] == "java":
+                    spawned.append(proc)
+                    threading.Thread(target=proc.wait, daemon=True).start()
+                return proc
+
+            os.environ["PATH"] = f"{fake_bin}:{old_path}"
+            subprocess.Popen = tracked_popen
+            try:
+                with quiet():
+                    mesh.main(["up", "--run", str(lrun)])
+                argv_by_id = dict(line.split("|", 1) for line in args_log.read_text().splitlines())
+                p_props = (mesh.local_folder(lrun, lplan["proxies"][0]) / "server.properties").read_text().splitlines()
+                check(f"network-compression-threshold={want_proxy_th}" in p_props,
+                      f"local dynamic ({label}) proxy server.properties has threshold={want_proxy_th}")
+                for sim_node in lplan["sims"]:
+                    s_props = (mesh.local_folder(lrun, sim_node) / "server.properties").read_text().splitlines()
+                    check(f"network-compression-threshold={want_sim_th}" in s_props,
+                          f"local dynamic ({label}) {sim_node['id']} server.properties has threshold={want_sim_th}")
+                if want_level is not None:
+                    check(f"-Dcrowdedkingdoms.server.compressionLevel={want_level}" in argv_by_id["proxy-1"],
+                          f"local dynamic ({label}) proxy argv carries compressionLevel={want_level}")
+                else:
+                    check("-Dcrowdedkingdoms.server.compressionLevel=" not in argv_by_id["proxy-1"],
+                          f"local dynamic ({label}) proxy argv omits compressionLevel")
+                for sid in ("sim-1", "standby-1"):
+                    check("-Dcrowdedkingdoms.server.compressionLevel=" not in argv_by_id[sid],
+                          f"local dynamic ({label}) {sid} argv omits compressionLevel")
+                for nid in ("proxy-1", "sim-1", "standby-1"):
+                    has_no_nat = "-Dcrowdedkingdoms.server.nativeCompression=false" in argv_by_id[nid]
+                    equal(has_no_nat, want_no_native,
+                          f"local dynamic ({label}) {nid} nativeCompression=false presence == {want_no_native}")
+                with quiet():
+                    mesh.main(["down", "--run", str(lrun), "--wait", "5"])
+                for p in spawned:
+                    p.wait(timeout=5)
+            finally:
+                subprocess.Popen = old_popen
+                os.environ["PATH"] = old_path
+                for p in spawned:
+                    if p.poll() is None:
+                        p.kill()
+
+        # 5) Validation guards reject out-of-range thresholds (< -1) and compression levels (outside 1..12)
+        for bad_th in ("-2", "-10"):
+            check("--proxy-compression-threshold must be >= -1" in str(exits(mesh.main, [
+                "plan", "--dynamic", "--run", str(tmp / f"bad-pth-{bad_th}"),
+                "--proxy-compression-threshold", bad_th])), f"proxy threshold {bad_th} rejected")
+            check("--sim-compression-threshold must be >= -1" in str(exits(mesh.main, [
+                "plan", "--dynamic", "--run", str(tmp / f"bad-sth-{bad_th}"),
+                "--sim-compression-threshold", bad_th])), f"sim threshold {bad_th} rejected")
+        for bad_lvl in ("0", "-1", "13"):
+            check("--proxy-compression-level must be in 1..12" in str(exits(mesh.main, [
+                "plan", "--dynamic", "--run", str(tmp / f"bad-lvl-{bad_lvl}"),
+                "--proxy-compression-level", bad_lvl])), f"proxy compression level {bad_lvl} rejected")
+
+        # 6) Static grids keep network-compression-threshold=256 and omit dynamic compression JVM flags
+        srun, smesh = local_mesh(tmp / "static-comp")
+        check("compression" not in smesh, "static mesh.json does not add dynamic compression block")
+        for srv in smesh["servers"]:
+            s_props = mesh.properties(smesh, sample_settings, srv).splitlines()
+            check("network-compression-threshold=256" in s_props,
+                  f"static server {srv['id']} keeps network-compression-threshold=256")
+            s_argv = mesh.java_args(sample_settings, "/opt/s", srv)
+            check(not any(a.startswith("-Dcrowdedkingdoms.server.compressionLevel=") for a in s_argv)
+                  and "-Dcrowdedkingdoms.server.nativeCompression=false" not in s_argv,
+                  f"static server {srv['id']} omits dynamic compression JVM flags")
+
+
 SECTIONS = {
     "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_switches, test_config_switches, test_hosts, test_bots, test_look, test_boxes, test_watch, test_watch_places,
              test_down, test_remote_stop, test_stage],
@@ -4551,6 +4819,7 @@ SECTIONS["mesh"].append(test_tier_guard)
 SECTIONS["mesh"].extend([
     test_dynamic_plan, test_dynamic_payload, test_dynamic_up_down, test_dynamic_watch,
     test_dynamic_multishard_plan_and_payload, test_dynamic_multishard_up_down, test_dynamic_multishard_watch,
+    test_dynamic_compression_flags,
 ])
 SECTIONS["managed_players"].append(test_managed_players_guard)
 
