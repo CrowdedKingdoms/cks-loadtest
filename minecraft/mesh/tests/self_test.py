@@ -10,6 +10,7 @@ step file the way the mod's script does (reads the lines past its count, logs ea
 load client's control port, and an HTTP server that answers like the API's GraphQL.
 """
 import contextlib
+import gzip
 import http.server
 import io
 import json
@@ -3981,6 +3982,558 @@ def test_holdlog_dynamic():
               f"holdlog flags STALE_EPOCH failure in report and stderr:\n{out_bad.getvalue()[-600:]}\nERR:{err_bad.getvalue()}")
 
 
+def test_dynamic_multishard_plan_and_payload():
+    """Multi-shard ChunkStore planning (--chunkstores N and repeatable --chunkstore), ports, ordered CSV, WAL CLI flags, and validation."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+
+        # 1) Local 4-shard plan via --chunkstores 4 with WAL CLI flags + S3 bucket
+        run4 = tmp / "dyn-local-4"
+        with quiet() as (out, _):
+            mesh.main([
+                "plan", "--dynamic", "--run", str(run4), "--name", "shard4",
+                "--chunkstores", "4",
+                "--chunkstore-s3-bucket", "ck-shards",
+                "--wal-checkpoint-interval-ms", "15000",
+                "--wal-soft-limit-mb", "64",
+                "--wal-hard-limit-mb", "256",
+                "--proxy", "proxy-1", "--active-sims", "2", "--standby-sims", "1",
+                "--local-port", "26000",
+            ])
+        check("4 chunkstores" in out.getvalue() and "chunkstore-1=127.0.0.1:26010" in out.getvalue(),
+              f"4-shard plan summary: {out.getvalue()}")
+        plan4 = mesh.load(run4)
+        cluster4 = json.loads((run4 / "cluster.json").read_text())
+
+        equal([c["id"] for c in plan4["chunkstores"]], ["chunkstore-1", "chunkstore-2", "chunkstore-3", "chunkstore-4"],
+              "4 deterministic shard IDs")
+        equal(plan4["chunkstore"], plan4["chunkstores"][0], "legacy chunkstore alias points to first shard")
+        equal([(c["port"], c["control_port"]) for c in plan4["chunkstores"]],
+              [(26010, 26011), (26012, 26013), (26014, 26015), (26016, 26017)],
+              "deterministic non-overlapping data (+2*i) and control (+1) ports")
+        all_ports = (
+            [plan4["coordinator"]["port"]]
+            + [p for c in plan4["chunkstores"] for p in (c["port"], c["control_port"])]
+            + [p for s in plan4["servers"] for p in (s["port"], s["link"])]
+        )
+        equal(len(all_ports), len(set(all_ports)), f"all local ports strictly unique: {all_ports}")
+
+        want_ctrl_csv = (
+            "chunkstore-1=127.0.0.1:26011,chunkstore-2=127.0.0.1:26013,"
+            "chunkstore-3=127.0.0.1:26015,chunkstore-4=127.0.0.1:26017"
+        )
+        want_data_csv = (
+            "chunkstore-1=127.0.0.1:26010,chunkstore-2=127.0.0.1:26012,"
+            "chunkstore-3=127.0.0.1:26014,chunkstore-4=127.0.0.1:26016"
+        )
+        equal(plan4["coordinator"]["chunkstore_control"], want_ctrl_csv, "coordinator ordered control CSV")
+        equal(cluster4["chunkstore"]["address"], want_data_csv, "cluster.json chunkstore.address ordered data CSV")
+        equal(len(cluster4["chunkstores"]), 4, "cluster.json chunkstores lists all 4 shards")
+        equal((cluster4["chunkstores"][2]["id"], cluster4["chunkstores"][2]["host"], cluster4["chunkstores"][2]["port"],
+               cluster4["chunkstores"][2]["control_port"], cluster4["chunkstores"][2]["s3_bucket"],
+               cluster4["chunkstores"][2]["wal_checkpoint_interval_ms"],
+               cluster4["chunkstores"][2]["wal_soft_limit_mb"], cluster4["chunkstores"][2]["wal_hard_limit_mb"]),
+              ("chunkstore-3", "127.0.0.1", 26014, 26015, "ck-shards", 15000, 64, 256),
+              "cluster.json shard entry includes ports, s3_bucket, and WAL flags")
+
+        # Coordinator JVM args pass ordered CSV without conflicting --chunkstore-id
+        coord_argv = mesh.coordinator_java_args({"coordinatorXmx": "1G"}, "/opt/c", plan4["coordinator"])
+        check("--chunkstore-control" in coord_argv and coord_argv[coord_argv.index("--chunkstore-control") + 1] == want_ctrl_csv
+              and "--chunkstore-id" not in coord_argv,
+              f"coordinator args pass multi-shard CSV without conflicting --chunkstore-id: {coord_argv}")
+
+        # ChunkStore JVM args forward WAL CLI flags
+        cs_argv = mesh.chunkstore_java_args({"chunkstoreXmx": "2G"}, "/opt/cs", plan4["chunkstores"][1])
+        check("--wal-checkpoint-interval-ms" in cs_argv and cs_argv[cs_argv.index("--wal-checkpoint-interval-ms") + 1] == "15000"
+              and "--wal-soft-limit-mb" in cs_argv and cs_argv[cs_argv.index("--wal-soft-limit-mb") + 1] == "64"
+              and "--wal-hard-limit-mb" in cs_argv and cs_argv[cs_argv.index("--wal-hard-limit-mb") + 1] == "256",
+              f"chunkstore_java_args forwards WAL flags: {cs_argv}")
+
+        # Layout lists all 4 shards (text and JSON)
+        with quiet() as (lout, _):
+            mesh.main(["layout", "--run", str(run4)])
+        for sid in ("chunkstore-1", "chunkstore-2", "chunkstore-3", "chunkstore-4"):
+            check(sid in lout.getvalue(), f"layout text contains {sid}")
+        with quiet() as (ljout, _):
+            mesh.main(["layout", "--run", str(run4), "--json"])
+        equal(len(json.loads(ljout.getvalue())["chunkstores"]), 4, "layout --json exposes all 4 chunkstores")
+
+        # Local 8-shard plan shifts proxy/sim ports past 2*8 so ports never overlap even for N > 5
+        run8 = tmp / "dyn-local-8"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(run8), "--chunkstores", "8", "--local-port", "27000"])
+        plan8 = mesh.load(run8)
+        ports8 = (
+            [plan8["coordinator"]["port"]]
+            + [p for c in plan8["chunkstores"] for p in (c["port"], c["control_port"])]
+            + [p for s in plan8["servers"] for p in (s["port"], s["link"])]
+        )
+        equal(len(ports8), len(set(ports8)), f"8-shard local ports strictly non-overlapping: {ports8}")
+
+        # 2) Remote repeatable --chunkstore with explicit id=host:port@ssh + payload verification
+        hosts = tmp / "hosts.txt"
+        hosts.write_text("\n".join([
+            "vm-coord 192.0.2.1 100.64.0.1",
+            "vm-p1 192.0.2.3 100.64.0.3",
+            "vm-s1 192.0.2.4 100.64.0.4",
+            "vm-s2 192.0.2.5 100.64.0.5",
+        ]) + "\n")
+        rem = tmp / "dyn-rem-2"
+        with quiet():
+            mesh.main([
+                "plan", "--dynamic", "--run", str(rem), "--hosts", str(hosts),
+                "--chunkstore", "cs-1=192.0.2.10:25710@100.64.0.10",
+                "--chunkstore", "cs-2=192.0.2.11:25712@100.64.0.11",
+                "--wal-checkpoint-interval-ms", "20000",
+                "--wal-soft-limit-mb", "32",
+                "--wal-hard-limit-mb", "128",
+                "--proxy", "proxy-1", "--active-sims", "2", "--standby-sims", "0",
+            ])
+        rplan = mesh.load(rem)
+        rcluster = json.loads((rem / "cluster.json").read_text())
+        equal(rplan["local"], False, "remote multi-shard plan local=False")
+        equal([(c["id"], c["host"], c["port"], c["control_port"], c["ssh"]) for c in rplan["chunkstores"]],
+              [("cs-1", "192.0.2.10", 25710, 25711, "100.64.0.10"),
+               ("cs-2", "192.0.2.11", 25712, 25713, "100.64.0.11")],
+              "repeatable --chunkstore parses id, host, port, control_port, and ssh")
+        equal(rplan["coordinator"]["chunkstore_control"], "cs-1=192.0.2.10:25711,cs-2=192.0.2.11:25713",
+              "remote coordinator ordered control CSV")
+        equal(rcluster["chunkstore"]["address"], "cs-1=192.0.2.10:25710,cs-2=192.0.2.11:25712",
+              "remote cluster.json ordered data CSV")
+        equal([c["ssh"] for c in rcluster["chunkstores"]], ["100.64.0.10", "100.64.0.11"],
+              "remote cluster.json chunkstores carries ssh")
+
+        # Payload packages ordered data CSV into sim config & node configs
+        (tmp / "api.jar").write_bytes(b"a")
+        (tmp / "launch.jar").write_bytes(b"l")
+        (tmp / "coord.jar").write_bytes(b"c")
+        (tmp / "cs.jar").write_bytes(b"s")
+        mod = fake_jar(tmp / "mod.jar", fleet_config=True, fake_fleet=True, locator=True)
+        with quiet():
+            mesh.main(["payload", "--dynamic", "--run", str(rem), "--mod-jar", str(mod),
+                       "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"),
+                       "--coordinator-jar", str(tmp / "coord.jar"), "--chunkstore-jar", str(tmp / "cs.jar"), "--fake"])
+        sim_cfg = json.loads((rem / "payload" / "config" / "crowdedkingdoms-sim.json").read_text())
+        sim1_cfg = json.loads((rem / "payload" / "config" / "nodes" / "sim-1.json").read_text())
+        equal(sim_cfg["cluster"]["chunkStore"], "cs-1=192.0.2.10:25710,cs-2=192.0.2.11:25712",
+              "sim config carries ordered multi-shard CSV")
+        equal(sim1_cfg["cluster"]["chunkStore"], "cs-1=192.0.2.10:25710,cs-2=192.0.2.11:25712",
+              "per-sim node config carries ordered multi-shard CSV")
+        equal(mesh.run_record(rem)["mesh"]["chunkstores"], 2, "run.json records chunkstores count")
+
+        # Single-shard (N == 1) keeps backwards-compatible plain host:port + 1-element chunkstores list
+        run1 = tmp / "dyn-local-1"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(run1), "--chunkstore-id", "cs-only", "--local-port", "26500"])
+        plan1 = mesh.load(run1)
+        cluster1 = json.loads((run1 / "cluster.json").read_text())
+        equal((plan1["coordinator"]["chunkstore_control"], plan1["coordinator"]["chunkstore_id"],
+               cluster1["chunkstore"]["address"], len(plan1["chunkstores"]), len(cluster1["chunkstores"])),
+              ("127.0.0.1:26511", "cs-only", "127.0.0.1:26510", 1, 1),
+              "N==1 preserves plain host:port alongside 1-element chunkstores list")
+        coord1_argv = mesh.coordinator_java_args({"coordinatorXmx": "1G"}, "/opt/c", plan1["coordinator"])
+        check("--chunkstore-control" in coord1_argv and "--chunkstore-id" in coord1_argv
+              and coord1_argv[coord1_argv.index("--chunkstore-id") + 1] == "cs-only",
+              f"N==1 coordinator args keep --chunkstore-id: {coord1_argv}")
+
+        # 3) Validation guards for counts, conflicting flags, duplicate IDs, port collisions, and WAL bounds
+        check("--chunkstores must be >= 1" in str(exits(mesh.main, [
+            "plan", "--dynamic", "--run", str(tmp / "b1"), "--chunkstores", "0"])), "chunkstores=0 refused")
+        check("cannot be combined" in str(exits(mesh.main, [
+            "plan", "--dynamic", "--run", str(tmp / "b2"), "--chunkstores", "2", "--chunkstore", "cs-1"])),
+            "--chunkstore + --chunkstores conflict refused")
+        check("--chunkstore-id cannot be used" in str(exits(mesh.main, [
+            "plan", "--dynamic", "--run", str(tmp / "b3"), "--chunkstores", "2", "--chunkstore-id", "cs-x"])),
+            "--chunkstore-id with N>1 refused")
+        check("duplicate node id" in str(exits(mesh.main, [
+            "plan", "--dynamic", "--run", str(tmp / "b4"),
+            "--chunkstore", "cs-1=192.0.2.10", "--chunkstore", "cs-1=192.0.2.11"])),
+            "duplicate shard IDs refused")
+        check("port collision" in str(exits(mesh.main, [
+            "plan", "--dynamic", "--run", str(tmp / "b5"),
+            "--chunkstore", "cs-1=192.0.2.10:25710", "--chunkstore", "cs-2=192.0.2.10:25711"])),
+            "control/data port collision on same host refused")
+        check("--wal-hard-limit-mb" in str(exits(mesh.main, [
+            "plan", "--dynamic", "--run", str(tmp / "b6"),
+            "--wal-soft-limit-mb", "128", "--wal-hard-limit-mb", "64"])),
+            "wal-hard-limit-mb < wal-soft-limit-mb refused")
+        check("--wal-checkpoint-interval-ms" in str(exits(mesh.main, [
+            "plan", "--dynamic", "--run", str(tmp / "b7"), "--wal-checkpoint-interval-ms", "-5"])),
+            "negative wal-checkpoint-interval-ms refused")
+
+
+def test_dynamic_multishard_up_down():
+    """Multi-shard dynamic_start_stages / dynamic_stop_stages and remote + local up/down with 3 ChunkStore shards."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        hosts = tmp / "hosts.txt"
+        hosts.write_text("\n".join([
+            "vm-coord 192.0.2.1 100.64.0.1",
+            "vm-cs1 192.0.2.10 100.64.0.10",
+            "vm-cs2 192.0.2.11 100.64.0.11",
+            "vm-cs3 192.0.2.12 100.64.0.12",
+            "vm-p1 192.0.2.20 100.64.0.20",
+            "vm-s1 192.0.2.21 100.64.0.21",
+            "vm-sb1 192.0.2.22 100.64.0.22",
+        ]) + "\n")
+        rem = tmp / "dyn-rem-3"
+        with quiet():
+            mesh.main([
+                "plan", "--dynamic", "--run", str(rem), "--hosts", str(hosts),
+                "--chunkstores", "3",
+                "--wal-checkpoint-interval-ms", "10000", "--wal-soft-limit-mb", "48", "--wal-hard-limit-mb", "192",
+                "--proxy", "proxy-1", "--active-sims", "1", "--standby-sims", "1",
+            ])
+        rplan = mesh.load(rem)
+        equal([(st, [n["id"] for n in nodes]) for st, nodes in mesh.dynamic_start_stages(rplan)],
+              [("coordinator", ["coord-1"]),
+               ("chunkstore", ["chunkstore-1", "chunkstore-2", "chunkstore-3"]),
+               ("sim", ["sim-1", "standby-1"]),
+               ("proxy", ["proxy-1"])],
+              "start stages group all 3 chunkstores between coordinator and sims")
+        equal([(st, [n["id"] for n in nodes]) for st, nodes in mesh.dynamic_stop_stages(rplan)],
+              [("proxy", ["proxy-1"]),
+               ("sim", ["sim-1", "standby-1"]),
+               ("chunkstore", ["chunkstore-1", "chunkstore-2", "chunkstore-3"]),
+               ("coordinator", ["coord-1"])],
+              "stop stages reverse order with all 3 chunkstores between sims and coordinator")
+
+        (tmp / "api.jar").write_bytes(b"a")
+        (tmp / "launch.jar").write_bytes(b"l")
+        (tmp / "coord.jar").write_bytes(b"c")
+        (tmp / "cs.jar").write_bytes(b"s")
+        mod = fake_jar(tmp / "mod.jar", fleet_config=True, fake_fleet=True, locator=True)
+        with quiet():
+            mesh.main(["payload", "--dynamic", "--run", str(rem), "--mod-jar", str(mod),
+                       "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"),
+                       "--coordinator-jar", str(tmp / "coord.jar"), "--chunkstore-jar", str(tmp / "cs.jar"), "--fake"])
+
+        up_order, up_scripts = [], {}
+        down_order, down_cmds = [], {}
+        order_lock = threading.Lock()
+        kept_ssh = mesh.ssh
+
+        def fake_up_ssh(node, command, timeout=120, input=None):
+            with order_lock:
+                up_order.append((node["role"], node["id"], "prestop" if input is None else "up"))
+                if input is not None:
+                    up_scripts[node["id"]] = input
+            return "stopped\n" if input is None else "started\n"
+
+        def fake_down_ssh(node, command, timeout=120, input=None):
+            with order_lock:
+                down_order.append((node["role"], node["id"]))
+                down_cmds[node["id"]] = command
+            return "stopped\n"
+
+        mesh.ssh = fake_up_ssh
+        try:
+            with quiet():
+                mesh.main(["up", "--run", str(rem), "--restart-only", "--fresh"])
+        finally:
+            mesh.ssh = kept_ssh
+
+        up_roles = [r for r, _, kind in up_order if kind == "up"]
+        equal(up_roles, ["coordinator", "chunkstore", "chunkstore", "chunkstore", "sim", "sim", "proxy"],
+              f"remote up starts all 3 chunkstores after coordinator and before sims: {up_order}")
+        want_ctrl = "chunkstore-1=192.0.2.10:25711,chunkstore-2=192.0.2.11:25711,chunkstore-3=192.0.2.12:25711"
+        want_data = "chunkstore-1=192.0.2.10:25710,chunkstore-2=192.0.2.11:25710,chunkstore-3=192.0.2.12:25710"
+        check(f"--chunkstore-control {want_ctrl}" in up_scripts["coord-1"]
+              and "--chunkstore-id" not in up_scripts["coord-1"],
+              "coordinator systemd unit carries multi-shard control CSV without --chunkstore-id")
+        check(f"-Dcrowdedkingdoms.server.chunkStore={want_data}" in up_scripts["sim-1"],
+              "sim systemd unit carries multi-shard data CSV")
+        for sid in ("chunkstore-1", "chunkstore-2", "chunkstore-3"):
+            sc = up_scripts[sid]
+            check(f"/etc/systemd/system/mc-mesh-{sid}.service" in sc
+                  and f"EnvironmentFile=/opt/mc-mesh/{sid}/crowdy.env" in sc
+                  and f"--id {sid}" in sc
+                  and f"--data-dir /opt/mc-mesh/{sid}/data" in sc
+                  and "rm -rf world server.log steps.txt state data" in sc
+                  and "--wal-checkpoint-interval-ms 10000" in sc
+                  and "--wal-soft-limit-mb 48" in sc
+                  and "--wal-hard-limit-mb 192" in sc
+                  and "CROWDY_CLUSTER_SECRET" not in sc,
+                  f"shard {sid} systemd unit has isolated unit/env/fresh/WAL and no secret on argv")
+
+        mesh.ssh = fake_down_ssh
+        try:
+            with quiet():
+                mesh.main(["down", "--run", str(rem), "--wait", "20"])
+        finally:
+            mesh.ssh = kept_ssh
+        equal([r for r, _ in down_order], ["proxy", "sim", "sim", "chunkstore", "chunkstore", "chunkstore", "coordinator"],
+              f"remote down stops all 3 chunkstores after sims and before coordinator: {down_order}")
+        for sid in ("chunkstore-1", "chunkstore-2", "chunkstore-3"):
+            check(f"systemctl stop mc-mesh-{sid}" in down_cmds[sid] and "console stop" not in down_cmds[sid],
+                  f"shard {sid} stops via its own systemd unit")
+
+        # Local 3-shard up/down with stub `java`: parallel shard start, --fresh data wipe, env-only secret, reverse stop
+        lrun = tmp / "dyn-loc-3"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(lrun), "--chunkstores", "3",
+                       "--wal-checkpoint-interval-ms", "12000", "--wal-soft-limit-mb", "32", "--wal-hard-limit-mb", "96",
+                       "--proxy", "proxy-1", "--active-sims", "1", "--standby-sims", "0", "--local-port", "26300"])
+        with quiet():
+            mesh.main(["payload", "--dynamic", "--run", str(lrun), "--mod-jar", str(mod),
+                       "--fabric-api", str(tmp / "api.jar"), "--fabric-launch", str(tmp / "launch.jar"),
+                       "--coordinator-jar", str(tmp / "coord.jar"), "--chunkstore-jar", str(tmp / "cs.jar"), "--fake"])
+        lplan = mesh.load(lrun)
+        # Seed stale marker files in each shard's data dir to verify --fresh wipes them
+        for cs in lplan["chunkstores"]:
+            stale_dir = Path(cs["data_dir"])
+            stale_dir.mkdir(parents=True, exist_ok=True)
+            (stale_dir / "stale.marker").write_text("old")
+
+        start_log = tmp / "start3.log"
+        stop_log = tmp / "stop3.log"
+        env_log = tmp / "env3.log"
+        args_log = tmp / "args3.log"
+        fake_bin = tmp / "fakebin3"
+        fake_bin.mkdir()
+        fake_java = fake_bin / "java"
+        fake_java.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, sys, time\n"
+            "argv_list = sys.argv[1:]\n"
+            "argv = ' '.join(argv_list)\n"
+            "def flag_val(name):\n"
+            "    return argv_list[argv_list.index(name) + 1] if name in argv_list else ''\n"
+            "if 'crowdycraft-coordinator.jar' in argv:\n"
+            "    role, nid = 'coordinator', flag_val('--id')\n"
+            "    print(f'CrowdyCraft Coordinator listening on {flag_val(\"--bind\")}', flush=True)\n"
+            "elif 'crowdycraft-chunkstore.jar' in argv:\n"
+            "    role, nid = 'chunkstore', flag_val('--id')\n"
+            "    print(f'CrowdyCraft ChunkStore listening on {flag_val(\"--bind\")}', flush=True)\n"
+            "elif 'clusterRole=proxy' in argv:\n"
+            "    role, nid = 'proxy', 'proxy-1'\n"
+            "    print('[12:00:00] [Server thread/INFO]: Done (0.1s)!', flush=True)\n"
+            "    print(\"[12:00:01] [Server thread/INFO]: Crowded Kingdoms proxy 'proxy-1': active\", flush=True)\n"
+            "else:\n"
+            "    role, nid = 'sim', 'sim-1'\n"
+            "    print('[12:00:00] [Server thread/INFO]: Done (0.1s)!', flush=True)\n"
+            "    print('[12:00:01] [Server thread/INFO]: Crowded Kingdoms meter: tps=20.0 msptAvg=1.0 msptP95=1.5 msptMax=2.0 players=0 links=0 heapMB=200', flush=True)\n"
+            f"open({str(start_log)!r}, 'a').write(f'{{role}}:{{nid}}\\n')\n"
+            f"open({str(env_log)!r}, 'a').write(f'{{nid}}:env={{bool(os.environ.get(\"CROWDY_CLUSTER_SECRET\"))}}:argv={{\"CROWDY_CLUSTER_SECRET\" in argv}}\\n')\n"
+            f"open({str(args_log)!r}, 'a').write(f'{{nid}}|{{argv}}\\n')\n"
+            "def h(s, f):\n"
+            f"    open({str(stop_log)!r}, 'a').write(f'{{role}}:{{nid}}\\n')\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, h)\n"
+            "while True: time.sleep(0.1)\n"
+        )
+        fake_java.chmod(0o755)
+        old_path = os.environ.get("PATH", "")
+        old_popen = subprocess.Popen
+        spawned = []
+
+        def tracked_popen(*pargs, **pkwargs):
+            proc = old_popen(*pargs, **pkwargs)
+            if pargs and isinstance(pargs[0], list) and pargs[0] and pargs[0][0] == "java":
+                spawned.append(proc)
+                threading.Thread(target=proc.wait, daemon=True).start()
+            return proc
+
+        os.environ["PATH"] = f"{fake_bin}:{old_path}"
+        subprocess.Popen = tracked_popen
+        try:
+            with quiet():
+                mesh.main(["up", "--run", str(lrun), "--fresh"])
+            for cs in lplan["chunkstores"]:
+                check(not (Path(cs["data_dir"]) / "stale.marker").exists(), f"--fresh wiped {cs['id']} data dir")
+            started_roles = [line.split(":")[0] for line in start_log.read_text().splitlines()]
+            equal(started_roles, ["coordinator", "chunkstore", "chunkstore", "chunkstore", "sim", "proxy"],
+                  f"local 3-shard startup order: {started_roles}")
+            env_lines = set(env_log.read_text().splitlines())
+            for sid in ("coord-1", "chunkstore-1", "chunkstore-2", "chunkstore-3"):
+                check(f"{sid}:env=True:argv=False" in env_lines, f"{sid} gets secret via env only: {env_lines}")
+            argv_by_id = dict(line.split("|", 1) for line in args_log.read_text().splitlines())
+            for sid in ("chunkstore-1", "chunkstore-2", "chunkstore-3"):
+                check("--wal-checkpoint-interval-ms 12000" in argv_by_id[sid]
+                      and "--wal-soft-limit-mb 32" in argv_by_id[sid]
+                      and "--wal-hard-limit-mb 96" in argv_by_id[sid],
+                      f"local {sid} received WAL CLI flags")
+            with quiet():
+                mesh.main(["down", "--run", str(lrun), "--wait", "5"])
+            for p in spawned:
+                p.wait(timeout=5)
+            stopped_roles = [line.split(":")[0] for line in stop_log.read_text().splitlines()]
+            equal(stopped_roles, ["proxy", "sim", "chunkstore", "chunkstore", "chunkstore", "coordinator"],
+                  f"local 3-shard shutdown order: {stopped_roles}")
+        finally:
+            subprocess.Popen = old_popen
+            os.environ["PATH"] = old_path
+            for p in spawned:
+                if p.poll() is None:
+                    p.kill()
+
+
+def test_dynamic_multishard_watch():
+    """watch aggregates chunkStoreCommitP99Ms (max), staleEpochCount (sum), WAL metrics, and per-shard reporting across 4 shards."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "dyn-watch-4"
+        with quiet():
+            mesh.main(["plan", "--dynamic", "--run", str(run), "--chunkstores", "4",
+                       "--proxy", "proxy-1", "--active-sims", "2", "--standby-sims", "0"])
+        plan = mesh.load(run)
+        for node in mesh.dynamic_nodes(plan):
+            mesh.local_folder(run, node).mkdir(parents=True, exist_ok=True)
+        (mesh.local_folder(run, plan["coordinator"]) / "server.log").write_text(
+            "[2026-12-15T12:00:05Z] [coord/INFO]: Crowded Kingdoms coordinator: activeCells=8 standbySims=0 cellMigrations=3 cutoverMs=16.2 staleEpochCount=0\n"
+        )
+        # Populate shards 1..3 first (leave shard 4 silent to test per-shard reporting status)
+        (mesh.local_folder(run, plan["chunkstores"][0]) / "server.log").write_text(
+            "[2026-12-15T12:00:05Z] [chunkstore/INFO]: Crowded Kingdoms chunkstore: getCount=100 putCount=40 batchPutCount=10 staleEpochCount=0 commitLatencyP50Ms=0.40 chunkStoreCommitP99Ms=2.50 archiveQueueDepth=0 archiveErrors=0 walBytes=1048576 walCheckpoints=2 walEscalations=0\n"
+            "[2026-12-15T12:00:10Z] [chunkstore/INFO]: Crowded Kingdoms chunkstore: getCount=150 putCount=60 batchPutCount=15 staleEpochCount=0 commitLatencyP50Ms=0.45 chunkStoreCommitP99Ms=3.10 archiveQueueDepth=0 archiveErrors=0 walBytes=524288 walCheckpoints=4 walEscalations=1\n"
+        )
+        (mesh.local_folder(run, plan["chunkstores"][1]) / "server.log").write_text(
+            "[2026-12-15T12:00:10Z] [chunkstore/INFO]: Crowded Kingdoms chunkstore: getCount=200 putCount=80 batchPutCount=20 staleEpochCount=0 commitLatencyP50Ms=0.60 chunkStoreCommitP99Ms=7.85 archiveQueueDepth=1 archiveErrors=0 walBytes=4194304 walCheckpoints=5 walEscalations=0\n"
+        )
+        (mesh.local_folder(run, plan["chunkstores"][2]) / "server.log").write_text(
+            "[2026-12-15T12:00:10Z] [chunkstore/INFO]: Crowded Kingdoms chunkstore: getCount=120 putCount=50 batchPutCount=12 staleEpochCount=0 commitLatencyP50Ms=0.35 chunkStoreCommitP99Ms=4.20 archiveQueueDepth=0 archiveErrors=0 walBytes=2097152 walCheckpoints=3 walEscalations=2\n"
+        )
+        (mesh.local_folder(run, plan["sims"][0]) / "server.log").write_text(
+            meter(tps=20.0, p95=11.0, players=30, feat=late(kept={"chunksNow": 300}), at="12:00:10") + "\n"
+        )
+        (mesh.local_folder(run, plan["sims"][1]) / "server.log").write_text(
+            meter(tps=20.0, p95=12.0, players=35, feat=late(kept={"chunksNow": 340}), at="12:00:10") + "\n"
+        )
+        (mesh.local_folder(run, plan["proxies"][0]) / "server.log").write_text(
+            meter(tps=20.0, p95=1.2, players=65, at="12:00:10") + "\n"
+        )
+
+        one = mesh.sample(run, plan)
+        dyn = one["dynamic"]
+        equal((dyn["chunkStoreCommitP99Ms"], dyn["staleEpochCount"],
+               dyn["walBytesMax"], dyn["walCheckpointsTotal"], dyn["walEscalationsTotal"]),
+              (7.85, 0, 4194304, 12, 3),
+              "multi-shard watch aggregates max p99, sum stale, max walBytes, sum checkpoints & escalations")
+        equal([(c["id"], c["reporting"]) for c in dyn["chunkstores"]],
+              [("chunkstore-1", True), ("chunkstore-2", True), ("chunkstore-3", True), ("chunkstore-4", False)],
+              "per-shard reporting reflects silent shard 4")
+
+        # Now shard 4 reports with higher p99 and WAL, and shard 3 logs STALE_EPOCH
+        (mesh.local_folder(run, plan["chunkstores"][3]) / "server.log").write_text(
+            "[2026-12-15T12:00:15Z] [chunkstore/INFO]: Crowded Kingdoms chunkstore: getCount=90 putCount=30 batchPutCount=8 staleEpochCount=0 commitLatencyP50Ms=0.55 chunkStoreCommitP99Ms=9.40 archiveQueueDepth=0 archiveErrors=0 walBytes=8388608 walCheckpoints=6 walEscalations=1\n"
+        )
+        with open(mesh.local_folder(run, plan["chunkstores"][2]) / "server.log", "a") as f:
+            f.write("[2026-12-15T12:00:16Z] [chunkstore/WARN]: Crowded Kingdoms chunkstore: rejected PutChunk from sim-1: STALE_EPOCH (current=7)\n")
+
+        two = mesh.sample(run, plan)
+        dyn2 = two["dynamic"]
+        equal((dyn2["chunkStoreCommitP99Ms"], dyn2["staleEpochCount"],
+               dyn2["walBytesMax"], dyn2["walCheckpointsTotal"], dyn2["walEscalationsTotal"]),
+              (9.4, 1, 8388608, 18, 4),
+              "all 4 shards aggregated after shard 4 joins and shard 3 logs STALE_EPOCH")
+        equal([c["reporting"] for c in dyn2["chunkstores"]], [True, True, True, True], "all 4 shards reporting")
+        equal({c["id"]: c["staleEpochCount"] for c in dyn2["chunkstores"]},
+              {"chunkstore-1": 0, "chunkstore-2": 0, "chunkstore-3": 1, "chunkstore-4": 0},
+              "per-shard staleEpochCount attributes failure to shard 3")
+
+        with quiet() as (out, _):
+            mesh.main(["watch", "--run", str(run)])
+        text = out.getvalue()
+        check("commitP99=9.4 ms" in text and "STALE_EPOCH=1 [FAILURE: STALE_EPOCH > 0]" in text
+              and "shards=4/4" in text and "walMax=8388608B" in text
+              and "walCkpt=18" in text and "walEsc=4" in text,
+              f"watch prints multi-shard summary and WAL stats:\n{text}")
+
+
+def test_holdlog_dynamic_multishard():
+    """holdlog aggregates multi-shard ChunkStore logs (declared & conventional filenames), WAL metrics, and fails on ANY shard STALE_EPOCH."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        run = tmp / "dyn-hold-4"
+        with quiet():
+            mesh.main([
+                "plan", "--dynamic", "--run", str(run),
+                "--chunkstore", "cs-1", "--chunkstore", "cs-2", "--chunkstore", "cs-3", "--chunkstore", "cs-4",
+                "--proxy", "proxy-1", "--active-sims", "2", "--standby-sims", "0",
+            ])
+        grid = mesh.load(run)
+        logs = tmp / "logs"
+        logs.mkdir()
+        (logs / "coord-1.log").write_text(
+            "[12:00:05] [coord/INFO]: Crowded Kingdoms coordinator: activeCells=8 standbySims=0 cellMigrations=1 cutoverMs=19.5 staleEpochCount=0\n"
+        )
+        (logs / "cs-1.log").write_text("\n".join([
+            "[11:55:00] [chunkstore/WARN]: out-of-window STALE_EPOCH ignored",
+            "[2026-12-15T12:00:05Z] [chunkstore/INFO]: Crowded Kingdoms chunkstore: getCount=100 putCount=50 batchPutCount=10 staleEpochCount=0 commitLatencyP50Ms=0.30 chunkStoreCommitP99Ms=2.10 archiveQueueDepth=0 archiveErrors=0 walBytes=1000000 walCheckpoints=2 walEscalations=0",
+            "[2026-12-15T12:00:25Z] [chunkstore/INFO]: Crowded Kingdoms chunkstore: getCount=200 putCount=90 batchPutCount=20 staleEpochCount=0 commitLatencyP50Ms=0.35 chunkStoreCommitP99Ms=3.40 archiveQueueDepth=0 archiveErrors=0 walBytes=2000000 walCheckpoints=5 walEscalations=1",
+        ]) + "\n")
+        (logs / "cs-2.log").write_text(
+            "[2026-12-15T12:00:15Z] [chunkstore/INFO]: Crowded Kingdoms chunkstore: getCount=150 putCount=70 batchPutCount=15 staleEpochCount=0 commitLatencyP50Ms=0.50 chunkStoreCommitP99Ms=8.75 archiveQueueDepth=2 archiveErrors=0 walBytes=6000000 walCheckpoints=4 walEscalations=0\n"
+        )
+        (logs / "cs-3.log").write_text(
+            "[2026-12-15T12:00:20Z] [chunkstore/INFO]: Crowded Kingdoms chunkstore: getCount=120 putCount=60 batchPutCount=12 staleEpochCount=0 commitLatencyP50Ms=0.40 chunkStoreCommitP99Ms=5.20 archiveQueueDepth=0 archiveErrors=0 walBytes=3000000 walCheckpoints=3 walEscalations=2\n"
+        )
+        # Write shard 4 as gzipped log to verify .log.gz shard support too
+        with gzip.open(logs / "cs-4.log.gz", "wt") as gf:
+            gf.write("[2026-12-15T12:00:22Z] [chunkstore/INFO]: Crowded Kingdoms chunkstore: getCount=110 putCount=45 batchPutCount=9 staleEpochCount=0 commitLatencyP50Ms=0.42 chunkStoreCommitP99Ms=4.60 archiveQueueDepth=0 archiveErrors=0 walBytes=9000000 walCheckpoints=6 walEscalations=1\n")
+        (logs / "sim-1.log").write_text(meter(at="12:00:10", players=40, feat=late(kept={"chunksNow": 300})) + "\n")
+        (logs / "sim-2.log").write_text(meter(at="12:00:10", players=45, feat=late(kept={"chunksNow": 350})) + "\n")
+        (logs / "proxy-1.log").write_text(meter(at="12:00:10", players=85) + "\n")
+
+        dyn = holdlog.dynamic_metrics(grid, logs, "12:00:00", "12:00:59")
+        equal((dyn["chunkStoreCommitP99Ms"], dyn["walBytesMax"], dyn["walCheckpoints"], dyn["walEscalations"],
+               dyn["staleEpochCount"], dyn["failed"], sorted(dyn["chunkstoreShards"].keys())),
+              (8.75, 9000000, 18, 4, 0, False, ["cs-1", "cs-2", "cs-3", "cs-4"]),
+              "holdlog aggregates 4 declared shards (including .log.gz): max p99, max walBytes, sum checkpoints & escalations")
+
+        out_json = tmp / "multi.json"
+        with quiet() as (out, err):
+            rc = holdlog.main(["--run", str(run), "--logs", str(logs), "--from", "12:00:00", "--to", "12:00:59", "--json", str(out_json)])
+        equal(rc, 0, f"healthy 4-shard holdlog exits 0: {err.getvalue()}")
+        md = out.getvalue()
+        check("**chunkStoreCommitP99Ms**: 8.75 ms (4 shards:" in md
+              and "`walBytesMax` 9,000,000 B" in md and "`walCheckpoints` 18" in md and "`walEscalations` 4" in md
+              and "**STALE_EPOCH count (`staleEpochCount`)**: 0 (PASS)" in md,
+              f"4-shard markdown report:\n{md[md.find('### Dynamic'):]}")
+        jdata = json.loads(out_json.read_text())["dynamic"]
+        equal((jdata["chunkStoreCommitP99Ms"], jdata["walBytesMax"], jdata["walCheckpoints"], jdata["walEscalations"], jdata["failed"]),
+              (8.75, 9000000, 18, 4, False), "holdlog JSON carries multi-shard WAL and commit p99 metrics")
+
+        # Inject STALE_EPOCH on cs-3 (1) and cs-4 (2) -> holdlog sums across shards, attributes each shard, fails & exits 1
+        with open(logs / "cs-3.log", "a") as f:
+            f.write("[2026-12-15T12:00:30Z] [chunkstore/ERROR]: PutChunk rejected for sim-1: STALE_EPOCH expected=8 got=7\n")
+        with gzip.open(logs / "cs-4.log.gz", "at") as gf:
+            gf.write("[2026-12-15T12:00:31Z] [chunkstore/ERROR]: BatchPut rejected for sim-2: PutStatus.STALE_EPOCH expected=9 got=8\n")
+            gf.write("[2026-12-15T12:00:32Z] [chunkstore/ERROR]: PutChunk rejected for sim-2: STALE_EPOCH expected=9 got=8\n")
+        dyn_bad = holdlog.dynamic_metrics(grid, logs, "12:00:00", "12:00:59")
+        equal((dyn_bad["staleEpochCount"], dyn_bad["failed"], dyn_bad["staleEpochBySource"]),
+              (3, True, {"cs-3": 1, "cs-4": 2}),
+              "holdlog sums STALE_EPOCH across shards with exact per-shard attribution")
+        with quiet() as (out_bad, err_bad):
+            rc_bad = holdlog.main(["--run", str(run), "--logs", str(logs), "--from", "12:00:00", "--to", "12:00:59"])
+        equal(rc_bad, 1, "holdlog exits 1 when ANY shard logs STALE_EPOCH")
+        check("FAILURE: STALE_EPOCH count (`staleEpochCount`): 3 (must be 0; cs-3 1, cs-4 2)" in out_bad.getvalue()
+              and "holdlog: FAILURE: STALE_EPOCH violation: staleEpochCount=3" in err_bad.getvalue(),
+              f"holdlog attributes multi-shard STALE_EPOCH in markdown & stderr:\n{out_bad.getvalue()[-600:]}\nERR:{err_bad.getvalue()}")
+
+        # Also test conventional chunkstore-*.log auto-discovery when mesh.json has only legacy single chunkstore
+        legacy_grid = dict(grid)
+        legacy_grid.pop("chunkstores", None)
+        legacy_grid["chunkstore"] = {"id": "chunkstore-1"}
+        conv_logs = tmp / "conv-logs"
+        conv_logs.mkdir()
+        (conv_logs / "chunkstore-1.log").write_text(
+            "[12:00:10] [cs/INFO]: Crowded Kingdoms chunkstore: chunkStoreCommitP99Ms=3.20 staleEpochCount=0 walBytes=500000 walCheckpoints=2 walEscalations=0\n"
+        )
+        (conv_logs / "chunkstore-2.log").write_text(
+            "[12:00:11] [cs/INFO]: Crowded Kingdoms chunkstore: chunkStoreCommitP99Ms=6.50 staleEpochCount=0 walBytes=1500000 walCheckpoints=3 walEscalations=1\n"
+        )
+        (conv_logs / "chunkstore-3.log").write_text(
+            "[12:00:12] [cs/WARN]: rejected PutChunk: STALE_EPOCH\n"
+        )
+        dyn_conv = holdlog.dynamic_metrics(legacy_grid, conv_logs, "12:00:00", "12:00:59")
+        equal((sorted(dyn_conv["chunkstoreShards"].keys()), dyn_conv["chunkStoreCommitP99Ms"],
+               dyn_conv["walBytesMax"], dyn_conv["walCheckpoints"], dyn_conv["walEscalations"],
+               dyn_conv["staleEpochCount"], dyn_conv["staleEpochBySource"], dyn_conv["failed"]),
+              (["chunkstore-1", "chunkstore-2", "chunkstore-3"], 6.5, 1500000, 5, 1, 1, {"chunkstore-3": 1}, True),
+              "holdlog auto-discovers conventional chunkstore-*.log files even on legacy mesh.json")
+
+
 SECTIONS = {
     "mesh": [test_meter, test_slow_lines, test_layout, test_summary, test_show, test_stats, test_payload, test_switches, test_config_switches, test_hosts, test_bots, test_look, test_boxes, test_watch, test_watch_places,
              test_down, test_remote_stop, test_stage],
@@ -3993,8 +4546,12 @@ SECTIONS = {
 # (Added here and not in the line above it: that line is beside one another open change edits.)
 SECTIONS["holdlog"].append(test_unsaved_record)
 SECTIONS["holdlog"].append(test_holdlog_dynamic)
+SECTIONS["holdlog"].append(test_holdlog_dynamic_multishard)
 SECTIONS["mesh"].append(test_tier_guard)
-SECTIONS["mesh"].extend([test_dynamic_plan, test_dynamic_payload, test_dynamic_up_down, test_dynamic_watch])
+SECTIONS["mesh"].extend([
+    test_dynamic_plan, test_dynamic_payload, test_dynamic_up_down, test_dynamic_watch,
+    test_dynamic_multishard_plan_and_payload, test_dynamic_multishard_up_down, test_dynamic_multishard_watch,
+])
 SECTIONS["managed_players"].append(test_managed_players_guard)
 
 
