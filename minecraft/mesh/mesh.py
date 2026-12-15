@@ -1581,7 +1581,6 @@ def dynamic_server_java_args(mesh, settings, folder, server):
     shift = mesh.get("base_cell_shift", DEFAULT_BASE_CELL_SHIFT)
     args = [f"-Xms{xmx}", f"-Xmx{xmx}", "-XX:+UseG1GC", "-XX:MaxGCPauseMillis=40", "-Djava.awt.headless=true",
             "-Dminecraft.api.discovery.host=http://127.0.0.1:9/",
-            f"-Dcrowdedkingdoms.server.cluster={folder}/cluster.json",
             f"-Dcrowdedkingdoms.server.clusterId={server['id']}",
             f"-Dcrowdedkingdoms.server.clusterRole={role}",
             f"-Dcrowdedkingdoms.server.coordinator={coord['host']}:{coord['port']}",
