@@ -7,6 +7,7 @@ The driver is scenario.py's ssh and Reach. The command passes the pair's own log
 ```bash
 python minecraft/regression/regression.py
 python minecraft/regression/regression.py hotbar --west <west-host> --east <east-host> --player SeamWest1126
+python minecraft/regression/regression.py move --west <west-host> --east <east-host> --player SeamMove1207
 python minecraft/regression/regression.py blocks --west <west-host> --east <east-host> --player SeamBlock1207
 python minecraft/regression/regression.py ride --west <west-host> --east <east-host> --player SeamRide1207
 python minecraft/regression/regression.py all --west <west-host> --east <east-host> --player SeamWest1126
@@ -28,6 +29,19 @@ python minecraft/regression/regression.py hotbar --until B --west <west-host> --
 ```
 
 `--until A` stops after the nine items are in place. `--until B` stops after the one replacement, before the cross. The default is the full cross.
+
+## move
+
+One Seam player walks from the west server to the east server. The line is block x = 2000. Their saved place is x = 1900, y = 100, z = -30, so logging in does not hand them across. `tp` puts them at x = 1990, z = -30. `fly` then walks them (0.2158 blocks a tick) to x = 2012. The client step is `client <name> 25565` inside the west server.
+
+On this pair the cross is a relay handoff. The west log must show `crossed into` and `handed on` `by the relay` for that player, and `Headless client <name> reached 2012`. The east log must show `Crowded Kingdoms cluster: <name> plays on` with `(transferred`, and `data get entity <name> Pos` must come back as `System chat:` for that player on the east side of the line. The run fails if the west log shows `Headless client <name>: disconnected:` during the walk, or either log shows `<name> moved too quickly!` or `<name> moved wrongly!`. The player's `quit` is sent after those checks.
+
+`--player` defaults to SeamMove1207 when neither `--player` nor `SEAM_PLAYER` is set. `all` still needs a player, because it also runs hotbar.
+
+```bash
+python minecraft/regression/regression.py move --west <west-host> --east <east-host>
+python minecraft/regression/regression.py move --west <west-host> --east <east-host> --player SeamMove1207
+```
 
 ## blocks
 
