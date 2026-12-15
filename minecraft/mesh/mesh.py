@@ -411,12 +411,32 @@ def plan_dynamic(args):
         str(local_folder(run, coordinator) / "state") if coordinator["ssh"] is None else f"{dynamic_remote_dir(coordinator)}/state"
     )
     coordinator["base_cell_shift"] = shift
+    coordinator["max_players"] = args.max_players
+    coordinator["max_loaded_chunks"] = args.max_loaded_chunks
+    coordinator["target_mspt"] = args.target_mspt
+    coordinator["idle_release_ms"] = args.idle_release_ms
+    coordinator["auto_balance"] = bool(args.auto_balance)
+    if args.split_players is not None:
+        coordinator["split_players"] = args.split_players
+    if args.split_mspt is not None:
+        coordinator["split_mspt"] = args.split_mspt
+    if args.split_sustained_ms is not None:
+        coordinator["split_sustained_ms"] = args.split_sustained_ms
+    if args.min_split_dwell_ms is not None:
+        coordinator["min_split_dwell_ms"] = args.min_split_dwell_ms
+    if args.merge_sustained_ms is not None:
+        coordinator["merge_sustained_ms"] = args.merge_sustained_ms
 
     chunkstore = place_node(cs_spec, "chunkstore", base_port + 10, CHUNKSTORE_PORT, with_link=False)
+    chunkstore["control_port"] = chunkstore["port"] + 1
+    chunkstore["coordinator_id"] = coordinator["id"]
+    chunkstore["base_cell_shift"] = shift
     chunkstore["data_dir"] = args.chunkstore_data_dir or (
         str(local_folder(run, chunkstore) / "data") if chunkstore["ssh"] is None else f"{dynamic_remote_dir(chunkstore)}/data"
     )
     chunkstore["s3_bucket"] = args.chunkstore_s3_bucket or None
+    coordinator["chunkstore_control"] = f"{chunkstore['host']}:{chunkstore['control_port']}"
+    coordinator["chunkstore_id"] = chunkstore["id"]
 
     cell_chunks = 1 << shift
     cols = max(1, math.ceil(math.sqrt(len(sim_active_specs))))
@@ -1501,20 +1521,52 @@ def coordinator_java_args(settings, folder, node):
     args += ["-jar", f"{folder}/coordinator/crowdycraft-coordinator.jar",
              "--bind", f"{node['bind']}:{node['port']}",
              "--id", node["id"],
+             "--dynamic",
              "--state-dir", state_dir,
              "--base-shift", str(shift),
-             "--seed-cluster", f"{folder}/cluster.json"]
+             "--telemetry-interval-ms", "5000"]
+    if node.get("chunkstore_control"):
+        args += ["--chunkstore-control", node["chunkstore_control"],
+                 "--chunkstore-id", node.get("chunkstore_id", "chunkstore-1")]
+    if node.get("max_players"):
+        args += ["--max-players", str(node["max_players"])]
+    if node.get("max_loaded_chunks"):
+        args += ["--max-loaded-chunks", str(node["max_loaded_chunks"])]
+    if node.get("target_mspt"):
+        args += ["--target-mspt", f"{node['target_mspt']:g}"]
+    if node.get("idle_release_ms") is not None:
+        args += ["--idle-release-ms", str(node["idle_release_ms"])]
+    if node.get("auto_balance"):
+        args.append("--auto-balance")
+    if node.get("split_players") is not None:
+        args += ["--split-players", str(node["split_players"])]
+    if node.get("split_mspt") is not None:
+        args += ["--split-mspt", f"{node['split_mspt']:g}"]
+    if node.get("split_sustained_ms") is not None:
+        args += ["--split-sustained-ms", str(node["split_sustained_ms"])]
+    if node.get("min_split_dwell_ms") is not None:
+        args += ["--min-split-dwell-ms", str(node["min_split_dwell_ms"])]
+    if node.get("merge_sustained_ms") is not None:
+        args += ["--merge-sustained-ms", str(node["merge_sustained_ms"])]
     return args
 
 
 def chunkstore_java_args(settings, folder, node):
     xmx = settings.get("chunkstoreXmx", "2G")
     data_dir = node.get("data_dir") or f"{folder}/data"
-    args = [f"-Xms{xmx}", f"-Xmx{xmx}", "-XX:+UseG1GC", "-Djava.awt.headless=true"]
+    ctrl_port = node.get("control_port") or (node["port"] + 1)
+    shift = node.get("base_cell_shift", DEFAULT_BASE_CELL_SHIFT)
+    args = [f"-Xms{xmx}", f"-Xmx{xmx}", "-XX:+UseG1GC", "-Djava.awt.headless=true",
+            "--enable-native-access=ALL-UNNAMED"]
     args += settings.get("flags", [])
     args += ["-jar", f"{folder}/chunkstore/crowdycraft-chunkstore.jar",
              "--bind", f"{node['bind']}:{node['port']}",
+             "--control-bind", f"{node['bind']}:{ctrl_port}",
              "--id", node["id"],
+             "--coordinator-id", node.get("coordinator_id", "coord-1"),
+             "--base-shift", str(shift),
+             "--sync", "normal",
+             "--telemetry-interval-ms", "5000",
              "--data-dir", data_dir]
     if node.get("s3_bucket"):
         args += ["--s3-bucket", node["s3_bucket"]]
@@ -1526,19 +1578,30 @@ def dynamic_server_java_args(mesh, settings, folder, server):
     xmx = settings.get("proxyXmx", "1G") if role == "proxy" else settings["xmx"]
     coord = mesh["coordinator"]
     cs = mesh["chunkstore"]
+    shift = mesh.get("base_cell_shift", DEFAULT_BASE_CELL_SHIFT)
     args = [f"-Xms{xmx}", f"-Xmx{xmx}", "-XX:+UseG1GC", "-XX:MaxGCPauseMillis=40", "-Djava.awt.headless=true",
             "-Dminecraft.api.discovery.host=http://127.0.0.1:9/",
             f"-Dcrowdedkingdoms.server.cluster={folder}/cluster.json",
             f"-Dcrowdedkingdoms.server.clusterId={server['id']}",
             f"-Dcrowdedkingdoms.server.clusterRole={role}",
             f"-Dcrowdedkingdoms.server.coordinator={coord['host']}:{coord['port']}",
+            f"-Dcrowdedkingdoms.server.coordinatorId={coord['id']}",
+            "-Dcrowdedkingdoms.server.neighborLinksOnly=true",
+            f"-Dcrowdedkingdoms.server.publicAddress={server['host']}:{server['port']}",
+            f"-Dcrowdedkingdoms.server.internalAddress={server['host']}:{server['port']}",
+            f"-Dcrowdedkingdoms.server.linkAddress={server['host']}:{server['link']}",
+            f"-Dcrowdedkingdoms.server.baseCellShift={shift}",
             f"-Dcrowdedkingdoms.env={folder}/crowdy.env",
             f"-Dcrowdedkingdoms.server.scriptFile={folder}/steps.txt",
             "-Dcrowdedkingdoms.server.meter=true"]
     if role == "proxy":
         args.append("-Dcrowdedkingdoms.server.role=proxy")
     else:
-        args.append(f"-Dcrowdedkingdoms.server.chunkStore={cs['host']}:{cs['port']}")
+        args += [f"-Dcrowdedkingdoms.server.chunkStore={cs['host']}:{cs['port']}",
+                 f"-Dcrowdedkingdoms.server.chunkStoreId={cs['id']}",
+                 "-Dcrowdedkingdoms.server.dynamicLeasing=true"]
+        if coord.get("idle_release_ms") is not None:
+            args.append(f"-Dcrowdedkingdoms.server.idleCellReleaseMs={coord['idle_release_ms']}")
     if settings["fake"]:
         args += ["-Dcrowdedkingdoms.server.fakeCk=true", f"-Dcrowdedkingdoms.server.fakeHubDir={settings.get('fakeHubDir', folder + '/fake-hub')}"]
     args += settings.get("flags", [])
@@ -1655,7 +1718,8 @@ def dynamic_remote_up(run, mesh, settings, only, args):
                 exec_args = chunkstore_java_args(settings, rdir, node)
                 extra_dir = f"mkdir -p {node.get('data_dir') or (rdir + '/data')}"
                 env_line = [f"EnvironmentFile={rdir}/crowdy.env"]
-                ports = str(node["port"])
+                ctrl_port = node.get("control_port") or (node["port"] + 1)
+                ports = f"{node['port']},{ctrl_port}"
                 mc_setup = ""
             else:
                 exec_args = dynamic_server_java_args(mesh, settings, rdir, node)
@@ -1663,7 +1727,9 @@ def dynamic_remote_up(run, mesh, settings, only, args):
                 env_line = []
                 ports = f"{node['port']},{node['link']}"
                 fallback_cfg = "crowdedkingdoms-proxy.json" if _stage == "proxy" else "crowdedkingdoms-sim.json"
-                mc_setup = f"""if [ -f config/nodes/{node['id']}.json ]; then
+                mc_setup = f"""# Strip control-plane coordinator secret from sim/proxy nodes (least privilege).
+grep -v '^CROWDY_COORDINATOR_SECRET=' crowdy.env > crowdy.env.tmp && mv crowdy.env.tmp crowdy.env && chmod 600 crowdy.env
+if [ -f config/nodes/{node['id']}.json ]; then
   cp config/nodes/{node['id']}.json config/crowdedkingdoms-server.json
 elif [ -f config/{fallback_cfg} ]; then
   cp config/{fallback_cfg} config/crowdedkingdoms-server.json
@@ -4840,6 +4906,13 @@ def main(argv=None):
     p.add_argument("--max-players", type=int, default=DEFAULT_MAX_PLAYERS, help="dynamic: per-sim max players target")
     p.add_argument("--max-loaded-chunks", type=int, default=DEFAULT_MAX_LOADED_CHUNKS, help="dynamic: per-sim max loaded chunks budget")
     p.add_argument("--target-mspt", type=float, default=DEFAULT_TARGET_MSPT, help="dynamic: target MSPT for split/merge decisions")
+    p.add_argument("--idle-release-ms", type=int, default=300000, help="dynamic: idle cell release dwell ms (default 300000)")
+    p.add_argument("--auto-balance", action="store_true", help="dynamic: enable automatic load-driven quadtree split/merge")
+    p.add_argument("--split-players", type=int, help="dynamic: player high-water threshold triggering automatic split")
+    p.add_argument("--split-mspt", type=float, help="dynamic: MSPT p95 high-water threshold triggering automatic split")
+    p.add_argument("--split-sustained-ms", type=int, help="dynamic: sustained high-load dwell ms before splitting")
+    p.add_argument("--min-split-dwell-ms", type=int, help="dynamic: minimum dwell ms after split before merge")
+    p.add_argument("--merge-sustained-ms", type=int, help="dynamic: sustained low-load dwell ms before merging")
 
     p = add("payload", cmd_payload)
     p.add_argument("--dynamic", action="store_true",
