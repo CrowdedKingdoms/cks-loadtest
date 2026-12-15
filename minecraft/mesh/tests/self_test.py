@@ -3165,6 +3165,15 @@ def test_managed_players_guard():
             seen.extend(said + [repr(state)])
             check(said[0] == "deleting 1 managed player(s) of organization 84056495811584 on dev (ck.dev.crowdedkingdoms.com)" and recorder.asked[-1] == ("https://ck.dev.crowdedkingdoms.com/graphql", True),
                   f"a runner's own call with dev's origin goes on as it did (the recorded procedure of 2026-12-06), and says its first line: {said}")
+            # Explicit --tier test works ONLY with test's origin, and prod is refused even when passed explicitly.
+            code, out, err = run("count", "--secrets-env", str(secrets(tmp, "https://ck.test.crowdedkingdoms.com")), *window, "--tier", "test")
+            check(code == 0 and out.startswith("on test (ck.test.crowdedkingdoms.com), organization 84056495811584: 1 of"), f"--tier test counts on test: {code} {out} {err}")
+            code, out, err = run("count", "--secrets-env", str(secrets(tmp, "https://ck.prod.crowdedkingdoms.com")), *window, "--tier", "prod")
+            check(code == 3 and "REFUSED:" in err, f"prod is always refused even with --tier prod: {code} {err}")
+            check(refused(mesh.place_origin, "https://ck.prod.crowdedkingdoms.com", "prod.env", target_tier="prod") != "",
+                  "place_origin permanently refuses target_tier='prod'")
+            check(mesh.place_origin("https://ck.test.crowdedkingdoms.com", "test.env", target_tier="test") == {"host": "ck.test.crowdedkingdoms.com", "tier": "test"},
+                  "place_origin accepts test origin when target_tier='test'")
         finally:
             managed_players.OPENER = kept_opener
 

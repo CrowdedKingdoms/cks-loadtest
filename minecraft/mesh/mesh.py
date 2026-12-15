@@ -87,6 +87,7 @@ QUIET_UPGRADES = r"""# This machine lives a few hours. Ubuntu upgrades packages 
 sudo mkdir -p /etc/needrestart/conf.d
 echo "\$nrconf{restart} = 'l'; \$nrconf{kernelhints} = 0;" | sudo tee /etc/needrestart/conf.d/90-mesh.conf >/dev/null
 sudo systemctl disable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1 || true
+sudo systemctl stop unattended-upgrades apt-daily.service apt-daily-upgrade.service >/dev/null 2>&1 || true
 """
 
 
@@ -426,11 +427,27 @@ def plan_dynamic(args):
         coordinator["min_split_dwell_ms"] = args.min_split_dwell_ms
     if args.merge_sustained_ms is not None:
         coordinator["merge_sustained_ms"] = args.merge_sustained_ms
+    if args.max_concurrent_migrations is not None:
+        coordinator["max_concurrent_migrations"] = args.max_concurrent_migrations
+    if args.max_connections is not None:
+        coordinator["max_connections"] = args.max_connections
+    if args.max_handshakes is not None:
+        coordinator["max_handshakes"] = args.max_handshakes
+    if args.outbound_queue is not None:
+        coordinator["outbound_queue"] = args.outbound_queue
+    if args.relay_start_limit_ms is not None:
+        coordinator["relay_start_limit_ms"] = args.relay_start_limit_ms
 
     chunkstore = place_node(cs_spec, "chunkstore", base_port + 10, CHUNKSTORE_PORT, with_link=False)
     chunkstore["control_port"] = chunkstore["port"] + 1
     chunkstore["coordinator_id"] = coordinator["id"]
     chunkstore["base_cell_shift"] = shift
+    if args.read_pool_size is not None:
+        chunkstore["read_pool_size"] = args.read_pool_size
+    if args.max_connections is not None:
+        chunkstore["max_connections"] = args.max_connections
+    if args.max_handshakes is not None:
+        chunkstore["max_handshakes"] = args.max_handshakes
     chunkstore["data_dir"] = args.chunkstore_data_dir or (
         str(local_folder(run, chunkstore) / "data") if chunkstore["ssh"] is None else f"{dynamic_remote_dir(chunkstore)}/data"
     )
@@ -881,6 +898,7 @@ def config_fields(jar):
 TIER_HOSTS = {"ck.dev.crowdedkingdoms.com": "dev", "ck.test.crowdedkingdoms.com": "test", "ck.prod.crowdedkingdoms.com": "prod",
               "ck.crowdedkingdoms.com": "prod"}
 PAYLOAD_TIER = "dev"
+ALLOWED_TIERS = ("dev", "test")
 # Any other host of this domain is an address of the platform that the table cannot place: refused whatever is passed.
 PLATFORM_DOMAIN = "crowdedkingdoms.com"
 # The one value `payload` reads out of a secrets file, and the keys whose presence it checks (never their values).
@@ -959,39 +977,38 @@ def is_loopback(host):
         return False
 
 
-def place_origin(origin, where, allow_loopback=False, local_plan=False, jar=None):
-    """Which tier a secrets file's API origin is on, for a payload: {"host", "tier"} for the tier this tooling
-    builds for (PAYLOAD_TIER), or {"host", "tier": None, "loopback": True} for a CK on this machine when the caller
-    allowed that and the plan is a local one. Raises Refused for everything else, and the default is refusal: no
-    origin, an address that is none, another tier's (whatever is passed), an address of the platform's domain the
-    table does not have (whatever is passed), any other host (whatever is passed). `where` names the file in the
-    words; `jar` is jar_hosts of the payload's jar, the mod's own statement of the same addresses."""
-    ours = sorted(host for host, tier in TIER_HOSTS.items() if tier == PAYLOAD_TIER)
-    only = (f"This tooling builds a mesh for {PAYLOAD_TIER} only: its payload writes {PAYLOAD_TIER}'s rules into every server (online-mode off, load "
+def place_origin(origin, where, allow_loopback=False, local_plan=False, jar=None, target_tier=PAYLOAD_TIER):
+    """Which tier a secrets file's API origin is on, for a payload: {"host", "tier"} for `target_tier` (dev by default;
+    test when explicitly requested; production is NEVER allowed under any flag), or {"host", "tier": None, "loopback": True}
+    for a CK on this machine when the caller allowed that and the plan is a local one. Raises Refused for everything else."""
+    if target_tier not in ALLOWED_TIERS:
+        raise Refused(f"target tier {target_tier!r} is forbidden: this tooling only permits {', '.join(ALLOWED_TIERS)} (never production)")
+    ours = sorted(host for host, tier in TIER_HOSTS.items() if tier == target_tier)
+    only = (f"This tooling builds a mesh for {target_tier} only: its payload writes {target_tier}'s rules into every server (online-mode off, load "
             f"accounts), which must never run against another tier")
     if jar:
         strange = sorted(jar - set(TIER_HOSTS))
         if strange or not jar & set(ours):
             raise Refused(f"the jar's own config names the API of its environments at {', '.join(sorted(jar))}, and this tooling's table of the tiers "
-                          f"(TIER_HOSTS in mesh.py) has {PAYLOAD_TIER}'s at {', '.join(ours)}"
+                          f"(TIER_HOSTS in mesh.py) has {target_tier}'s at {', '.join(ours)}"
                           + (f" and does not have {', '.join(strange)}" if strange else "") + ". One of the two is out of date: read where the mod "
                           "states each tier's origin (config/ServerConfig.java, defaultEnvironments) and bring the table to it before a payload is built")
     if not origin:
         raise Refused(f"{where} has no {ORIGIN_KEY.decode()}, so nothing in it says which tier's Application API the servers would talk to. Say it "
-                      f"in the file ({PAYLOAD_TIER}'s is https://{ours[0]}), and check that the rest of the file is {PAYLOAD_TIER}'s too")
+                      f"in the file ({target_tier}'s is https://{ours[0]}), and check that the rest of the file is {target_tier}'s too")
     host = origin_host(origin)
     if host is None:
         raise Refused(f"{where}: {ORIGIN_KEY.decode()} is not an address of the form https://host, so it cannot be placed on a tier. "
-                      f"{PAYLOAD_TIER}'s is https://{ours[0]}")
+                      f"{target_tier}'s is https://{ours[0]}")
     tier = TIER_HOSTS.get(host)
-    if tier == PAYLOAD_TIER:
+    if tier == target_tier:
         return {"host": host, "tier": tier}
     if tier is not None:
         raise Refused(f"{where} points the servers at {host}, which is the Application API of {tier}. {only}. No flag changes this. "
-                      f"Check which tier's secrets file this is: {PAYLOAD_TIER}'s origin is https://{ours[0]}")
+                      f"Check which tier's secrets file this is: {target_tier}'s origin is https://{ours[0]}")
     if host == PLATFORM_DOMAIN or host.endswith("." + PLATFORM_DOMAIN):
         raise Refused(f"{where} points the servers at {host}, an address of Crowded Kingdoms that this tooling cannot place on a tier (it knows "
-                      f"{', '.join(sorted(TIER_HOSTS))}). {only}. No flag changes this. If {host} is {PAYLOAD_TIER}'s, add it to TIER_HOSTS in "
+                      f"{', '.join(sorted(TIER_HOSTS))}). {only}. No flag changes this. If {host} is {target_tier}'s, add it to TIER_HOSTS in "
                       "mesh.py with where that was read")
     if is_loopback(host):
         if allow_loopback and local_plan:
@@ -1000,7 +1017,7 @@ def place_origin(origin, where, allow_loopback=False, local_plan=False, jar=None
                       + ("--allow-loopback-origin is for a local plan (`plan` with no --hosts): on other machines that address is each machine's own"
                          if allow_loopback else "For a local plan, `payload --allow-loopback-origin` takes it; a mesh on machines cannot use it"))
     raise Refused(f"{where} points the servers at {host}, which this tooling cannot place on a tier (it knows {', '.join(sorted(TIER_HOSTS))}). {only}. "
-                  f"No flag changes this. {PAYLOAD_TIER}'s origin is https://{ours[0]}")
+                  f"No flag changes this. {target_tier}'s origin is https://{ours[0]}")
 
 
 def jar_hosts(jar):
@@ -1019,9 +1036,10 @@ def jar_hosts(jar):
 
 def cmd_secrets_tier(args):
     """Which tier a secrets file's API origin is on, before anything is made or started with it. Exit 1, with what to
-    check, unless it is the tier this tooling builds a mesh for. It reads the origin and nothing else of the file."""
+    check, unless it matches --tier (dev by default; test allowed explicitly; production is always refused)."""
+    target_tier = getattr(args, "tier", PAYLOAD_TIER) or PAYLOAD_TIER
     try:
-        placed = place_origin(read_secrets(args.secrets_env)["origin"], args.secrets_env)
+        placed = place_origin(read_secrets(args.secrets_env)["origin"], args.secrets_env, target_tier=target_tier)
     except Refused as e:
         sys.exit(f"secrets-tier: REFUSED: {e}")
     print(f"secrets-tier: the API origin in {args.secrets_env} is {placed['tier']}'s ({placed['host']}): a payload for {placed['tier']} may be built from it")
@@ -1191,13 +1209,15 @@ def cmd_payload(args):
     accounts = load_accounts(args)
     # Which tier the servers would talk to, before anything is written: the secrets file's API origin must be the
     # tier this payload is for. The in-memory CK has no secrets file and no tier.
+    target_tier = getattr(args, "tier", PAYLOAD_TIER) or PAYLOAD_TIER
     placed, secrets = {"inMemory": True}, None
     if not args.fake:
         if not args.secrets_env:
             sys.exit("a mesh on live CK needs --secrets-env (CROWDY_API_ORIGIN, CROWDY_ORG_TOKEN, CROWDY_ID_PEPPER, CROWDY_CLUSTER_SECRET)")
         try:
             secrets = read_secrets(args.secrets_env)
-            placed = place_origin(secrets["origin"], args.secrets_env, args.allow_loopback_origin, bool(mesh.get("local")), jar_hosts(args.mod_jar))
+            placed = place_origin(secrets["origin"], args.secrets_env, args.allow_loopback_origin, bool(mesh.get("local")),
+                                  jar_hosts(args.mod_jar), target_tier=target_tier)
         except Refused as e:
             sys.exit(f"payload: REFUSED: {e}")
         for key in SECRET_KEYS:
@@ -1262,11 +1282,13 @@ def cmd_payload(args):
                 cluster.pop(key, None)
             else:
                 cluster[key] = value
-    config = {"version": 2, "environment": "dev", "operatorVetsPlayersOutOfBand": False,
+    config = {"version": 2, "environment": target_tier, "operatorVetsPlayersOutOfBand": False,
               "viewDistanceBlocks": args.ck_view,
               "cluster": cluster,
               "loadAccounts": accounts,
               "geoip": {"serverCountry": "US"}}
+    if target_tier == "test":
+        config["testOfflineMode"] = True
     blocks = {}
     if args.fluid_sources_only:
         # blocks.fluidSourcesOnly (cks-minecraft-mod PR 61): a fluid's sources are stored and each server works the
@@ -1548,6 +1570,14 @@ def coordinator_java_args(settings, folder, node):
         args += ["--min-split-dwell-ms", str(node["min_split_dwell_ms"])]
     if node.get("merge_sustained_ms") is not None:
         args += ["--merge-sustained-ms", str(node["merge_sustained_ms"])]
+    if node.get("max_concurrent_migrations") is not None:
+        args += ["--max-concurrent-migrations", str(node["max_concurrent_migrations"])]
+    if node.get("max_connections") is not None:
+        args += ["--max-connections", str(node["max_connections"])]
+    if node.get("max_handshakes") is not None:
+        args += ["--max-handshakes", str(node["max_handshakes"])]
+    if node.get("outbound_queue") is not None:
+        args += ["--outbound-queue", str(node["outbound_queue"])]
     return args
 
 
@@ -1568,6 +1598,12 @@ def chunkstore_java_args(settings, folder, node):
              "--sync", "normal",
              "--telemetry-interval-ms", "5000",
              "--data-dir", data_dir]
+    if node.get("read_pool_size") is not None:
+        args += ["--read-pool-size", str(node["read_pool_size"])]
+    if node.get("max_connections") is not None:
+        args += ["--max-connections", str(node["max_connections"])]
+    if node.get("max_handshakes") is not None:
+        args += ["--max-handshakes", str(node["max_handshakes"])]
     if node.get("s3_bucket"):
         args += ["--s3-bucket", node["s3_bucket"]]
     return args
@@ -1593,6 +1629,8 @@ def dynamic_server_java_args(mesh, settings, folder, server):
             f"-Dcrowdedkingdoms.env={folder}/crowdy.env",
             f"-Dcrowdedkingdoms.server.scriptFile={folder}/steps.txt",
             "-Dcrowdedkingdoms.server.meter=true"]
+    if coord.get("relay_start_limit_ms") is not None:
+        args.append(f"-Dcrowdedkingdoms.server.relayStartLimitMs={coord['relay_start_limit_ms']}")
     if role == "proxy":
         args.append("-Dcrowdedkingdoms.server.role=proxy")
     else:
@@ -1723,7 +1761,7 @@ def dynamic_remote_up(run, mesh, settings, only, args):
             else:
                 exec_args = dynamic_server_java_args(mesh, settings, rdir, node)
                 extra_dir = "mkdir -p world/crowdedkingdoms/ages\ncp -n ages/*.json world/crowdedkingdoms/ages/ 2>/dev/null || true"
-                env_line = []
+                env_line = ["Environment=CK_SEAM_METER=0"]
                 ports = f"{node['port']},{node['link']}"
                 fallback_cfg = "crowdedkingdoms-proxy.json" if _stage == "proxy" else "crowdedkingdoms-sim.json"
                 mc_setup = f"""# Strip control-plane coordinator secret from sim/proxy nodes (least privilege).
@@ -4912,8 +4950,16 @@ def main(argv=None):
     p.add_argument("--split-sustained-ms", type=int, help="dynamic: sustained high-load dwell ms before splitting")
     p.add_argument("--min-split-dwell-ms", type=int, help="dynamic: minimum dwell ms after split before merge")
     p.add_argument("--merge-sustained-ms", type=int, help="dynamic: sustained low-load dwell ms before merging")
+    p.add_argument("--max-concurrent-migrations", type=int, help="dynamic: max simultaneous live migrations on Coordinator")
+    p.add_argument("--read-pool-size", type=int, help="dynamic: SQLite WAL read connection pool size on ChunkStore")
+    p.add_argument("--max-connections", type=int, help="dynamic: max peer TCP connections on Coordinator/ChunkStore")
+    p.add_argument("--max-handshakes", type=int, help="dynamic: max concurrent handshakes on Coordinator/ChunkStore")
+    p.add_argument("--outbound-queue", type=int, help="dynamic: per-peer outbound frame queue capacity on Coordinator")
+    p.add_argument("--relay-start-limit-ms", type=int, help="dynamic: RelaySwitch take-on timeout ms on Proxy/Sims")
 
     p = add("payload", cmd_payload)
+    p.add_argument("--tier", choices=ALLOWED_TIERS, default=PAYLOAD_TIER,
+                   help="target CK tier (dev by default; test allowed explicitly; production is permanently refused)")
     p.add_argument("--dynamic", action="store_true",
                    help="package dynamic meshing artifacts (server jar, coordinator jar, chunkstore jar, proxy and sim configs)")
     p.add_argument("--coordinator-jar", help="dynamic: path to crowdycraft-coordinator.jar")
@@ -4984,6 +5030,8 @@ def main(argv=None):
 
     p = sub.add_parser("secrets-tier")
     p.add_argument("--secrets-env", required=True, help="a mesh's secrets file: its CROWDY_API_ORIGIN is read, and nothing else of it")
+    p.add_argument("--tier", choices=ALLOWED_TIERS, default=PAYLOAD_TIER,
+                   help="expected CK tier (dev by default; test allowed explicitly; production is permanently refused)")
     p.set_defaults(function=cmd_secrets_tier)
 
     p = add("switches", cmd_switches)
