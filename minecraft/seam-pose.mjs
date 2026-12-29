@@ -271,7 +271,7 @@ export async function writeSeamPose(name, index, opts = {}) {
       orgToken,
       `mutation Mint($i: MintManagedPlayerTokenInput!) {
       mintManagedPlayerToken(input: $i) {
-        token appId expiresAt gameApiUrl gameApiWsUrl discoveryUrl launchUrl
+        token appId expiresAt applicationApiUrl applicationApiWsUrl discoveryUrl launchUrl
       }
     }`,
       { i: { appId, externalId: ext, ageYears: 36, country: "CA" } },

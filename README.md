@@ -37,7 +37,7 @@ Management API (GraphQL)         Game API (GraphQL)            Buddy (UDP)
 
 > **ONE API, ONE ORIGIN.** The management and game GraphQL surfaces are two
 > surfaces of the unified CK API. Point `LT_MANAGEMENT_API_URL` at that origin
-> and everything else follows — `mintAppToken` still reveals `gameApiUrl` (the
+> and everything else follows — `mintAppToken` still reveals `applicationApiUrl` (the
 > app's own datacenter, which is where its shards live), and
 > `serverWithLeastClients` still returns the Buddy fleet. App ids are 64-bit
 > snowflakes, unique per deployment; resolve yours rather than copying a number.
