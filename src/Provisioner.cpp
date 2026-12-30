@@ -22,7 +22,7 @@ mutation Register($input: RegisterUserInput!) {
 
 constexpr const char* MINT_MUTATION = R"(
 mutation Mint($input: MintAppTokenInput!) {
-  mintAppToken(input: $input) { token gameTokenId appId expiresAt gameApiUrl }
+  mintAppToken(input: $input) { token gameTokenId appId expiresAt applicationApiUrl }
 })";
 
 // ck-api v2.35.0+ refuses a gameplay token (LEGAL_ACCEPTANCE_REQUIRED) until the account
@@ -46,7 +46,7 @@ mutation RecordAge {
 constexpr const char* REFRESH_MUTATION = R"(
 mutation Refresh($currentServer: CurrentServerInput) {
   refreshAppToken(currentServer: $currentServer) {
-    token gameTokenId appId expiresAt gameApiUrl
+    token gameTokenId appId expiresAt applicationApiUrl
     authorizedServer { ip4 clientPort }
   }
 })";
@@ -54,7 +54,7 @@ mutation Refresh($currentServer: CurrentServerInput) {
 // For an API older than ck-api v1.83.7, which has neither the argument nor the field.
 constexpr const char* LEGACY_REFRESH_MUTATION = R"(
 mutation Refresh {
-  refreshAppToken { token gameTokenId appId expiresAt gameApiUrl }
+  refreshAppToken { token gameTokenId appId expiresAt applicationApiUrl }
 })";
 
 // Request only fields that exist on ServerStatus: an invalid field fails the
@@ -400,12 +400,12 @@ void Provisioner::mintAppToken(GraphQLClient& mgmt, ClientCredentials& c) {
     c.tokenExpiresAt = parseIso8601Utc(mint["expiresAt"].get<std::string>());
     if (!config_.gameApiUrl.empty()) {
         c.gameApiUrl = config_.gameApiUrl;
-    } else if (mint.contains("gameApiUrl") && mint["gameApiUrl"].is_string()) {
-        c.gameApiUrl = mint["gameApiUrl"].get<std::string>();
+    } else if (mint.contains("applicationApiUrl") && mint["applicationApiUrl"].is_string()) {
+        c.gameApiUrl = mint["applicationApiUrl"].get<std::string>();
     }
     if (c.gameApiUrl.empty()) {
         throw GraphQLError(
-            "mintAppToken returned no gameApiUrl for app " +
+            "mintAppToken returned no applicationApiUrl for app " +
                 std::to_string(config_.appId) +
                 " and LT_GAME_API_URL is not set. Set LT_GAME_API_URL to your "
                 "app's Game API base URL.",
